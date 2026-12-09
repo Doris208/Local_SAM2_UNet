@@ -2,6 +2,7 @@ import torchvision.transforms.functional as F
 import numpy as np
 import random
 import os
+from pathlib import Path
 from PIL import Image
 from torchvision.transforms import InterpolationMode
 from torch.utils.data import Dataset
@@ -143,3 +144,49 @@ class TestDataset:
         with open(path, 'rb') as f:
             img = Image.open(f)
             return img.convert('L')
+
+
+class EvaluationDataset(Dataset):
+    """Indexable, deterministic image loading at the original SAM2-UNet input size."""
+
+    def __init__(self, image_root, gt_root=None, size=352):
+        self.images = self._index_files(image_root, {'.jpg', '.jpeg', '.png'})
+        self.gts = self._index_files(gt_root, {'.png'}) if gt_root else None
+        if self.gts is not None and self.images.keys() != self.gts.keys():
+            missing = sorted(self.images.keys() - self.gts.keys())
+            extra = sorted(self.gts.keys() - self.images.keys())
+            raise ValueError(f'Image/GT filenames differ: missing GT={missing[:5]}, extra GT={extra[:5]}')
+        if self.gts is not None:
+            for stem, path in self.images.items():
+                if path.stem != self.gts[stem].stem:
+                    raise ValueError(f'Image/GT filename case differs: {path.name}, {self.gts[stem].name}')
+        self.stems = sorted(self.images)
+        self.transform = transforms.Compose([
+            transforms.Resize((size, size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ])
+
+    @staticmethod
+    def _index_files(root, suffixes):
+        files = {}
+        for path in Path(root).iterdir():
+            if path.is_file() and path.suffix.lower() in suffixes:
+                stem = path.stem.casefold()
+                if stem in files:
+                    raise ValueError(f'Duplicate filename stem in {root}: {path.stem}')
+                files[stem] = path
+        if not files:
+            raise ValueError(f'No supported images in {root}')
+        return files
+
+    def __len__(self):
+        return len(self.stems)
+
+    def __getitem__(self, index):
+        stem = self.stems[index]
+        path = self.images[stem]
+        with Image.open(path) as image:
+            original = image.convert('RGB')
+        gt_path = self.gts[stem] if self.gts is not None else None
+        return self.transform(original), original, path, gt_path
