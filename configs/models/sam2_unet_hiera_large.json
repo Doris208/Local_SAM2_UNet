@@ -1,0 +1,19 @@
+{
+  "model_name": "SAM2UNet",
+  "backbone": "SAM2 Hiera Large",
+  "sam2_model_config": "sam2_hiera_l.yaml",
+  "pretrained_checkpoint": "/root/shared-nvme/weights/sam2_hiera_large.pt",
+  "input_channels": 3,
+  "num_classes_source": "configs/datasets/vaihingen.json:num_classes",
+  "deep_supervision": true,
+  "output_heads": ["main", "side1", "side2"],
+  "output_activation": null,
+  "output_resolution": "same_as_input",
+  "trainable_policy": {
+    "hiera_original_parameters": "frozen",
+    "adapter_prompt_learn": "trainable",
+    "rfb": "trainable",
+    "decoder": "trainable",
+    "segmentation_heads": "trainable"
+  }
+}

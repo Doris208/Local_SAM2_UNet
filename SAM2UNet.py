@@ -1,3 +1,5 @@
+from numbers import Integral
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -122,9 +124,14 @@ class RFB_modified(nn.Module):
 
 
 class SAM2UNet(nn.Module):
-    def __init__(self, checkpoint_path=None) -> None:
-        super(SAM2UNet, self).__init__()    
-        model_cfg = "sam2_hiera_l.yaml"
+    SAM2_MODEL_CONFIG = "sam2_hiera_l.yaml"
+
+    def __init__(self, checkpoint_path=None, num_classes=1) -> None:
+        super(SAM2UNet, self).__init__()
+        if isinstance(num_classes, bool) or not isinstance(num_classes, Integral) or num_classes <= 0:
+            raise ValueError("num_classes must be a positive integer")
+        self.num_classes = int(num_classes)
+        model_cfg = self.SAM2_MODEL_CONFIG
         if checkpoint_path:
             model = build_sam2(model_cfg, checkpoint_path)
         else:
@@ -157,19 +164,30 @@ class SAM2UNet(nn.Module):
         self.up2 = (Up(128, 64))
         self.up3 = (Up(128, 64))
         self.up4 = (Up(128, 64))
-        self.side1 = nn.Conv2d(64, 1, kernel_size=1)
-        self.side2 = nn.Conv2d(64, 1, kernel_size=1)
-        self.head = nn.Conv2d(64, 1, kernel_size=1)
+        self.side1 = nn.Conv2d(64, self.num_classes, kernel_size=1)
+        self.side2 = nn.Conv2d(64, self.num_classes, kernel_size=1)
+        self.head = nn.Conv2d(64, self.num_classes, kernel_size=1)
 
     def forward(self, x):
+        if not isinstance(x, torch.Tensor) or x.ndim != 4 or x.shape[1] != 3:
+            raise ValueError("Expected a BCHW tensor with three input channels")
+        if not x.is_floating_point():
+            raise ValueError("Expected a floating-point input tensor")
+        input_size = x.shape[-2:]
+        if x.shape[0] < 1 or min(input_size) < 1:
+            raise ValueError("Batch, height and width must be positive")
+        # Hiera Large uses stride-4 patch embedding and tiles an 8x8 positional window.
+        if any(((length + 3) // 4) % 8 for length in input_size):
+            raise ValueError(f"Hiera Large requires ceil(H/4) and ceil(W/4) to be multiples of 8; got {tuple(input_size)}")
+
         x1, x2, x3, x4 = self.encoder(x)
         x1, x2, x3, x4 = self.rfb1(x1), self.rfb2(x2), self.rfb3(x3), self.rfb4(x4)
         x = self.up1(x4, x3)
-        out1 = F.interpolate(self.side1(x), scale_factor=16, mode='bilinear')
+        out1 = F.interpolate(self.side1(x), size=input_size, mode='bilinear', align_corners=False)
         x = self.up2(x, x2)
-        out2 = F.interpolate(self.side2(x), scale_factor=8, mode='bilinear')
+        out2 = F.interpolate(self.side2(x), size=input_size, mode='bilinear', align_corners=False)
         x = self.up3(x, x1)
-        out = F.interpolate(self.head(x), scale_factor=4, mode='bilinear')
+        out = F.interpolate(self.head(x), size=input_size, mode='bilinear', align_corners=False)
         return out, out1, out2
 
 

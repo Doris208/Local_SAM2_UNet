@@ -32,6 +32,10 @@ conda activate sam2-unet
 pip install -r requirements.txt
 ```
 
+## Multiclass Model Check
+
+In the remote CUDA environment, run `python tools/verify_sam2unet_multiclass.py` to check the Vaihingen model's six-channel logits, gradients, and one optimizer step. See the [multiclass model interface](docs/sam2unet_multiclass_model.md).
+
 ## Training
 If you want to train your own model, please download the pre-trained segment anything 2 (not SAM2.1, [#issue [#18](https://github.com/WZH0120/SAM2-UNet/issues/18), [#30](https://github.com/WZH0120/SAM2-UNet/issues/30)]) from the [official repository](https://github.com/facebookresearch/segment-anything-2). You can also directly download `sam2_hiera_large.pt` from [here](https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_large.pt). After the above preparations, you can run `train.sh` to start your training.
 
