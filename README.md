@@ -21,6 +21,8 @@ You can refer to the following repositories and their papers for the detailed co
 - Mirror Detection. Please refer to [HetNet](https://github.com/Catherine-R-He/HetNet).
 - Polyp Segmentation. Please refer to [PraNet](https://github.com/DengPingFan/PraNet).
 
+For ISPRS Vaihingen, run `python tools/prepare_vaihingen.py` from the repository root to prepare IRRG tiles, single-channel class masks, and RGB masks as TIFFs using the fixed Train/Val/Test split. Use `--rgb-only` to export RGB masks from an existing prepared dataset. See the [Vaihingen data protocol](docs/vaihingen_data_protocol.md).
+
 ## Requirements
 Our project does not depend on installing SAM2. If you have already configured an environment for SAM2, then directly using this environment should also be fine. You may also create a new conda environment:
 
