@@ -1,0 +1,27 @@
+{
+  "name": "vaihingen_irrg_hiera_l_512x512",
+  "dataset_config": "configs/datasets/vaihingen.json",
+  "model_config": "configs/models/sam2_unet_hiera_large.json",
+  "work_dir_root": "/root/shared-nvme/experiments/sam2_unet",
+  "seed": 2026,
+  "deterministic": false,
+  "cudnn_benchmark": false,
+  "device": "cuda",
+  "runner": {"type": "EpochBased", "max_epochs": 20},
+  "data": {"train_batch_size": 1, "val_batch_size": 1, "num_workers": 4, "pin_memory": true, "drop_last": false},
+  "optimizer": {"type": "AdamW", "lr": 0.001, "weight_decay": 0.0005, "betas": [0.9, 0.999]},
+  "lr_scheduler": {"type": "CosineAnnealingLR", "eta_min": 0.0000001, "by_epoch": true},
+  "loss": {"type": "CrossEntropyLoss", "head_weights": [1.0, 0.4, 0.4]},
+  "precision": "bf16",
+  "evaluation": {
+    "interval": 1,
+    "metric": "mIoU",
+    "save_best": "mIoU",
+    "inference_mode": "slide",
+    "crop_size": [512, 512],
+    "stride": [512, 512],
+    "tile_fusion": true
+  },
+  "checkpoint": {"save_best": true, "save_last": true},
+  "logging": {"interval": 20, "vis_num_samples": 4}
+}

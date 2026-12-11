@@ -1,9 +1,5 @@
-CUDA_VISIBLE_DEVICES="0" \
-python train.py \
---hiera_path "<set your pretrained hiera path here>" \
---train_image_path "<set your training image dir here>" \
---train_mask_path "<set your training mask dir here>" \
---save_path "<set your checkpoint saving dir here>" \
---epoch 20 \
---lr 0.001 \
---batch_size 12
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+exec python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json "$@"
