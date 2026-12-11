@@ -1,0 +1,204 @@
+"""Validate the prepared segmentation dataset and native DataLoader on CPU."""
+
+import argparse
+import json
+from pathlib import Path
+import random
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+from torch.utils.data import DataLoader
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from datasets import build_dataset
+from tools.prepare_vaihingen import colorize_labels, label_colors
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_reference(path, mode):
+    expected_format = 'PNG' if Path(path).suffix.lower() == '.png' else 'TIFF'
+    with Image.open(path) as raster:
+        require((raster.mode, raster.format) == (mode, expected_format), f'Unexpected format or mode: {path}')
+        return np.array(raster)
+
+
+def verify_sample(sample, config):
+    meta = sample['meta']
+    image = read_reference(meta['image_path'], 'RGB')
+    label = read_reference(meta['label_path'], 'L')
+    height, width = meta['patch_shape'].tolist()
+    require(image.shape == (height, width, 3) and label.shape == (height, width), 'Invalid patch dimensions')
+    require(image.dtype == label.dtype == np.uint8, 'Expected uint8 source patches')
+    if 'window' in meta:
+        x1, y1, x2, y2 = meta['window'].tolist()
+        tile_h, tile_w = meta['tile_shape'].tolist()
+        require(0 <= x1 < x2 <= tile_w and 0 <= y1 < y2 <= tile_h and (y2 - y1, x2 - x1) == (height, width),
+                'Invalid original window coordinates')
+    x1, y1, x2, y2 = meta['crop_bbox'].tolist()
+    require(0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height, 'Invalid online crop coordinates')
+    reference_image, reference_label = image[y1:y2, x1:x2], label[y1:y2, x1:x2]
+    out_h, out_w = meta['input_shape'].tolist()
+    if meta['spatial_mode'] == 'resize':
+        reference_image = np.array(Image.fromarray(reference_image).resize((out_w, out_h), Image.Resampling.BILINEAR))
+        reference_label = np.array(Image.fromarray(reference_label).resize((out_w, out_h), Image.Resampling.NEAREST))
+        if meta['split'] != 'train':
+            np.testing.assert_array_equal(sample['original_label'].numpy(), label)
+    if meta['horizontal_flip']:
+        reference_image, reference_label = np.flip(reference_image, axis=1), np.flip(reference_label, axis=1)
+    if meta['vertical_flip']:
+        reference_image, reference_label = np.flip(reference_image, axis=0), np.flip(reference_label, axis=0)
+
+    normalization = config['loader']['normalization']
+    normalized = (reference_image.astype(np.float64) / normalization['pixel_scale']
+                  - normalization['mean']) / normalization['std']
+    np.testing.assert_allclose(sample['image'].numpy(), normalized.transpose(2, 0, 1), atol=1e-6, rtol=1e-6)
+    np.testing.assert_array_equal(sample['label'].numpy(), reference_label)
+    indices = set(np.unique(reference_label).tolist())
+    require(indices <= set(range(config['num_classes'])) | {config['ignore_index']}, 'Invalid label IDs')
+    ignore_pixels = int(np.count_nonzero(reference_label == config['ignore_index']))
+    require(meta['ignore_pixels'] == ignore_pixels and meta['all_ignore'] == (ignore_pixels == reference_label.size),
+            'Ignore counts disagree with the source patch')
+    require(sample['image'].dtype == torch.float32 and sample['label'].dtype == torch.int64
+            and sample['image'].shape == (3, out_h, out_w) and sample['label'].shape == (out_h, out_w)
+            and torch.isfinite(sample['image']).all().item(), 'Invalid sample tensors')
+    if meta['split'] != 'train':
+        require(not meta['horizontal_flip'] and not meta['vertical_flip'] and meta['spatial_mode'] != 'random_crop',
+                'Evaluation used a random transform')
+    stats = {'filename': meta['filename'], 'image_shape': list(sample['image'].shape),
+             'label_shape': list(sample['label'].shape), 'label_ids': sorted(indices), 'ignore_pixels': ignore_pixels,
+             'patch_shape': meta['patch_shape'].tolist(), 'crop_bbox': meta['crop_bbox'].tolist(),
+             'horizontal_flip': meta['horizontal_flip'],
+             'vertical_flip': meta['vertical_flip']}
+    if 'tile_id' in meta:
+        stats.update(tile_id=meta['tile_id'], tile_shape=meta['tile_shape'].tolist(), window=meta['window'].tolist())
+    return stats, (image, label, reference_image, reference_label)
+
+
+def save_preview(path, originals_and_transformed, sample, config, root):
+    image, label, transformed_image, transformed_label = originals_and_transformed
+    colors = label_colors(config)
+    original_rgb = colorize_labels(label, colors, 'preview index mask')
+    rgb_dir = config.get('ann_dir_rgb')
+    if rgb_dir is not None:
+        meta = sample['meta']
+        rgb_path = root / rgb_dir / meta['split'] / Path(meta['label_path']).name
+        if rgb_path.is_file():
+            np.testing.assert_array_equal(read_reference(rgb_path, 'RGB'), original_rgb)
+    transformed_rgb = colorize_labels(transformed_label, colors, 'preview transformed index mask')
+    canvas = Image.new('RGB', (1024, 1072), '#181818')
+    draw = ImageDraw.Draw(canvas)
+    for slot, (array, title) in enumerate(zip((image, original_rgb, transformed_image, transformed_rgb),
+                                               ('Original IRRG', 'Original RGB GT', 'Model input IRRG', 'Model input RGB GT'))):
+        x, y = (slot % 2) * 512, (slot // 2) * 536
+        panel = Image.fromarray(array)
+        panel.thumbnail((512, 512), Image.Resampling.NEAREST)
+        draw.text((x + 6, y + 5), title, fill='white')
+        canvas.paste(panel, (x, y + 24))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('xb') as stream:
+        canvas.save(stream, format='PNG')
+
+
+def verify_batch(dataset, batch_size, workers, seed):
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=dataset.split == 'train', num_workers=workers,
+                        generator=torch.Generator().manual_seed(seed))
+    batch = next(iter(loader))
+    image, meta = batch['image'], batch['meta']
+    n, channels, height, width = image.shape
+    require(channels == 3 and image.device.type == 'cpu' and image.dtype == torch.float32
+            and torch.isfinite(image).all().item(), 'Invalid CPU image batch')
+    require(len(meta['filename']) == n and meta['input_shape'].tolist() == [[height, width]] * n
+            and meta['crop_bbox'].shape == (n, 4) and meta['patch_shape'].shape == (n, 2), 'Invalid collated metadata')
+    if dataset.patch_metadata:
+        require(meta['window'].shape == (n, 4) and meta['tile_shape'].shape == (n, 2)
+                and len(meta['tile_id']) == n, 'Invalid collated tile metadata')
+    if dataset.split != 'train':
+        require(list(meta['filename']) == [dataset.images[key].name for key in dataset.stems[:n]],
+                'Unexpected evaluation batch order')
+    result = {'image_shape': list(image.shape), 'image_dtype': str(image.dtype)}
+    if dataset.labels is None:
+        require('label' not in batch and 'original_label' not in batch and 'label_path' not in meta,
+                'Image-only batch includes supervision fields')
+    else:
+        label = batch['label']
+        require(label.dtype == torch.int64 and label.device.type == 'cpu' and label.shape == (n, height, width),
+                'Invalid CPU label batch')
+        result.update(label_shape=list(label.shape), label_dtype=str(label.dtype))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataset-config', type=Path, default=PROJECT_ROOT / 'configs/datasets/vaihingen.json')
+    parser.add_argument('--data-root', type=Path)
+    parser.add_argument('--split', choices=('all', 'train', 'val', 'test'), default='all')
+    parser.add_argument('--batch-size', type=int, default=2)
+    parser.add_argument('--num-workers', type=int, default=0)
+    parser.add_argument('--seed', type=int, default=2026)
+    parser.add_argument('--report', type=Path, help='write a new JSON report')
+    parser.add_argument('--preview', type=Path, help='write one representative PNG preview outside the data root')
+    args = parser.parse_args()
+    if args.batch_size < 1 or args.num_workers < 0:
+        parser.error('batch size must be positive and num-workers must be nonnegative')
+
+    config = json.loads(args.dataset_config.read_text(encoding='utf-8'))
+    root = Path(config['data_root'] if args.data_root is None else args.data_root).resolve()
+    for path in (args.report, args.preview):
+        if path is not None:
+            if path.exists():
+                parser.error(f'output already exists: {path}')
+            if root in path.resolve().parents:
+                parser.error(f'output must be outside the prepared dataset: {path}')
+
+    random.seed(args.seed)
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    selected = ('train', 'val', 'test') if args.split == 'all' else (args.split,)
+    results = {}
+    preview_written = False
+    for split in selected:
+        dataset = build_dataset(args.dataset_config, split=split, data_root=root)
+        samples = []
+        for index in sorted({0, len(dataset) // 2, len(dataset) - 1}):
+            sample = dataset[index]
+            stats, arrays = verify_sample(sample, config)
+            samples.append(stats)
+            if split != 'train':
+                repeated = dataset[index]
+                require(torch.equal(sample['image'], repeated['image']) and torch.equal(sample['label'], repeated['label']),
+                        f'{split}: repeated sample changed')
+            if args.preview and not preview_written:
+                save_preview(args.preview, arrays, sample, config, root)
+                preview_written = True
+        result = {'samples': len(dataset), 'tile_ids': sorted({r['tile_id'] for r in dataset.patch_metadata.values()}),
+                  'representative_samples': samples,
+                  'batch': verify_batch(dataset, args.batch_size, args.num_workers, args.seed)}
+        if split != 'train':
+            images_only = build_dataset(args.dataset_config, split=split, data_root=root, with_labels=False)
+            result['image_only_batch'] = verify_batch(images_only, args.batch_size, args.num_workers, args.seed)
+        results[split] = result
+
+    report = {'device': 'cpu', 'torch_version': str(torch.__version__), 'data_root': str(root),
+              'dataset_name': config['dataset_name'], 'num_classes': config['num_classes'],
+              'ignore_index': config['ignore_index'], 'channel_order': config['channel_order'],
+              'formats': {'image_suffix': config['image_suffix'], 'label_suffix': config['label_suffix']},
+              'batch_size': args.batch_size, 'num_workers': args.num_workers, 'seed': args.seed,
+              'total_samples': sum(result['samples'] for result in results.values()), 'splits': results}
+    serialized = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        with args.report.open('x', encoding='utf-8') as stream:
+            stream.write(serialized + '\n')
+    print(serialized)
+
+
+if __name__ == '__main__':
+    main()

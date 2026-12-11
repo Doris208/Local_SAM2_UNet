@@ -35,5 +35,22 @@
   "export_rgb_gt": true,
   "rgb_gt_format": "preserve_source_format",
   "metadata_dir": "metadata",
-  "split_manifest": "metadata/split_manifest.json"
+  "split_manifest": "metadata/split_manifest.json",
+  "loader": {
+    "patch_metadata": "patch_metadata.csv",
+    "patch_stem_template": "area{tile_id}_{x1}_{y1}_{x2}_{y2}",
+    "normalization": {
+      "pixel_scale": 255.0,
+      "mean": [0.485, 0.456, 0.406],
+      "std": [0.229, 0.224, 0.225]
+    },
+    "train": {
+      "spatial_mode": "random_crop",
+      "crop_size": [512, 512],
+      "horizontal_flip_prob": 0.5,
+      "vertical_flip_prob": 0.5
+    },
+    "val": {"spatial_mode": "native", "horizontal_flip_prob": 0.0, "vertical_flip_prob": 0.0},
+    "test": {"spatial_mode": "native", "horizontal_flip_prob": 0.0, "vertical_flip_prob": 0.0}
+  }
 }

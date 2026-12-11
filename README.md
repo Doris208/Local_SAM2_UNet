@@ -23,6 +23,8 @@ You can refer to the following repositories and their papers for the detailed co
 
 For ISPRS Vaihingen, run `python tools/prepare_vaihingen.py` from the repository root to prepare IRRG tiles, single-channel class masks, and RGB masks as TIFFs using the fixed Train/Val/Test split. Use `--rgb-only` to export RGB masks from an existing prepared dataset. See the [Vaihingen data protocol](docs/vaihingen_data_protocol.md).
 
+Load prepared Vaihingen patches with `datasets.build_dataset` and validate CPU batches with `python tools/verify_rs_dataloader.py`. See the [remote-sensing data loader](docs/rs_dataset_loader.md).
+
 ## Requirements
 Our project does not depend on installing SAM2. If you have already configured an environment for SAM2, then directly using this environment should also be fine. You may also create a new conda environment:
 
