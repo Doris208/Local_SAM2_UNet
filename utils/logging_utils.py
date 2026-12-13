@@ -29,16 +29,28 @@ def claim_output_dirs(*paths):
             raise FileExistsError(f'Output directory is not empty: {path}. Choose a new path.')
 
 
+class _RunFileFormatter(logging.Formatter):
+    def formatMessage(self, record):
+        message = super().formatMessage(record)
+        if hasattr(record, 'global_iter'):
+            return f'{message}, global_iter: {record.global_iter}'
+        return message
+
+
 @contextmanager
 def run_logger(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger(f'sam2unet.{path}')
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    formatter = logging.Formatter('%(asctime)s | %(levelname)s | %(message)s', '%Y-%m-%d %H:%M:%S')
-    handlers = (logging.StreamHandler(), logging.FileHandler(path, mode='x', encoding='utf-8'))
+    fmt = '%(asctime)s | %(levelname)s | %(message)s'
+    datefmt = '%Y-%m-%d %H:%M:%S'
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(logging.Formatter(fmt, datefmt))
+    file_handler = logging.FileHandler(path, mode='x', encoding='utf-8')
+    file_handler.setFormatter(_RunFileFormatter(fmt, datefmt))
+    handlers = (console_handler, file_handler)
     for handler in handlers:
-        handler.setFormatter(formatter)
         logger.addHandler(handler)
     try:
         yield logger
@@ -46,6 +58,14 @@ def run_logger(path):
         for handler in handlers:
             logger.removeHandler(handler)
             handler.close()
+
+
+def format_log_value(value):
+    return 'N/A' if value is None else f'{value:.4f}'
+
+
+def format_log_values(record, fields, prefix=''):
+    return ', '.join(f'{key}: {format_log_value(record[prefix + key])}' for key in fields)
 
 
 @contextmanager

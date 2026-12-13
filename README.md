@@ -39,7 +39,13 @@ pip install -r requirements.txt
 In the remote CUDA environment, run `python tools/verify_sam2unet_multiclass.py` to check the Vaihingen model's six-channel logits, gradients, and one optimizer step. See the [multiclass model interface](docs/sam2unet_multiclass_model.md).
 
 ## Training
-Run `bash train.sh` in the remote `doris` CUDA environment with the prepared Vaihingen dataset and original SAM2 Hiera Large weights in place. The JSON-driven entry point covers three-head supervision, independent tile validation, and experiment checkpoints. See the [supervised training guide](docs/supervised_training.md).
+In the remote `doris` CUDA environment, use the prepared Vaihingen dataset and original SAM2 Hiera Large weights. The baseline runs 100 epochs with training batch size 4 and BF16 Whole validation. The default experiment directory is `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512`.
+
+```bash
+python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
+```
+
+Use `--work-dir` to choose a separate experiment directory. The experiment root holds the config snapshots, timestamped training log, `latest.pth`, and `best_mIoU.pth`. Structured metrics and fixed validation images are saved under `logs/` and `visualizations/`. `bash train.sh` wraps the same entry point. See the [supervised training guide](docs/supervised_training.md).
 
 ## Testing
 Our pre-trained models and prediction maps can be found on [Google Drive](https://drive.google.com/drive/folders/1w2fK8kLhtEmMWZ6G6w9_J17xwgfm3lev?usp=drive_link). Also, you can run `test.sh` to obtain your own predictions.

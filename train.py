@@ -20,25 +20,29 @@ from datasets import build_dataset
 from datasets.rs_dataset import read_raster
 from datasets.transforms import validate_size
 from tools.prepare_vaihingen import colorize_labels, label_colors
-from utils.checkpoint import (FORMAT_VERSION, best_payload, capture_rng, inherit_best, is_better,
-                              load_checkpoint, restore_rng, save_checkpoint, validate_resume)
+from utils.checkpoint import (BEST_CHECKPOINT, FORMAT_VERSION, LATEST_CHECKPOINT, best_payload, capture_rng,
+                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, restore_rng,
+                              save_checkpoint, validate_resume)
 from utils.inference import TileAccumulator, check_hiera_size, infer_logits, slide_windows
-from utils.logging_utils import (claim_output_dirs, environment_info, log_configuration, peak_memory_mib,
-                                 run_logger, timestamp, write_json)
-from utils.losses import LOSS_FIELDS, DeepSupervisionCE, PixelLossTotals
+from utils.logging_utils import (atomic_file, claim_output_dirs, environment_info, format_log_value, format_log_values,
+                                 log_configuration, peak_memory_mib, run_logger, timestamp, write_json)
+from utils.losses import HEADS, LOSS_FIELDS, DeepSupervisionCE, PixelLossTotals
 from utils.metrics import MulticlassConfusion
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 AMP_DTYPES = {'bf16': torch.bfloat16, 'fp16': torch.float16}
 METRICS = ('mIoU', 'mF1', 'OA', 'mAcc', 'mPrecision')
+DISPLAY_LOSS_FIELDS = (*LOSS_FIELDS[1:], 'loss')
+DISPLAY_VAL_METRICS = ('mIoU', 'mF1', 'mAcc', 'OA', 'mPrecision')
 EPOCH_FIELDS = (
     'epoch', 'lr', 'next_lr', *(f'train_{name}' for name in LOSS_FIELDS),
     *(f'train_crop_{name}' for name in METRICS), 'train_samples', 'train_valid_pixels',
     'train_time_s', 'epoch_optimizer_updates', 'optimizer_updates', 'global_iter', 'all_ignore_batches',
     'fp16_overflow_batches', *(f'val_patch_{name}' for name in LOSS_FIELDS),
     *(f'val_tile_{name}' for name in METRICS), 'val_samples', 'val_tiles', 'val_patch_valid_pixels',
-    'val_tile_valid_pixels', 'val_time_s', 'peak_allocated_mib', 'peak_reserved_mib',
+    'val_tile_valid_pixels', 'val_time_s', 'val_peak_allocated_mib', 'val_peak_reserved_mib',
+    'peak_allocated_mib', 'peak_reserved_mib',
     'is_best', 'best_epoch', 'best_val_miou',
 )
 CLASS_FIELDS = ('epoch', 'split', 'class_id', 'class_name', 'support_pixels', 'iou', 'f1', 'precision', 'recall')
@@ -134,11 +138,13 @@ def parse_args(argv=None):
     return args
 
 
-def resolve_config(args):
-    cfg = read_json(project_path(args.config))
-    top = {'name', 'dataset_config', 'model_config', 'work_dir_root', 'seed', 'device', 'precision',
+def resolve_config(args, source_bytes=None):
+    cfg = read_json(project_path(args.config)) if source_bytes is None else json.loads(source_bytes)
+    top = {'dataset_config', 'model_config', 'work_dir_root', 'seed', 'device', 'precision',
            'deterministic', 'cudnn_benchmark', *SECTION_KEYS}
-    validate_keys(cfg, top, {'data_root', 'hiera_checkpoint'}, 'experiment')
+    validate_keys(cfg, top, {'name', 'work_dir', 'data_root', 'hiera_checkpoint'}, 'experiment')
+    if cfg.get('name') is None:
+        cfg['name'] = args.config.stem
     for name, keys in SECTION_KEYS.items():
         validate_keys(cfg[name], keys, set(), name)
     for value, section, key in (
@@ -151,6 +157,10 @@ def resolve_config(args):
     validate_config(cfg)
     for key in ('dataset_config', 'model_config', 'work_dir_root'):
         cfg[key] = str(project_path(cfg[key]))
+    work_dir = args.work_dir if args.work_dir is not None else cfg.get('work_dir')
+    if work_dir is None:
+        work_dir = Path(cfg['work_dir_root']) / cfg['name']
+    cfg['work_dir'] = str(project_path(work_dir))
     dataset_config, model_config = (read_json(Path(cfg[key])) for key in ('dataset_config', 'model_config'))
     for key, override, default in (
         ('data_root', args.data_root, dataset_config['data_root']),
@@ -267,15 +277,21 @@ def write_jsonl(stream, record):
 
 
 def train_epoch(model, loader, optimizer, scaler, criterion, device, epoch, cfg, logger, steps, progress):
-    start = previous = window_start = perf_counter()
+    start = perf_counter()
     window_wait = 0.0
     samples = updates = window_iters = 0
+    window_valid_batches = window_valid_pixels = 0
     skips = {'all_ignore': 0, 'fp16_overflow': 0}
     window_skips = dict(skips)
     totals = PixelLossTotals(criterion, device)
     confusion = MulticlassConfusion(criterion.num_classes, criterion.ignore_index, device)
     lr = optimizer.param_groups[0]['lr']
     max_epochs = cfg['runner']['max_epochs']
+    interval, iters_per_epoch = cfg['logging']['interval'], len(loader)
+    # Stage detached FP32 CE sums for CPU reduction after the existing logging sync.
+    window_sums = torch.empty((min(interval, iters_per_epoch), len(HEADS)), dtype=torch.float32,
+                              device='cpu', pin_memory=torch.device(device).type == 'cuda')
+    previous = window_start = perf_counter()
     for i, batch in enumerate(loader, start=1):
         window_wait += perf_counter() - previous
         global_iter = progress['global_iter'] + i
@@ -289,31 +305,39 @@ def train_epoch(model, loader, optimizer, scaler, criterion, device, epoch, cfg,
         else:
             skips[skipped] += 1
             window_skips[skipped] += 1
+            logger.warning('Epoch(train) [%d/%d][%d/%d] optimizer update skipped: %s',
+                           epoch, max_epochs, i, iters_per_epoch, skipped)
         if valid:
             totals.update(sums, valid)
+            window_sums[window_valid_batches].copy_(sums, non_blocking=True)
+            window_valid_batches += 1
+            window_valid_pixels += valid
             # Dataset validated the targets; argmax supplies legal predictions.
             confusion.update(prediction, target, check_ids=False)
         batch_size = batch['image'].shape[0]
         samples += batch_size
         window_iters += 1
-        if i % cfg['logging']['interval'] == 0 or i == len(loader):
-            losses = criterion.means(sums.cpu() if valid else None, valid)
+        if i % interval == 0 or i == iters_per_epoch:
             torch.cuda.synchronize(device)
             now = perf_counter()
+            losses = criterion.means(window_sums[window_valid_batches - 1] if valid else None, valid)
+            window_losses = criterion.means(window_sums[:window_valid_batches].sum(dim=0, dtype=torch.float64),
+                                            window_valid_pixels)
             eta = ((progress['train_time_s'] + now - start) / global_iter
-                   * (max_epochs * len(loader) - global_iter))
+                   * (max_epochs * iters_per_epoch - global_iter))
             record = dict(timestamp=timestamp(), epoch=epoch, max_epochs=max_epochs, iteration=i, global_iter=global_iter,
                           lr=lr, batch_size=batch_size, valid_pixels=valid, skip_reason=skipped,
                           window_skips=dict(window_skips), optimizer_updates=progress['optimizer_updates'] + updates,
                           mean_iter_time_s=(now - window_start) / window_iters,
-                          mean_data_time_s=window_wait / window_iters, train_eta_s=eta, **losses, **cuda_memory(device))
+                          mean_data_time_s=window_wait / window_iters, train_eta_s=eta, **losses,
+                          **{f'window_{key}': value for key, value in window_losses.items()}, **cuda_memory(device))
             write_jsonl(steps, record)
-            logger.info('Epoch(train) [%d/%d][%d/%d] global=%d lr=%.3e ETA=%s loss=%s valid=%d '
-                        'batch=%d skip=%s window_skips=%s mean_iter=%.3fs mean_data=%.3fs peak_allocated=%.0fMiB',
-                        epoch, max_epochs, i, len(loader), global_iter, lr, timedelta(seconds=int(eta)),
-                        losses, valid, batch_size, skipped, window_skips, record['mean_iter_time_s'],
-                        record['mean_data_time_s'], record['peak_allocated_mib'])
+            logger.info('Epoch(train) [%d/%d][%d/%d] lr: %.3e, eta: %s, time: %.3f, data_time: %.3f, memory: %.0f, %s',
+                        epoch, max_epochs, i, iters_per_epoch, lr, timedelta(seconds=int(eta)),
+                        record['mean_iter_time_s'], record['mean_data_time_s'], record['peak_allocated_mib'],
+                        format_log_values(window_losses, DISPLAY_LOSS_FIELDS), extra={'global_iter': global_iter})
             window_iters, window_wait = 0, 0.0
+            window_valid_batches = window_valid_pixels = 0
             window_skips = dict.fromkeys(skips, 0)
             window_start = perf_counter()
         previous = perf_counter()
@@ -324,7 +348,7 @@ def train_epoch(model, loader, optimizer, scaler, criterion, device, epoch, cfg,
             **{f'train_crop_{k}': metrics[k] for k in METRICS},
             'train_samples': samples, 'train_valid_pixels': totals.valid_pixels, 'train_time_s': perf_counter() - start,
             'epoch_optimizer_updates': updates, 'optimizer_updates': progress['optimizer_updates'] + updates,
-            'global_iter': progress['global_iter'] + len(loader), 'all_ignore_batches': skips['all_ignore'],
+            'global_iter': progress['global_iter'] + iters_per_epoch, 'all_ignore_batches': skips['all_ignore'],
             'fp16_overflow_batches': skips['fp16_overflow']}
 
 
@@ -341,6 +365,8 @@ def save_visualization(root, meta, label, logits, colors):
 
 @torch.inference_mode()
 def validate(model, loader, criterion, device, cfg, vis_dir, colors):
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
     start = perf_counter()
     model.eval()
     evaluation = cfg['evaluation']
@@ -385,10 +411,14 @@ def validate(model, loader, criterion, device, cfg, vis_dir, colors):
         del outputs, x, target
     finish(tile)
     metrics = confusion.compute()
-    return ({**{f'val_patch_{k}': v for k, v in totals.compute().items()},
+    val_losses = totals.compute()
+    torch.cuda.synchronize(device)
+    val_memory = {f'val_{key}': value for key, value in cuda_memory(device).items()}
+    return ({**{f'val_patch_{k}': v for k, v in val_losses.items()},
              **{f'val_tile_{k}': metrics[k] for k in METRICS}, 'val_samples': len(loader.dataset),
              'val_tiles': len(finished_tiles), 'val_patch_valid_pixels': totals.valid_pixels,
-             'val_tile_valid_pixels': metrics['valid_pixels'], 'val_time_s': perf_counter() - start}, metrics)
+             'val_tile_valid_pixels': metrics['valid_pixels'], 'val_time_s': perf_counter() - start,
+             **val_memory}, metrics)
 
 
 def data_protocol(cfg, dataset_config, model_config, train_set, val_set):
@@ -427,7 +457,7 @@ def append_epoch_metrics(epoch, metrics, classes, class_writer, confusion_stream
     logger.info('Class                 support       IoU        F1 Precision    Recall')
     for name, values in zip(classes, metrics['per_class']):
         class_writer.writerow(dict(epoch=epoch, split='val_tile', class_name=name, **values))
-        printable = ['N/A' if values[k] is None else f'{values[k]:.4f}' for k in ('iou', 'f1', 'precision', 'recall')]
+        printable = [format_log_value(values[key]) for key in ('iou', 'f1', 'precision', 'recall')]
         logger.info('%-20s %9d %9s %9s %9s %9s', name, values['support_pixels'], *printable)
 
 
@@ -449,7 +479,7 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
     val_set = build_dataset(cfg['dataset_config'], 'val', data_root=cfg['data_root'])
     train_loader, val_loader, generators = prepare_loaders(cfg, train_set, val_set)
     metadata, identity = data_protocol(cfg, dataset_config, model_config, train_set, val_set)
-    root_cfg, checkpoint_dir, log_dir = (work_dir / name for name in ('configs', 'checkpoints', 'logs'))
+    root_cfg, log_dir = work_dir / 'configs', work_dir / 'logs'
     max_epochs = cfg['runner']['max_epochs']
     checkpoint_options = cfg['checkpoint']
     progress = summary['progress']
@@ -461,7 +491,7 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
         resume = load_checkpoint(resume_source, 'last')
         validate_resume(resume, identity, max_epochs, len(train_loader), cfg['precision'])
         progress = dict(resume['progress'])
-        summary.update(progress=progress, parent_experiment=str(resume_source.parent.parent),
+        summary.update(progress=progress, parent_experiment=str(checkpoint_work_dir(resume_source)),
                        parent_run_id=resume['run_id'], resumed_after_epoch=progress['epoch'], last_checkpoint=str(resume_source))
 
     model = SAM2UNet(checkpoint_path=cfg['hiera_checkpoint'] if resume is None else None,
@@ -473,7 +503,7 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_epochs, eta_min=cfg['lr_scheduler']['eta_min'])
     scaler = torch.amp.GradScaler('cuda') if cfg['precision'] == 'fp16' else None
     criterion = DeepSupervisionCE(train_set.num_classes, train_set.ignore_index, cfg['loss']['head_weights'])
-    best_path, last_path = checkpoint_dir / 'best.pth', checkpoint_dir / 'last.pth'
+    best_path, latest_path = work_dir / BEST_CHECKPOINT, work_dir / LATEST_CHECKPOINT
     if resume is not None:
         model.load_state_dict(resume['model_state_dict'], strict=True)
         optimizer.load_state_dict(resume['optimizer'])
@@ -494,14 +524,21 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
     environment.update(gpu_total_memory_mib=torch.cuda.get_device_properties(device).total_memory / 1024**2,
                        cudnn_deterministic=torch.backends.cudnn.deterministic, cudnn_benchmark=torch.backends.cudnn.benchmark,
                        deterministic_algorithms=torch.are_deterministic_algorithms_enabled())
-    for path in (root_cfg, checkpoint_dir):
-        path.mkdir(parents=True, exist_ok=True)
-    for name, contents in (('experiment_config', cfg), ('dataset_config', {**dataset_config, 'data_root': cfg['data_root']}),
+    environment['source_sha256'] = {
+        name: sha256((PROJECT_ROOT / name).read_bytes()).hexdigest()
+        for name in ('train.py', 'SAM2UNet.py', 'utils/inference.py', 'utils/checkpoint.py')
+    }
+    root_cfg.mkdir(parents=True, exist_ok=True)
+    for name, contents in (('dataset_config', {**dataset_config, 'data_root': cfg['data_root']}),
                            ('model_config', {**model_config, 'pretrained_checkpoint': cfg['hiera_checkpoint']}),
                            ('split_manifest', metadata['split_manifest'])):
         write_json(root_cfg / f'{name}.json', contents)
-    run_config = dict(**cfg, work_dir=str(work_dir), resume_from=summary['resume_from'],
+    validation_protocol = dict(inference_mode=cfg['evaluation']['inference_mode'],
+                               input_size=list(val_set.patch_shape), batch_size=val_loader.batch_size,
+                               precision=cfg['precision'], tile_fusion=cfg['evaluation']['tile_fusion'])
+    run_config = dict(**cfg, resume_from=summary['resume_from'],
                       data_protocol=metadata, parameters=params, steps_per_epoch=len(train_loader),
+                      validation_protocol=validation_protocol,
                       timing='window wall time with CUDA synchronization at logging boundaries; data time is host batch wait')
     write_json(log_dir / 'environment.json', environment)
     write_json(log_dir / 'run_config.json', run_config)
@@ -523,10 +560,21 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
             lr = optimizer.param_groups[0]['lr']
             training = train_epoch(model, train_loader, optimizer, scaler, criterion, device, epoch, cfg, logger, steps, progress)
             scheduler.step()
+            train_memory = cuda_memory(device)
+            logger.info('Epoch(train) [%d/%d] %s, train_crop_OA: %s, time: %.3f, memory: %.0f',
+                        epoch, max_epochs, format_log_values(training, DISPLAY_LOSS_FIELDS, 'train_'),
+                        format_log_value(training['train_crop_OA']), training['train_time_s'],
+                        train_memory['peak_allocated_mib'])
+            epoch_memory = train_memory
             validation, metrics = {}, None
             if epoch % cfg['evaluation']['interval'] == 0 or epoch == max_epochs:
                 validation, metrics = validate(model, val_loader, criterion, device, cfg,
                                                work_dir / 'visualizations' / f'epoch_{epoch:03d}', colors)
+                epoch_memory = {key: max(value, validation[f'val_{key}']) for key, value in train_memory.items()}
+                logger.info('Epoch(val) [%d/%d] loss: %s, %s, time: %.3f, memory: %.0f',
+                            epoch, max_epochs, format_log_value(validation['val_patch_loss']),
+                            format_log_values(validation, DISPLAY_VAL_METRICS, 'val_tile_'),
+                            validation['val_time_s'], validation['val_peak_allocated_mib'])
             score = validation.get('val_tile_mIoU')
             improved = is_better(score, progress['best_val_miou'])
             next_progress = dict(progress, epoch=epoch, global_iter=training['global_iter'],
@@ -537,11 +585,11 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
             checkpoint = dict(format_version=FORMAT_VERSION, model_state_dict=model.state_dict(),
                               identity=identity, metadata=metadata, progress=next_progress, run_id=summary['run_id'])
             if checkpoint_options['save_last']:
-                save_checkpoint(last_path, dict(checkpoint, kind='last', optimizer=optimizer.state_dict(),
+                save_checkpoint(latest_path, dict(checkpoint, kind='last', optimizer=optimizer.state_dict(),
                                                 scheduler=scheduler.state_dict(), scaler=scaler.state_dict() if scaler else None,
                                                 rng=capture_rng(generators, device), experiment_config=run_config))
-                summary.update(last_checkpoint=str(last_path), progress=next_progress)
-                logger.info('Saved last checkpoint for epoch %d to %s', epoch, last_path)
+                summary.update(last_checkpoint=str(latest_path), progress=next_progress)
+                logger.info('Saved latest checkpoint for epoch %d to %s', epoch, latest_path)
             if improved and checkpoint_options['save_best']:
                 save_checkpoint(best_path, best_payload(checkpoint))
                 summary.update(best_checkpoint=str(best_path), best_checkpoint_epoch=epoch)
@@ -550,29 +598,34 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
             summary['progress'] = progress
             record = dict(epoch=epoch, lr=lr, next_lr=optimizer.param_groups[0]['lr'], is_best=improved,
                           best_epoch=progress['best_epoch'], best_val_miou=progress['best_val_miou'],
-                          **training, **validation, **cuda_memory(device))
+                          **training, **validation, **epoch_memory)
             epoch_writer.writerow(record)
             append_epoch_metrics(epoch, metrics, metadata['classes'], class_writer, matrices, logger)
             epochs.flush()
             per_class.flush()
             summary['last_epoch_metrics'] = record
-            write_json(checkpoint_dir / 'checkpoint_meta.json',
+            write_json(work_dir / 'checkpoint_meta.json',
                        {key: summary[key] for key in ('run_id', 'last_checkpoint', 'best_checkpoint',
                                                      'best_checkpoint_epoch', 'progress')})
             write_json(state_path, summary)
-            logger.info('Epoch %d/%d train_loss=%.5f val_patch_loss=%s val_tile_mIoU=%s best=%s',
-                        epoch, max_epochs, training['train_loss'], validation.get('val_patch_loss'), score, progress['best_val_miou'])
+            if improved:
+                logger.info('Best mIoU: %s, best_epoch: %d', format_log_value(score), epoch)
 
 
 def main(args):
-    cfg, dataset_config, model_config = resolve_config(args)
+    source_bytes = project_path(args.config).read_bytes()
+    cfg, dataset_config, model_config = resolve_config(args, source_bytes)
     if not torch.cuda.is_available():
         raise RuntimeError('Supervised SAM2-UNet training requires CUDA')
     resume_source = None if args.resume_from is None else project_path(args.resume_from)
-    work_dir = (Path(cfg['work_dir_root']) / cfg['name'] / datetime.now().strftime('run_%Y%m%d_%H%M%S_%f')
-                if args.work_dir is None else project_path(args.work_dir))
+    work_dir = Path(cfg['work_dir'])
     if work_dir == Path(cfg['data_root']) or Path(cfg['data_root']) in work_dir.parents:
         raise ValueError('Choose an experiment output directory outside the prepared dataset')
+    log_path = work_dir / datetime.now().strftime('%Y%m%d_%H%M%S.log')
+    reserved = {log_path.name, 'configs', 'logs', 'visualizations', '.sam2unet-run',
+                LATEST_CHECKPOINT, BEST_CHECKPOINT, 'checkpoint_meta.json'}
+    if args.config.name.casefold() in {name.casefold() for name in reserved}:
+        raise ValueError(f'Experiment config name conflicts with an output name: {args.config.name}')
     claim_output_dirs(work_dir)
     start = perf_counter()
     state_path = work_dir / 'logs' / 'summary.json'
@@ -581,9 +634,13 @@ def main(args):
     summary = dict(status='running', started_at=timestamp(), experiment=cfg['name'], run_id=uuid4().hex,
                    work_dir=str(work_dir), resume_from=str(resume_source) if resume_source else None,
                    progress=progress, last_checkpoint=None, best_checkpoint=None, best_checkpoint_epoch=None)
-    with run_logger(work_dir / 'logs' / 'train.log') as logger:
+    with run_logger(log_path) as logger:
+        state_path.parent.mkdir(exist_ok=True)
         write_json(state_path, summary)
         try:
+            with atomic_file(work_dir / f'source_{args.config.name}', 'wb') as stream:
+                stream.write(source_bytes)
+            write_json(work_dir / args.config.name, cfg)
             train(cfg, dataset_config, model_config, work_dir, resume_source, logger, summary, state_path)
             summary['status'] = 'completed'
         except (Exception, KeyboardInterrupt) as error:
@@ -599,7 +656,7 @@ def main(args):
                 logger.exception('Could not publish %s', state_path)
                 if summary['status'] == 'completed':
                     raise
-            logger.info('Training status=%s elapsed=%.2fs', summary['status'], summary['elapsed_s'])
+            logger.info('Training status: %s, time: %.3f', summary['status'], summary['elapsed_s'])
 
 
 if __name__ == '__main__':

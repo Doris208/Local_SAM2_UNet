@@ -4,65 +4,99 @@
 
 ## 配置与训练
 
-路径相对于仓库根目录解析。CLI 显式覆盖实验 JSON，数据路径和 Hiera 权重路径可从实验 JSON 或各自引用的配置继承。默认输出为 `work_dir_root/<name>/run_<timestamp>/`，也可以用 `--work-dir` 指定新目录。`--batch-size` 调整 Train，原始 tile 验证固定使用 Val batch size 1。[实验配置](../configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json)
+路径相对于仓库根目录解析。CLI 显式覆盖实验 JSON，数据路径和 Hiera 权重路径可从实验 JSON 或各自引用的配置继承。输出目录依次采用 CLI `--work-dir`、实验 JSON 的 `work_dir`、`work_dir_root/name`。JSON 中的 `work_dir` 可省略或设为 `null`，`name` 缺省时使用配置文件 stem。Baseline 默认目录为 `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512`。目标目录已有内容时，启动会报错并提示选择新目录。`--batch-size` 调整 Train，原始 tile 验证固定使用 Val batch size 1。[实验配置](../configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json)
 
 | 项目 | 默认值 |
 | --- | --- |
-| 训练 | 20 Epoch，batch size 1，4 workers，pin memory |
+| 训练 | 100 Epoch，batch size 4，4 workers，pin memory，`drop_last=false` |
 | 输入 | Train 512×512 在线随机裁剪，Val 1024×1024 原始 Patch |
-| 优化器 | AdamW，LR `0.001`，weight decay `0.0005`，betas `(0.9, 0.999)` |
+| 优化器 | AdamW，LR `0.0005`，weight decay `0.0005`，betas `(0.9, 0.999)` |
 | 调度 | Epoch-based CosineAnnealingLR，`eta_min=1e-7` |
 | 深监督 | 主头、side1、side2 的 CE 权重分别为 `1.0`、`0.4`、`0.4` |
 | 精度 | CUDA BF16，可显式选择 `fp32` 或 `fp16` |
-| 验证 | 每轮完整 Val，窗口 512×512，步长 512×512，按 tile mIoU 选 best |
+| 验证 | 每轮完整 Val，batch size 1，BF16 Whole，每张 1024×1024 Patch 一次前向，按 tile mIoU 选 best |
 | 随机性 | Seed 2026，Train shuffle，Val 按 tile 分组，cuDNN benchmark 和确定性算法默认关闭 |
 
 原始 Hiera Large 初始化沿用 02B。每轮恢复训练状态时保留原始 Hiera 的 eval 状态，使梯度经冻结 Block 回传到可训练 Adapter。AdamW 接收 `requires_grad=True` 的参数，运行配置记录总参数、可训练与冻结参数，以及保留且未参与前向的 `up4`。BF16 要求显卡原生支持。FP16 使用 GradScaler，并记录梯度溢出跳步。正式入口要求 CUDA。
+
+203 张训练 Patch 每轮组成 51 个 Batch。100 轮预计共 5100 次迭代，实际优化器更新数以跳步统计为准。
 
 每个分支以 FP32 对有效像元的 CE 求和，使用有效像元数做分母，整轮沿用同一归约。全 ignore Batch 跳过前向和优化器更新。有限 Loss 的 FP16 溢出 Batch 计入像元 Loss 和 crop 指标，并单独计入跳步。整轮无更新时退出。余弦调度在每次成功训练的 Epoch 后更新一次。硬件和 PyTorch 版本的变化可能改变浮点结果。
 
 ## 独立验证与指标
 
-验证使用 `eval()` 与 `inference_mode()`。Whole 一次处理完整 Patch。Slide 将三个分支分别以 FP32 累加，再除以窗口覆盖次数。边窗对齐边界，窗口大小满足 Hiera 位置编码约束。02D 验证使用原尺寸 Patch，遇到 Val Resize 配置会报错。三分支 CE 记录为 `val_patch_*`，重叠离线 Patch 会重复贡献 Loss。
+验证使用 `eval()`、`inference_mode()` 和配置指定的 CUDA 精度。默认 Whole 将完整的 `[1,3,1024,1024]` 输入送入一次前向，得到三个 `[1,6,1024,1024]` Logits。显式选择 `evaluation.inference_mode: "slide"` 时才使用 `crop_size` 和 `stride`，可通过更小的步长设置重叠窗口，再以 FP32 平均各分支 Logits。验证使用原尺寸 Patch，遇到 Val Resize 配置会报错。三分支 CE 记录为 `val_patch_*`，重叠离线 Patch 会重复贡献 Loss。
 
 按原始 tile ID 排序后，CPU 一次累计一幅 tile 的主头 Logits，重建索引 GT，检查重叠 GT 逐像元一致以及整幅覆盖，然后对平均 Logits 执行 Argmax。混淆矩阵行是 GT，列是预测，每个原始有效像元计一次。六个类别都参与统计，`255` 排除。汇总提供 OA（aAcc）、mIoU、mF1、mAcc 和 mPrecision，逐类提供 IoU、F1、Precision、Recall 及 GT 支持像元数。零分母记为 JSON `null` 或 CSV 空值，并从对应宏平均排除。验证没有任何有效像元时 mIoU 为 `null`，无法更新 best。
 
 ## Checkpoint 与恢复
 
-- `last.pth` 在每个完整 Epoch 后原子更新，包含模型、AdamW、Scheduler、适用的 GradScaler、Epoch、全局迭代和更新数、当时最佳状态、有效配置及随机状态。随机状态包含 Python、NumPy、PyTorch CPU、当前 CUDA 设备和两套 DataLoader generator。
-- `best.pth` 仅在原始 Val tile mIoU 严格提高时更新，包含模型和训练／数据协议。分数相同保留较早的 Epoch。磁盘检查为临时写入保留空间。
-- `--resume-from` 接收可信的本项目 `last.pth`，并要求显式新 `--work-dir`。恢复前核对原定总 Epoch、优化器和调度、精度、种子、批量配置、模型和类别信息，以及划分清单和 Patch 清单摘要。采用 `weights_only=True` 读取，继承此前最佳模型一次，然后从下一个 Epoch 续训。若最新 Epoch 更新了 mIoU 而 `best.pth` 写入中断，可从同 Epoch 的 `last.pth` 恢复最佳权重。对于其他历史最佳，保留源 `last.pth` 同目录的 `best.pth`。恢复按完整 Epoch 边界进行，父实验日志留在原目录。
+- `latest.pth` 在每个完整 Epoch 后原子更新，包含模型、AdamW、Scheduler、适用的 GradScaler、Epoch、全局迭代和更新数、当时最佳状态、有效配置及随机状态。随机状态包含 Python、NumPy、PyTorch CPU、当前 CUDA 设备和两套 DataLoader generator。
+- `best_mIoU.pth` 仅在原始 Val tile mIoU 严格提高时更新，包含模型和训练／数据协议。分数相同保留较早的 Epoch。磁盘检查为临时写入保留空间。
+- `--resume-from` 接收可信的本项目 `latest.pth` 或旧实验的 `checkpoints/last.pth`，并要求显式指定新 `--work-dir`。恢复前核对原定总 Epoch、优化器和调度、精度、种子、批量配置、模型和类别信息，以及划分清单和 Patch 清单摘要。采用 `weights_only=True` 读取，从下一个完整 Epoch 续训。历史最优权重从源目录的 `best_mIoU.pth` 或旧版 `best.pth` 继承一次。若最新 Epoch 的最佳权重写入中断，可从同 Epoch 的恢复权重重建。旧实验续训需使用与 Checkpoint 匹配的原配置和验证模式。
 
 ## 实验产物
 
 | 目录 | 内容 |
 | --- | --- |
-| `configs/` | 生效的实验、模型、数据配置及固定划分 |
-| `checkpoints/` | `best.pth`、`last.pth`、`checkpoint_meta.json` |
-| `logs/` | `train.log`、窗口耗时和跳步 `train_steps.jsonl`、`train_epochs.csv`、`per_class_metrics.csv`、`val_confusion.jsonl`、`run_config.json`、`environment.json`、`summary.json` |
+| 实验根目录 | `source_<配置文件名>`、`<配置文件名>`、`YYYYMMDD_HHMMSS.log`、`latest.pth`、`best_mIoU.pth`、`checkpoint_meta.json` |
+| `configs/` | `dataset_config.json`、`model_config.json`、`split_manifest.json` |
+| `logs/` | 窗口耗时和跳步 `train_steps.jsonl`、`train_epochs.csv`、`per_class_metrics.csv`、`val_confusion.jsonl`、`run_config.json`、`environment.json`、`summary.json` |
 | `visualizations/epoch_NNN/<stem>/` | 固定 Val Patch 的 `input.png`、`gt.png`、`prediction.png` |
 
-迭代日志默认每 20 步和 Epoch 最后一步记录。耗时按日志窗口进行 CUDA 同步，数据时间代表主进程等待 Batch 的时间，显存区分峰值 allocated 与 reserved。指标以 0–1 小数记录。`summary.json` 记录 running、completed、failed 或 interrupted。三张可视化图使用离线 Patch 尺寸，GT 和主头预测复用 02A 的 RGB palette。
+原始和生效配置用同一配置文件名区分，原始副本带 `source_` 前缀。`environment.json` 保存实际 Git commit 和关键源码的 SHA-256，Git 信息不可用时记录为 `unavailable`。`checkpoint_meta.json` 记录最新和最佳 Epoch、最佳 mIoU 及权重路径。
+
+`run_config.json` 的 `validation_protocol` 记录推理模式、输入尺寸、batch size、精度和 tile 融合开关。`summary.json` 记录 running、completed、failed 或 interrupted。
+
+### 训练与验证日志
+
+主日志同时写入控制台和实验根目录的 `YYYYMMDD_HHMMSS.log`。每隔 `logging.interval` 步（正式配置为 10）及每轮末尾输出一次，即使最后一个区间未满。文本文件的常规迭代行末尾还记录 `global_iter`。全 ignore 和 FP16 梯度溢出跳步以 `WARNING` 提示，NaN、Inf、CUDA OOM 等训练或验证失败以 `ERROR` 记录。
+
+| 字段 | 统计口径 |
+| --- | --- |
+| `lr` | 当前 Epoch 使用的学习率，以科学计数法显示，尾数保留三位小数。 |
+| `eta` | 按已完成迭代和训练耗时估算剩余训练时间，使用 `timedelta` 格式。独立验证及 Checkpoint 写入耗时不计入。 |
+| `time` | 迭代行记录最近日志区间内每步平均墙钟耗时，沿用日志边界的 CUDA 同步。Epoch 汇总记录对应训练或验证阶段的总耗时。单位为秒，保留三位小数。 |
+| `data_time` | 日志区间内主进程等待 DataLoader 返回 Batch 的平均时间。单位为秒，保留三位小数。 |
+| `memory` | 当前训练或独立验证阶段的 PyTorch CUDA 峰值 allocated 显存，单位 MiB，以整数显示。训练迭代显示该阶段截至当前的峰值。 |
+| `loss_main`、`loss_aux1`、`loss_aux2`、`loss` | 迭代行将区间内各头 CE sums 除以区间内有效像元总数。训练汇总使用整轮有效像元，验证汇总的 `loss` 使用 `val_patch_loss`。总 Loss 沿用配置中的 `loss.head_weights`。 |
+| `train_crop_OA` | 整轮训练 Crop 混淆矩阵的 OA。 |
+| `mIoU`、`mF1`、`mAcc`、`OA`、`mPrecision` | 原始 Val tile 融合后的去重指标。验证后同时输出一次六类别 IoU、F1、Precision、Recall 和 Support 表。 |
+
+文本 Loss 和评价指标保留四位小数，指标沿用 0–1 口径，无定义的指标或无有效像元的 Loss 显示 `N/A`。`Best mIoU` 在原始精度的 Val tile mIoU 严格提高时输出。JSONL、CSV、`summary.json` 和 Checkpoint 元数据保留原始精度，未定义的值写作 JSON `null` 或 CSV 空值。
+
+`train_steps.jsonl` 的 `loss*` 仍为记录点当前 Batch 的 Loss，新增 `window_loss`、`window_loss_main`、`window_loss_aux1`、`window_loss_aux2` 记录区间平均值。已有全局迭代、Batch 大小、有效像元、跳步、耗时和 allocated／reserved 显存诊断字段继续记录。`train_epochs.csv` 保留三个验证分支 Loss、独立验证耗时及显存峰值。`peak_allocated_mib` 和 `peak_reserved_mib` 仍取训练与验证阶段的最大值。
+
+固定样本的 `input.png`、`gt.png` 和 `prediction.png` 共用原始 Patch 的 1024×1024 像元网格。预测图逐像元取主头 Argmax，再用 02A 的 RGB palette 着色。同一次 Whole 前向的输出用于三分支 CE、预测图和原始 tile 融合。
 
 ## 远端调用
 
 ```bash
 cd /root/projects/Local_SAM2_UNet
 conda activate doris
-CUDA_VISIBLE_DEVICES=0 python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
+python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
 ```
 
-`bash train.sh` 使用同一配置，可接收 `--work-dir`、`--data-root`、`--hiera-checkpoint`、`--epochs`、`--batch-size`、`--num-workers`、`--lr`、`--seed`、`--precision` 和 `--resume-from`。续训示例中的原实验需有尚未完成的 Epoch。
+显式指定目录可用于单独管理另一轮运行。
 
 ```bash
-bash train.sh --resume-from /path/to/parent/checkpoints/last.pth --work-dir /path/to/new_run
+python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json \
+  --work-dir /root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512_repeat
 ```
 
-02E 用远端实际 CUDA 测试权重加载、模型前后向、AMP、梯度与更新、显存、完整 Val 滑窗融合、真实 Checkpoint 写入和恢复。现有 `test.py`、`eval.py` 仍使用二分类接口，六类别独立测试由 02G 接入。
+`bash train.sh` 使用同一配置，CLI 参数可用于调试或特殊实验。续训示例中的原实验需有尚未完成的 Epoch。Batch size 4 的显存占用和正式训练稳定性需在远端验证。CUDA 显存不足时会报错并记录失败状态。
+
+```bash
+bash train.sh --resume-from /path/to/parent/latest.pth --work-dir /path/to/new_run
+```
+
+现有 `test.py`、`eval.py` 仍使用二分类接口，六类别独立测试由 02G 接入。
 
 ## 参考实现
 
 - 沿用原有 `train.py` 的 Epoch 循环、冻结模块混合状态、AdamW、余弦调度和固定样本记录，以及 `utils/logging_utils.py` 的运行目录保护和原子保存。[原版 SAM2-UNet train.py](https://github.com/WZH0120/SAM2-UNet/blob/main/train.py)
 - PSSAL-DA 的 `tools/train.py`、`tools/test.py` 和 `mmseg/apis/train.py` 提供配置和类别元信息参考。参考损失、累积指标、独立验证、默认运行与调度配置，以及 Checkpoint 空间和恢复校验。[训练入口](https://github.com/Doris208/PSSAL-DA/blob/main/tools/train.py) · [CE](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/models/losses/cross_entropy_loss.py) · [指标](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/metrics.py) · [评价 Hook](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/eval_hooks.py) · [Checkpoint 策略](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/checkpoint_policy.py) · [恢复计划](https://github.com/Doris208/PSSAL-DA/blob/main/tools/doris_checkpoint_plan.py)
+- 实验根目录解析、配置快照和时间戳日志借鉴 PSSAL-DA 的 `tools/train.py`、默认运行配置和实际 HRDA 实验配置。滚动 `latest.pth`、按 mIoU 保存 best 及目录和续训校验参考其 Checkpoint 工具，保存周期沿用本项目的 Epoch。[默认运行配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/_base_/default_runtime.py) · [实验配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/hrda/goji26IRRG2goji30RGB_hrda_3vi_proto_struct_edge.py) · [滚动与最佳权重](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/doris_checkpoint.py)
+- 日志显示参考 `PrecisionLoggerHook` 的进度、学习率、ETA、耗时、allocated 峰值和字段筛选，以及文本与原始精度结构化记录的独立输出。沿用 Python logging 的控制台和文件 Handler，间隔由本项目 JSON 配置指定。[PrecisionLoggerHook](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/precision_logger.py) · [Logger](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/logger.py) · [默认运行配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/_base_/default_runtime.py)
 - 参考 PSSAL-DA 和 HRDA 的 `encoder_decoder.py` 实现窗口边界对齐、Logits 与 `count_mat` 累积。HRDA 的 `tools/train.py`、`mmseg/apis/train.py` 和 `configs/_base_/` 提供配置快照与独立验证结构参考。本项目以原生 PyTorch 实现三头累加及 tile 重建。[PSSAL-DA](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/models/segmentors/encoder_decoder.py) · [HRDA](https://github.com/lhoyer/HRDA/blob/master/mmseg/models/segmentors/encoder_decoder.py)
 - GeoSeg 的 `train_supervision.py`、`tools/metric.py` 和 Vaihingen 配置供逐类别报告与最优模型策略参考。Torchvision v0.22.1 的 `references/segmentation/train.py`、`utils.py` 提供 AMP 状态和整数混淆矩阵参考。这里将包括 Clutter 在内的六类用于评价。[GeoSeg](https://github.com/WangLibo1995/GeoSeg/blob/main/train_supervision.py) · [Torchvision](https://github.com/pytorch/vision/tree/v0.22.1/references/segmentation) · [PyTorch 2.7 AMP](https://docs.pytorch.org/docs/2.7/notes/amp_examples.html)

@@ -11,6 +11,14 @@ from .logging_utils import atomic_file
 
 
 FORMAT_VERSION = 1
+LATEST_CHECKPOINT = 'latest.pth'
+BEST_CHECKPOINT = 'best_mIoU.pth'
+
+
+def checkpoint_work_dir(source):
+    if source.name == 'last.pth' and source.parent.name == 'checkpoints':
+        return source.parent.parent
+    return source.parent
 
 
 def capture_rng(generators, device):
@@ -114,7 +122,9 @@ def inherit_best(last, source, destination):
         # last is published first. Its model is authoritative if a best write was interrupted.
         best = best_payload(last)
     else:
-        best_path = source.with_name('best.pth')
+        best_names = ('best.pth', BEST_CHECKPOINT) if source.name == 'last.pth' else (BEST_CHECKPOINT, 'best.pth')
+        primary, fallback = (source.with_name(name) for name in best_names)
+        best_path = fallback if not primary.exists() and fallback.is_file() else primary
         best = load_checkpoint(best_path, 'best')
         fields = ('best_epoch', 'best_val_miou', 'best_run_id')
         if (best['identity'] != last['identity']

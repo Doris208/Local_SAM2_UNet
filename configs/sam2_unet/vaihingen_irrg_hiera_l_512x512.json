@@ -7,9 +7,9 @@
   "deterministic": false,
   "cudnn_benchmark": false,
   "device": "cuda",
-  "runner": {"type": "EpochBased", "max_epochs": 20},
-  "data": {"train_batch_size": 1, "val_batch_size": 1, "num_workers": 4, "pin_memory": true, "drop_last": false},
-  "optimizer": {"type": "AdamW", "lr": 0.001, "weight_decay": 0.0005, "betas": [0.9, 0.999]},
+  "runner": {"type": "EpochBased", "max_epochs": 100},
+  "data": {"train_batch_size": 4, "val_batch_size": 1, "num_workers": 4, "pin_memory": true, "drop_last": false},
+  "optimizer": {"type": "AdamW", "lr": 0.0005, "weight_decay": 0.0005, "betas": [0.9, 0.999]},
   "lr_scheduler": {"type": "CosineAnnealingLR", "eta_min": 0.0000001, "by_epoch": true},
   "loss": {"type": "CrossEntropyLoss", "head_weights": [1.0, 0.4, 0.4]},
   "precision": "bf16",
@@ -17,11 +17,11 @@
     "interval": 1,
     "metric": "mIoU",
     "save_best": "mIoU",
-    "inference_mode": "slide",
+    "inference_mode": "whole",
     "crop_size": [512, 512],
     "stride": [512, 512],
     "tile_fusion": true
   },
   "checkpoint": {"save_best": true, "save_last": true},
-  "logging": {"interval": 20, "vis_num_samples": 4}
+  "logging": {"interval": 10, "vis_num_samples": 4}
 }

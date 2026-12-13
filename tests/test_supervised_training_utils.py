@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext, redirect_stderr
 from io import StringIO
 import json
 import math
@@ -9,12 +10,16 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from PIL import Image
 import torch
+from torch.utils.data import DataLoader
 
 import train
-from utils.checkpoint import (FORMAT_VERSION, best_payload, capture_rng, inherit_best, is_better,
-                              load_checkpoint, restore_rng, save_checkpoint, validate_resume)
+from utils.checkpoint import (BEST_CHECKPOINT, FORMAT_VERSION, LATEST_CHECKPOINT, best_payload, capture_rng,
+                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, restore_rng,
+                              save_checkpoint, validate_resume)
 from utils.inference import TileAccumulator, check_hiera_size, infer_logits, slide_windows
+from utils.logging_utils import format_log_value, format_log_values, run_logger
 from utils.losses import DeepSupervisionCE, PixelLossTotals
 from utils.metrics import MulticlassConfusion
 
@@ -74,6 +79,7 @@ class LossTests(unittest.TestCase):
         model = Mock()
         optimizer = Mock(param_groups=[{'lr': .001}])
         steps = StringIO()
+        logger = Mock()
         batch = {'image': torch.empty(1, 3, 2, 2), 'label': torch.full((1, 2, 2), 255),
                  'meta': {'ignore_pixels': torch.tensor([4])}}
         cfg = {'runner': {'max_epochs': 1}, 'logging': {'interval': 20}, 'precision': 'fp32',
@@ -82,16 +88,148 @@ class LossTests(unittest.TestCase):
         with patch('train.torch.cuda.synchronize'), \
              patch('train.cuda_memory', return_value={'peak_allocated_mib': 0, 'peak_reserved_mib': 0}):
             with self.assertRaisesRegex(RuntimeError, 'without optimizer updates'):
-                train.train_epoch(model, [batch], optimizer, None, criterion, 'cpu', 1, cfg, Mock(), steps, progress)
+                train.train_epoch(model, [batch], optimizer, None, criterion, 'cpu', 1, cfg, logger, steps, progress)
         record = json.loads(steps.getvalue())
         self.assertEqual(record['window_skips'], {'all_ignore': 1, 'fp16_overflow': 0})
         self.assertEqual(record['valid_pixels'], 0)
         self.assertIsNone(record['loss'])
+        self.assertIsNone(record['window_loss'])
+        self.assertIn('all_ignore', logger.warning.call_args.args)
         model.assert_not_called()
         self.assertEqual(optimizer.mock_calls, [])
 
 
+class LoggingTests(unittest.TestCase):
+    def test_iteration_handlers_window_losses_and_diagnostics(self):
+        criterion = DeepSupervisionCE(2, 255, (1.0, .25, .5))
+        optimizer = Mock(param_groups=[{'lr': .0005}])
+        cfg = {'runner': {'max_epochs': 2}, 'logging': {'interval': 3}, 'precision': 'fp16',
+               'data': {'pin_memory': False}}
+        progress = {'global_iter': 8, 'train_time_s': 8., 'optimizer_updates': 4}
+        memory = {'peak_allocated_mib': 2543.125, 'peak_reserved_mib': 2789.234567}
+        first = torch.tensor([.12345678, .23456789, .3456789])
+        second = torch.tensor([4.1234567, 1.2345678, 2.3456789])
+        tiny = torch.tensor([1e-20, 2e-20, 3e-20])
+        skip = (0, None, None, None, 'all_ignore')
+        first_target = torch.zeros((1, 1, 2), dtype=torch.long)
+        second_target = torch.zeros((1, 1, 4), dtype=torch.long)
+        tiny_target = torch.zeros((1, 1, 1), dtype=torch.long)
+        iterations = [skip, (2, first, first_target, first_target, None),
+                      (4, second, second_target, second_target, 'fp16_overflow'), skip, skip, skip,
+                      (1, tiny, tiny_target, tiny_target, None), skip]
+        loader = [{'image': Mock(shape=(1,))}] * len(iterations)
+        console, steps = StringIO(), StringIO()
+        with TemporaryDirectory() as directory, redirect_stderr(console):
+            log_path = Path(directory) / '20261213_000000.log'
+            with run_logger(log_path) as logger, patch('train.train_step', side_effect=iterations), \
+                 patch('train.torch.cuda.synchronize') as synchronize, patch('train.cuda_memory', return_value=memory):
+                # Exercise the file formatter first to catch any LogRecord changes leaking to the console.
+                logger.handlers.reverse()
+                epoch = train.train_epoch(Mock(), loader, optimizer, None, criterion, 'cpu', 2, cfg, logger, steps, progress)
+            file_lines = log_path.read_text(encoding='utf-8').splitlines()
+
+        records = [json.loads(line) for line in steps.getvalue().splitlines()]
+        self.assertEqual([record['iteration'] for record in records], [3, 6, 8])
+        self.assertEqual(synchronize.call_count, 3)
+        full, ignored, tail = records
+        self.assertEqual((full['batch_size'], full['valid_pixels'], full['skip_reason'], full['optimizer_updates']),
+                         (1, 4, 'fp16_overflow', 5))
+        self.assertEqual(full['window_skips'], {'all_ignore': 1, 'fp16_overflow': 1})
+        self.assertEqual(ignored['window_skips'], {'all_ignore': 3, 'fp16_overflow': 0})
+        self.assertEqual(tail['window_skips'], {'all_ignore': 1, 'fp16_overflow': 0})
+        self.assertEqual(full['peak_reserved_mib'], memory['peak_reserved_mib'])
+        for key, value in criterion.means(second, 4).items():
+            self.assertEqual(full[key], value)
+            self.assertIsNone(ignored[key])
+            self.assertIsNone(ignored[f'window_{key}'])
+            self.assertIsNone(tail[key])
+        head_means = [(a + b) / 6 for a, b in zip(first.tolist(), second.tolist())]
+        for head, expected, tail_value in zip(('main', 'aux1', 'aux2'), head_means, tiny.tolist()):
+            self.assertEqual(full[f'window_loss_{head}'], expected)
+            self.assertEqual(tail[f'window_loss_{head}'], tail_value)
+        expected_loss = sum(value * weight for value, weight in zip(head_means, criterion.weights))
+        self.assertEqual(full['window_loss'], expected_loss)
+        self.assertAlmostEqual(epoch['train_loss'], expected_loss * 6 / 7)
+        self.assertEqual(epoch['train_crop_OA'], 1.0)
+        self.assertEqual(epoch['train_valid_pixels'], 7)
+
+        lines = console.getvalue().splitlines()
+        info = [line for line in lines if ' | INFO | ' in line]
+        self.assertEqual(len(info), 3)
+        self.assertRegex(info[0], r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \| INFO \| Epoch\(train\) '
+                                 r'\[2/2\]\[3/8\] lr: 5\.000e-04, eta: \d+:\d{2}:\d{2}, '
+                                 r'time: \d+\.\d{3}, data_time: \d+\.\d{3}, memory: 2543, '
+                                 r'loss_main: \d+\.\d{4}, loss_aux1: \d+\.\d{4}, loss_aux2: \d+\.\d{4}, loss: \d+\.\d{4}$')
+        self.assertTrue(info[1].endswith('loss_main: N/A, loss_aux1: N/A, loss_aux2: N/A, loss: N/A'))
+        self.assertTrue(info[2].endswith('loss_main: 0.0000, loss_aux1: 0.0000, loss_aux2: 0.0000, loss: 0.0000'))
+        file_info = [line for line in file_lines if ' | INFO | ' in line]
+        self.assertEqual(file_info, [f"{line}, global_iter: {record['global_iter']}" for line, record in zip(info, records)])
+        warnings = [line for line in lines if ' | WARNING | ' in line]
+        self.assertEqual(warnings, [line for line in file_lines if ' | WARNING | ' in line])
+        self.assertEqual(sum(line.endswith('all_ignore') for line in warnings), 5)
+        self.assertEqual(sum(line.endswith('fp16_overflow') for line in warnings), 1)
+
+    def test_metric_display_preserves_values_and_best_selection(self):
+        best, score = .80001, .80002
+        metrics = {'val_tile_mIoU': score, 'val_tile_mF1': .87654321, 'val_tile_mAcc': None,
+                   'val_tile_OA': 1.0, 'val_tile_mPrecision': .01234567}
+        original = metrics.copy()
+        self.assertEqual(format_log_values(metrics, train.DISPLAY_VAL_METRICS, 'val_tile_'),
+                         'mIoU: 0.8000, mF1: 0.8765, mAcc: N/A, OA: 1.0000, mPrecision: 0.0123')
+        self.assertEqual(format_log_value(best), format_log_value(score))
+        self.assertTrue(is_better(metrics['val_tile_mIoU'], best))
+        self.assertEqual(metrics, original)
+
+
 class MetricsAndFusionTests(unittest.TestCase):
+    def test_default_whole_validation_uses_one_forward_for_loss_pngs_and_tile_metrics(self):
+        cfg, dataset_cfg, _ = train.resolve_config(train.parse_args([CONFIG]))
+        self.assertEqual(cfg['evaluation']['inference_mode'], 'whole')
+        self.assertEqual(dataset_cfg['loader']['train']['crop_size'], [512, 512])
+        check_hiera_size(tuple(dataset_cfg['clip_size']))
+        height, width = 4, 6
+        label = torch.arange(height * width).reshape(height, width) % 6
+        prediction = label.clone()
+        prediction[0, 0] = 5
+        raw_image = np.arange(height * width * 3, dtype=np.uint8).reshape(height, width, 3)
+        image = torch.from_numpy(raw_image.copy()).permute(2, 0, 1).float()
+        main = torch.nn.functional.one_hot(prediction, 6).permute(2, 0, 1)[None].float()
+        outputs = (main * 4, main * 2, main)
+        model = Mock(return_value=outputs)
+        colors = train.label_colors(dataset_cfg)
+        palette = np.array([colors[i] for i in range(6)], dtype=np.uint8)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            image_path = root / 'patch.tif'
+            Image.fromarray(raw_image).save(image_path)
+            loader = DataLoader([{'image': image, 'label': label, 'meta': {
+                'tile_id': '1', 'tile_shape': torch.tensor([height, width]), 'spatial_mode': 'native',
+                'window': torch.tensor([0, 0, width, height]), 'filename': image_path.name,
+                'image_path': str(image_path), 'label_path': 'patch_gt.tif', 'stem': image_path.stem,
+                'ignore_pixels': 0,
+            }}], batch_size=1)
+            with patch('utils.inference.slide_windows', side_effect=AssertionError('Whole called slide_windows')), \
+                 patch('train.autocast', return_value=nullcontext()) as amp, \
+                 patch('train.torch.cuda.synchronize'), patch('train.torch.cuda.reset_peak_memory_stats'), \
+                 patch('train.cuda_memory', return_value={'peak_allocated_mib': 4, 'peak_reserved_mib': 6}):
+                result, metrics = train.validate(model, loader, DeepSupervisionCE(6, 255, (1, .4, .4)),
+                                                 'cpu', cfg, root / 'visualizations', colors)
+            amp.assert_called_once_with('bf16')
+            model.eval.assert_called_once()
+            model.assert_called_once()
+            torch.testing.assert_close(model.call_args[0][0], image.unsqueeze(0))
+            for name, expected in (('input', raw_image), ('gt', palette[label.numpy()]),
+                                   ('prediction', palette[prediction.numpy()])):
+                with Image.open(root / 'visualizations' / 'patch' / f'{name}.png') as exported:
+                    self.assertEqual(exported.size, (width, height))
+                    np.testing.assert_array_equal(np.array(exported), expected)
+        for name, boost in zip(('main', 'aux1', 'aux2'), (4, 2, 1)):
+            expected = math.log(math.exp(boost) + 5) - boost * (label.numel() - 1) / label.numel()
+            self.assertAlmostEqual(result[f'val_patch_loss_{name}'], expected, places=6)
+        self.assertEqual(result['val_tile_valid_pixels'], label.numel())
+        self.assertEqual(metrics['confusion_matrix'][0][5], 1)
+        self.assertEqual((result['val_peak_allocated_mib'], result['val_peak_reserved_mib']), (4, 6))
+
     def test_confusion_counts_macro_undefined_and_ignore(self):
         gt = torch.tensor([0, 0, 1, 1, 2, 255])
         pred = torch.tensor([0, 1, 1, 1, 1, 99])
@@ -181,6 +319,42 @@ class MetricsAndFusionTests(unittest.TestCase):
 
 
 class CheckpointAndConfigTests(unittest.TestCase):
+    def test_baseline_defaults_and_exact_output_dir(self):
+        cfg, dataset, _ = train.resolve_config(train.parse_args([CONFIG]))
+        self.assertEqual(cfg['runner']['max_epochs'], 100)
+        self.assertEqual(cfg['data'], dict(train_batch_size=4, val_batch_size=1, num_workers=4,
+                                           pin_memory=True, drop_last=False))
+        self.assertEqual(cfg['optimizer']['lr'], 0.0005)
+        self.assertEqual(cfg['optimizer']['weight_decay'], 0.0005)
+        self.assertEqual(cfg['lr_scheduler']['eta_min'], 1e-7)
+        self.assertEqual(cfg['logging'], dict(interval=10, vis_num_samples=4))
+        self.assertEqual(cfg['work_dir'], str(Path(cfg['work_dir_root']) / cfg['name']))
+        self.assertEqual((cfg['precision'], cfg['evaluation']['inference_mode']), ('bf16', 'whole'))
+        self.assertTrue(cfg['evaluation']['tile_fusion'])
+        self.assertEqual(dataset['loader']['train']['crop_size'], [512, 512])
+        self.assertEqual(dataset['clip_size'], [1024, 1024])
+
+    def test_work_dir_priorities_and_config_stem_fallback(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'my_experiment.json'
+            original = train.read_json(train.PROJECT_ROOT / CONFIG)
+            original['work_dir_root'] = str(root / 'runs')
+            original['work_dir'] = str(root / 'configured')
+
+            def resolve(*options):
+                path.write_text(json.dumps(original), encoding='utf-8')
+                return train.resolve_config(train.parse_args([str(path), *options]))[0]
+
+            self.assertEqual(Path(resolve('--work-dir', str(root / 'cli'))['work_dir']), root / 'cli')
+            self.assertEqual(Path(resolve()['work_dir']), root / 'configured')
+            original['work_dir'] = None
+            self.assertEqual(Path(resolve()['work_dir']), root / 'runs' / original['name'])
+            del original['name'], original['work_dir']
+            resolved = resolve()
+            self.assertEqual(resolved['name'], 'my_experiment')
+            self.assertEqual(Path(resolved['work_dir']), root / 'runs' / 'my_experiment')
+
     def test_config_cli_overrides_and_protocol_rejections(self):
         args = train.parse_args([CONFIG, '--epochs', '2', '--lr', '.002', '--batch-size', '3', '--num-workers', '0',
                                  '--precision', 'fp16', '--seed', '12', '--data-root', 'data/x',
@@ -208,17 +382,26 @@ class CheckpointAndConfigTests(unittest.TestCase):
                                   best_epoch=best_epoch, best_val_miou=.5, best_run_id=origin, train_time_s=1.))
 
     def test_resume_protocol_and_inherited_best_survive_new_output(self):
+        for subdir, last_name, best_name in (('.', LATEST_CHECKPOINT, BEST_CHECKPOINT),
+                                            ('checkpoints', 'last.pth', 'best.pth')):
+            with self.subTest(source=last_name):
+                self.check_resume_layout(subdir, last_name, best_name)
+
+    def check_resume_layout(self, subdir, last_name, best_name):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source, best = root/'old'/'last.pth', root/'old'/'best.pth'
-            destination = root/'new'/'best.pth'
+            parent = root / 'old'
+            source, best = parent / subdir / last_name, parent / subdir / best_name
+            destination = root / 'new' / BEST_CHECKPOINT
             last = self.payload(epoch=2, best_epoch=1, run='child')
             save_checkpoint(source, last)
             save_checkpoint(best, best_payload(self.payload(epoch=1, best_epoch=1)))
             restored = load_checkpoint(source, 'last')
+            self.assertEqual(checkpoint_work_dir(source), parent)
             validate_resume(restored, last['identity'], 4, 3, 'fp32')
             inherit_best(restored, source, destination)
             self.assertEqual(load_checkpoint(destination, 'best')['model_state_dict']['head.weight'].item(), 1)
+            self.assertEqual(sorted(path.name for path in destination.parent.iterdir()), [BEST_CHECKPOINT])
             with self.assertRaisesRegex(ValueError, 'precision'):
                 validate_resume(restored, {'precision': 'bf16'}, 4, 3, 'bf16')
             with self.assertRaisesRegex(ValueError, 'expected a project last'):
@@ -231,7 +414,7 @@ class CheckpointAndConfigTests(unittest.TestCase):
     def test_last_recovers_best_if_publication_was_interrupted(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source, destination = root/'old'/'last.pth', root/'new'/'best.pth'
+            source, destination = root / 'old' / LATEST_CHECKPOINT, root / 'new' / BEST_CHECKPOINT
             last = self.payload(epoch=2, best_epoch=2)
             save_checkpoint(source, last)
             inherit_best(load_checkpoint(source, 'last'), source, destination)
@@ -260,18 +443,43 @@ class CheckpointAndConfigTests(unittest.TestCase):
 
     def test_run_status_and_existing_directory_protection(self):
         with TemporaryDirectory() as directory:
-            work_dir = Path(directory) / 'new_run'
-            args = train.parse_args([CONFIG, '--work-dir', str(work_dir)])
+            root = Path(directory)
+            basename = 'named_baseline.json'
+            config_path = root / basename
+            original = train.read_json(train.PROJECT_ROOT / CONFIG)
+            original['work_dir_root'] = str(root / 'runs')
+            config_path.write_text(json.dumps(original), encoding='utf-8')
+            work_dir = root / 'runs' / original['name']
+            args = train.parse_args([str(config_path), '--epochs', '2'])
             with patch('train.torch.cuda.is_available', return_value=True), \
                  patch('train.train', side_effect=KeyboardInterrupt('test interrupt')):
                 with self.assertRaises(KeyboardInterrupt):
                     train.main(args)
                 with self.assertRaisesRegex(FileExistsError, 'not empty'):
                     train.main(args)
+            self.assertEqual((work_dir / f'source_{basename}').read_bytes(), config_path.read_bytes())
+            effective = train.read_json(work_dir / basename)
+            self.assertEqual(effective['runner']['max_epochs'], 2)
+            self.assertEqual(Path(effective['work_dir']), work_dir.resolve())
+            logs = list(work_dir.glob('*.log'))
+            self.assertEqual(len(logs), 1)
+            self.assertRegex(logs[0].name, r'^\d{8}_\d{6}\.log$')
+            self.assertIn(' | ERROR | Training stopped before completion', logs[0].read_text(encoding='utf-8'))
+            self.assertEqual(list(work_dir.glob('run_*')), [])
             summary = json.loads((work_dir/'logs'/'summary.json').read_text(encoding='utf-8'))
             self.assertEqual(summary['status'], 'interrupted')
             self.assertEqual(summary['progress']['epoch'], 0)
             self.assertIsNone(summary['last_checkpoint'])
+
+    def test_prepared_data_directory_is_protected(self):
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            output = data / 'experiment'
+            args = train.parse_args([CONFIG, '--data-root', str(data), '--work-dir', str(output)])
+            with patch('train.torch.cuda.is_available', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'outside the prepared dataset'):
+                    train.main(args)
+            self.assertFalse(output.exists())
 
     def test_cuda_is_required_before_claiming_an_output(self):
         with TemporaryDirectory() as directory:
