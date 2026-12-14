@@ -15,9 +15,9 @@ import torch
 from torch.utils.data import DataLoader
 
 import train
-from utils.checkpoint import (BEST_CHECKPOINT, FORMAT_VERSION, LATEST_CHECKPOINT, best_payload, capture_rng,
-                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, restore_rng,
-                              save_checkpoint, validate_resume)
+from utils.checkpoint import (FORMAT_VERSION, LATEST_CHECKPOINT, best_checkpoint_name, best_payload, capture_rng,
+                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, remove_previous_best,
+                              restore_rng, save_best_checkpoint, save_checkpoint, validate_resume)
 from utils.inference import TileAccumulator, check_hiera_size, infer_logits, slide_windows
 from utils.logging_utils import format_log_value, format_log_values, run_logger
 from utils.losses import DeepSupervisionCE, PixelLossTotals
@@ -382,9 +382,10 @@ class CheckpointAndConfigTests(unittest.TestCase):
                                   best_epoch=best_epoch, best_val_miou=.5, best_run_id=origin, train_time_s=1.))
 
     def test_resume_protocol_and_inherited_best_survive_new_output(self):
-        for subdir, last_name, best_name in (('.', LATEST_CHECKPOINT, BEST_CHECKPOINT),
+        for subdir, last_name, best_name in (('.', LATEST_CHECKPOINT, 'best_mIoU_epoch_1.pth'),
+                                            ('.', LATEST_CHECKPOINT, 'best_mIoU.pth'),
                                             ('checkpoints', 'last.pth', 'best.pth')):
-            with self.subTest(source=last_name):
+            with self.subTest(source=last_name, best=best_name):
                 self.check_resume_layout(subdir, last_name, best_name)
 
     def check_resume_layout(self, subdir, last_name, best_name):
@@ -392,16 +393,18 @@ class CheckpointAndConfigTests(unittest.TestCase):
             root = Path(directory)
             parent = root / 'old'
             source, best = parent / subdir / last_name, parent / subdir / best_name
-            destination = root / 'new' / BEST_CHECKPOINT
+            destination = root / 'new' / best_checkpoint_name(1)
             last = self.payload(epoch=2, best_epoch=1, run='child')
             save_checkpoint(source, last)
             save_checkpoint(best, best_payload(self.payload(epoch=1, best_epoch=1)))
+            (source.parent / 'best_mIoU_epoch_99.pth').write_bytes(b'unrelated file')
             restored = load_checkpoint(source, 'last')
             self.assertEqual(checkpoint_work_dir(source), parent)
             validate_resume(restored, last['identity'], 4, 3, 'fp32')
             inherit_best(restored, source, destination)
             self.assertEqual(load_checkpoint(destination, 'best')['model_state_dict']['head.weight'].item(), 1)
-            self.assertEqual(sorted(path.name for path in destination.parent.iterdir()), [BEST_CHECKPOINT])
+            self.assertEqual([path.name for path in destination.parent.iterdir()], ['best_mIoU_epoch_1.pth'])
+            self.assertTrue(best.is_file())
             with self.assertRaisesRegex(ValueError, 'precision'):
                 validate_resume(restored, {'precision': 'bf16'}, 4, 3, 'bf16')
             with self.assertRaisesRegex(ValueError, 'expected a project last'):
@@ -414,7 +417,8 @@ class CheckpointAndConfigTests(unittest.TestCase):
     def test_last_recovers_best_if_publication_was_interrupted(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            source, destination = root / 'old' / LATEST_CHECKPOINT, root / 'new' / BEST_CHECKPOINT
+            source = root / 'old' / LATEST_CHECKPOINT
+            destination = root / 'new' / best_checkpoint_name(2)
             last = self.payload(epoch=2, best_epoch=2)
             save_checkpoint(source, last)
             inherit_best(load_checkpoint(source, 'last'), source, destination)
@@ -423,6 +427,69 @@ class CheckpointAndConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, 'free bytes'):
                     save_checkpoint(source, self.payload(epoch=3, best_epoch=2))
             self.assertEqual(load_checkpoint(source, 'last')['progress']['epoch'], 2)
+
+    def test_best_rotation_publishes_weights_and_metadata_before_cleanup(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            work_dir = root / 'run'
+            summary_path = work_dir / 'logs' / 'summary.json'
+            summary_path.parent.mkdir(parents=True)
+            first, second = self.payload(1, 1), self.payload(2, 2)
+            second['progress']['best_val_miou'] = .500001
+            old_path, new_path = (work_dir / best_checkpoint_name(epoch) for epoch in (1, 2))
+            latest = work_dir / LATEST_CHECKPOINT
+            summary = dict(run_id='parent', last_checkpoint=str(latest), progress=first['progress'])
+            logger = Mock()
+            managed = train.publish_best_checkpoint(work_dir, summary_path, summary, first, None, logger)
+            save_checkpoint(latest, second)
+            unrelated = work_dir / best_checkpoint_name(99)
+            unrelated.write_bytes(b'unrelated file')
+            historical = root / 'history' / old_path.name
+            historical.parent.mkdir()
+            historical.write_bytes(b'historical file')
+
+            def interrupted_save(_payload, stream):
+                stream.write(b'incomplete')
+                raise OSError('write interrupted')
+
+            summary['progress'] = second['progress']
+            with patch('utils.checkpoint.torch.save', side_effect=interrupted_save):
+                with self.assertRaisesRegex(OSError, 'write interrupted'):
+                    train.publish_best_checkpoint(work_dir, summary_path, summary, second, managed, logger)
+            self.assertTrue(old_path.is_file())
+            self.assertFalse(new_path.exists())
+            self.assertEqual(train.read_json(summary_path)['best_checkpoint'], str(old_path))
+
+            def check_published(previous):
+                self.assertTrue(old_path.is_file())
+                self.assertEqual(load_checkpoint(new_path, 'best')['progress'], second['progress'])
+                for state_path in (summary_path, work_dir / 'checkpoint_meta.json'):
+                    state = train.read_json(state_path)
+                    self.assertEqual(state['last_checkpoint'], str(latest))
+                    self.assertEqual(state['best_checkpoint'], str(new_path))
+                    self.assertEqual(state['best_checkpoint_epoch'], 2)
+                    self.assertEqual(state['best_checkpoint_miou'], .500001)
+                return remove_previous_best(previous)
+
+            with patch('train.remove_previous_best', side_effect=check_published) as cleanup:
+                train.publish_best_checkpoint(work_dir, summary_path, summary, second, managed, logger)
+            cleanup.assert_called_once_with(managed)
+            self.assertFalse(old_path.exists())
+            self.assertEqual(load_checkpoint(latest, 'last')['progress']['epoch'], 2)
+            self.assertEqual(unrelated.read_bytes(), b'unrelated file')
+            self.assertEqual(historical.read_bytes(), b'historical file')
+
+    def test_best_checkpoint_leaves_unowned_file_at_managed_path(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / best_checkpoint_name(35)
+            self.assertEqual(path.name, 'best_mIoU_epoch_35.pth')
+            checkpoint = self.payload(35, 35)
+            managed = save_best_checkpoint(path, checkpoint)
+            path.write_bytes(b'replacement file')
+            self.assertFalse(remove_previous_best(managed))
+            with self.assertRaises(FileExistsError):
+                save_best_checkpoint(path, checkpoint)
+            self.assertEqual(path.read_bytes(), b'replacement file')
 
     def test_safe_rng_serialization_and_restore(self):
         generators = {name: torch.Generator().manual_seed(seed) for name, seed in (('train', 21), ('val', 22))}

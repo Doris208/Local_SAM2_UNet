@@ -45,7 +45,9 @@ In the remote `doris` CUDA environment, use the prepared Vaihingen dataset and o
 python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
 ```
 
-Use `--work-dir` to choose a separate experiment directory. The experiment root holds the config snapshots, timestamped training log, `latest.pth`, and `best_mIoU.pth`. Structured metrics and fixed validation images are saved under `logs/` and `visualizations/`. `bash train.sh` wraps the same entry point. See the [supervised training guide](docs/supervised_training.md).
+Use `--work-dir` to choose a separate experiment directory. The experiment root holds the config snapshots, timestamped training log, `latest.pth`, and `best_mIoU_epoch_<epoch>.pth`. Structured metrics and fixed validation images are saved under `logs/` and `visualizations/`. `bash train.sh` wraps the same entry point. See the [supervised training guide](docs/supervised_training.md).
+
+Use `python test.py <config> <checkpoint> --eval mIoU --show-dir <output>` for independent labeled Test evaluation. It scores fused original tiles and exports RGB and class-index Patch predictions. See the [independent Test guide](docs/supervised_training.md#独立-test-与-patch-预测导出).
 
 ## Testing
 Our pre-trained models and prediction maps can be found on [Google Drive](https://drive.google.com/drive/folders/1w2fK8kLhtEmMWZ6G6w9_J17xwgfm3lev?usp=drive_link). Also, you can run `test.sh` to obtain your own predictions.

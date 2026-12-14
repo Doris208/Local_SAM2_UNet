@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 from time import perf_counter
 from uuid import uuid4
 
@@ -20,9 +21,9 @@ from datasets import build_dataset
 from datasets.rs_dataset import read_raster
 from datasets.transforms import validate_size
 from tools.prepare_vaihingen import colorize_labels, label_colors
-from utils.checkpoint import (BEST_CHECKPOINT, FORMAT_VERSION, LATEST_CHECKPOINT, best_payload, capture_rng,
-                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, restore_rng,
-                              save_checkpoint, validate_resume)
+from utils.checkpoint import (FORMAT_VERSION, LATEST_CHECKPOINT, LEGACY_BEST_CHECKPOINT, best_checkpoint_name, capture_rng,
+                              checkpoint_work_dir, inherit_best, is_better, load_checkpoint, remove_previous_best,
+                              restore_rng, save_best_checkpoint, save_checkpoint, validate_resume)
 from utils.inference import TileAccumulator, check_hiera_size, infer_logits, slide_windows
 from utils.logging_utils import (atomic_file, claim_output_dirs, environment_info, format_log_value, format_log_values,
                                  log_configuration, peak_memory_mib, run_logger, timestamp, write_json)
@@ -147,25 +148,29 @@ def resolve_config(args, source_bytes=None):
         cfg['name'] = args.config.stem
     for name, keys in SECTION_KEYS.items():
         validate_keys(cfg[name], keys, set(), name)
-    for value, section, key in (
-        (args.epochs, cfg['runner'], 'max_epochs'), (args.batch_size, cfg['data'], 'train_batch_size'),
-        (args.num_workers, cfg['data'], 'num_workers'), (args.lr, cfg['optimizer'], 'lr'),
-        (args.seed, cfg, 'seed'), (args.precision, cfg, 'precision'),
+    for option, section, key in (
+        ('epochs', cfg['runner'], 'max_epochs'), ('batch_size', cfg['data'], 'train_batch_size'),
+        ('num_workers', cfg['data'], 'num_workers'), ('lr', cfg['optimizer'], 'lr'),
+        ('seed', cfg, 'seed'), ('precision', cfg, 'precision'),
     ):
+        value = getattr(args, option, None)
         if value is not None:
             section[key] = value
     validate_config(cfg)
     for key in ('dataset_config', 'model_config', 'work_dir_root'):
         cfg[key] = str(project_path(cfg[key]))
-    work_dir = args.work_dir if args.work_dir is not None else cfg.get('work_dir')
+    work_dir = getattr(args, 'work_dir', None)
+    if work_dir is None:
+        work_dir = cfg.get('work_dir')
     if work_dir is None:
         work_dir = Path(cfg['work_dir_root']) / cfg['name']
     cfg['work_dir'] = str(project_path(work_dir))
     dataset_config, model_config = (read_json(Path(cfg[key])) for key in ('dataset_config', 'model_config'))
-    for key, override, default in (
-        ('data_root', args.data_root, dataset_config['data_root']),
-        ('hiera_checkpoint', args.hiera_checkpoint, model_config['pretrained_checkpoint']),
+    for key, default in (
+        ('data_root', dataset_config['data_root']),
+        ('hiera_checkpoint', model_config['pretrained_checkpoint']),
     ):
+        override = getattr(args, key, None)
         cfg[key] = str(project_path(cfg.get(key, default) if override is None else override))
     width, height = validate_size(dataset_config['clip_size'], 'clip_size [W, H]')
     if dataset_config['loader']['val']['spatial_mode'] != 'native':
@@ -204,6 +209,17 @@ def seed_worker(_worker_id):
     np.random.seed(seed)
 
 
+def prepare_tile_loader(cfg, dataset, generator):
+    if not dataset.patch_metadata:
+        raise ValueError('Tile evaluation requires prepared patch metadata')
+    data = cfg['data']
+    ordered = sorted(range(len(dataset)), key=lambda i: (dataset.patch_metadata[dataset.stems[i]]['tile_id'],
+                                                        dataset.stems[i]))
+    return DataLoader(dataset, batch_size=data['val_batch_size'], sampler=ordered, shuffle=False, drop_last=False,
+                      generator=generator, num_workers=data['num_workers'], pin_memory=data['pin_memory'],
+                      worker_init_fn=seed_worker)
+
+
 def prepare_loaders(cfg, train_set, val_set):
     if not train_set.patch_metadata or not val_set.patch_metadata:
         raise ValueError('Training and tile validation require prepared patch metadata')
@@ -212,10 +228,7 @@ def prepare_loaders(cfg, train_set, val_set):
     shared = dict(num_workers=data['num_workers'], pin_memory=data['pin_memory'], worker_init_fn=seed_worker)
     train_loader = DataLoader(train_set, batch_size=data['train_batch_size'], shuffle=True,
                               drop_last=data['drop_last'], generator=generators['train'], **shared)
-    ordered = sorted(range(len(val_set)), key=lambda i: (val_set.patch_metadata[val_set.stems[i]]['tile_id'],
-                                                         val_set.stems[i]))
-    val_loader = DataLoader(val_set, batch_size=data['val_batch_size'], sampler=ordered, drop_last=False,
-                            generator=generators['val'], **shared)
+    val_loader = prepare_tile_loader(cfg, val_set, generators['val'])
     if not len(train_loader) or not len(val_loader):
         raise ValueError('Train and Val each require at least one batch')
     return train_loader, val_loader, generators
@@ -364,23 +377,36 @@ def save_visualization(root, meta, label, logits, colors):
 
 
 @torch.inference_mode()
-def validate(model, loader, criterion, device, cfg, vis_dir, colors):
-    torch.cuda.synchronize(device)
-    torch.cuda.reset_peak_memory_stats(device)
-    start = perf_counter()
+def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_tile=None, on_progress=None):
+    """Evaluate ordered native patches with at most one fused tile in memory."""
     model.eval()
     evaluation = cfg['evaluation']
     totals = PixelLossTotals(criterion, device)
     confusion = MulticlassConfusion(criterion.num_classes, criterion.ignore_index)
     tile = None
+    patches = []
     finished_tiles = set()
+    if on_progress is not None:
+        forward_start = torch.cuda.Event(enable_timing=True)
+        forward_end = torch.cuda.Event(enable_timing=True)
+        previous = perf_counter()
 
     def finish(current):
         logits, labels = current.finish()
-        confusion.update(logits.argmax(axis=0), labels)
+        prediction = logits.argmax(axis=0)
+        if on_tile is None:
+            confusion.update(prediction, labels)
+        else:
+            prediction = prediction.astype(np.uint8)
+            tile_confusion = MulticlassConfusion(criterion.num_classes, criterion.ignore_index)
+            tile_confusion.update(prediction, labels)
+            confusion.matrix += tile_confusion.matrix
+            on_tile(current.tile_id, current.shape, patches, prediction, tile_confusion.compute())
         finished_tiles.add(current.tile_id)
 
     for i, batch in enumerate(loader):
+        if on_progress is not None:
+            data_time = perf_counter() - previous
         meta = batch['meta']
         tile_id = meta['tile_id'][0]
         tile_shape = tuple(meta['tile_shape'][0].tolist())
@@ -388,46 +414,72 @@ def validate(model, loader, criterion, device, cfg, vis_dir, colors):
             if tile is not None:
                 finish(tile)
                 del tile
+                patches.clear()
             if tile_id in finished_tiles:
-                raise ValueError(f'Validation reordered already-finished tile {tile_id}')
+                raise ValueError(f'Evaluation reordered already-finished tile {tile_id}')
             tile = TileAccumulator(tile_id, tile_shape, criterion.num_classes, criterion.ignore_index)
         if tile.shape != tile_shape or meta['spatial_mode'] != ['native']:
-            raise ValueError(f'{tile_id}: inconsistent tile shape or non-native validation window')
+            raise ValueError(f'{tile_id}: inconsistent tile shape or non-native evaluation window')
         x = batch['image'].to(device, non_blocking=cfg['data']['pin_memory'])
         target = batch['label'].to(device, non_blocking=cfg['data']['pin_memory'])
         valid = batch_valid_pixels(batch)
         with autocast(cfg['precision']):
+            if on_progress is not None:
+                forward_start.record()
             outputs = infer_logits(model, x, criterion.num_classes, mode=evaluation['inference_mode'],
                                    crop_size=evaluation['crop_size'], stride=evaluation['stride'])
+            if on_progress is not None:
+                forward_end.record()
         sums = criterion.sums(outputs, target)
         if not torch.stack([torch.isfinite(out).all() for out in outputs] + [torch.isfinite(sums).all()]).all().item():
-            raise FloatingPointError(f'Non-finite validation logits or loss for {meta["filename"][0]}')
+            raise FloatingPointError(f'Non-finite evaluation logits or loss for {meta["filename"][0]}')
         totals.update(sums, valid)
         label = batch['label'][0].numpy()
         logits = outputs[0][0].cpu().numpy()
-        tile.add(logits, label, meta['window'][0].tolist())
+        window = tuple(meta['window'][0].tolist())
+        tile.add(logits, label, window)
+        if on_tile is not None:
+            patches.append((meta['stem'][0], window))
+        if on_patch is not None:
+            on_patch(i, meta, label, logits)
+        del outputs, x, target, label, logits
+        if on_progress is not None:
+            # The finite-value check and blocking main-logit copy have completed both events.
+            on_progress(i + 1, data_time, forward_start.elapsed_time(forward_end) / 1000)
+            previous = perf_counter()
+    if tile is None:
+        raise ValueError('Tile evaluation requires at least one patch')
+    finish(tile)
+    del tile
+    return totals.compute(), totals.valid_pixels, confusion.compute(), len(finished_tiles)
+
+
+def validate(model, loader, criterion, device, cfg, vis_dir, colors):
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+
+    def visualize(i, meta, label, logits):
         if i < cfg['logging']['vis_num_samples']:
             save_visualization(vis_dir, meta, label, logits, colors)
-        del outputs, x, target
-    finish(tile)
-    metrics = confusion.compute()
-    val_losses = totals.compute()
+
+    val_losses, valid_pixels, metrics, tile_count = evaluate_tiles(model, loader, criterion, device, cfg, on_patch=visualize)
     torch.cuda.synchronize(device)
     val_memory = {f'val_{key}': value for key, value in cuda_memory(device).items()}
     return ({**{f'val_patch_{k}': v for k, v in val_losses.items()},
              **{f'val_tile_{k}': metrics[k] for k in METRICS}, 'val_samples': len(loader.dataset),
-             'val_tiles': len(finished_tiles), 'val_patch_valid_pixels': totals.valid_pixels,
+             'val_tiles': tile_count, 'val_patch_valid_pixels': valid_pixels,
              'val_tile_valid_pixels': metrics['valid_pixels'], 'val_time_s': perf_counter() - start,
              **val_memory}, metrics)
 
 
-def data_protocol(cfg, dataset_config, model_config, train_set, val_set):
-    root = train_set.data_root
+def model_data_protocol(dataset_config, model_config, dataset, *other_splits):
+    root = dataset.data_root
     manifest_path = root / dataset_config['split_manifest']
     metadata_path = root / dataset_config['metadata_dir'] / dataset_config['loader']['patch_metadata']
     manifest = read_json(manifest_path)
-    counts = {dataset.split: {'patches': len(dataset), 'tiles': len({r['tile_id'] for r in dataset.patch_metadata.values()})}
-              for dataset in (train_set, val_set)}
+    counts = {split.split: {'patches': len(split), 'tiles': len({r['tile_id'] for r in split.patch_metadata.values()})}
+              for split in (dataset, *other_splits)}
     summary_path = metadata_path.with_name('dataset_summary.json')
     if summary_path.is_file():
         documented = read_json(summary_path)['splits']
@@ -435,15 +487,20 @@ def data_protocol(cfg, dataset_config, model_config, train_set, val_set):
             if (count['patches'], count['tiles']) != (documented[split]['patch_count'], documented[split]['tile_count']):
                 raise ValueError(f'{split}: indexed patches or tiles disagree with the prepared dataset summary')
     metadata = dict(model_name=model_config['model_name'], backbone=model_config['backbone'],
-                    sam2_model_config=model_config['sam2_model_config'], num_classes=train_set.num_classes,
-                    classes=list(train_set.classes), palette=[list(color) for color in train_set.palette],
-                    ignore_index=train_set.ignore_index, ignore_color=dataset_config['ignore_color'],
-                    channel_order=list(train_set.channel_order), image_suffix=dataset_config['image_suffix'],
+                    sam2_model_config=model_config['sam2_model_config'], num_classes=dataset.num_classes,
+                    classes=list(dataset.classes), palette=[list(color) for color in dataset.palette],
+                    ignore_index=dataset.ignore_index, ignore_color=dataset_config['ignore_color'],
+                    channel_order=list(dataset.channel_order), image_suffix=dataset_config['image_suffix'],
                     label_suffix=dataset_config['label_suffix'], reduce_zero_label=dataset_config['reduce_zero_label'],
                     split_manifest=manifest, split_counts=counts, patch_metadata_sha256=sha256(metadata_path.read_bytes()).hexdigest(),
                     split_manifest_sha256=sha256(manifest_path.read_bytes()).hexdigest(),
                     loader=dataset_config['loader'], clip_size=dataset_config['clip_size'], stride_size=dataset_config['stride_size'],
                     output_heads=model_config['output_heads'], trainable_policy=model_config['trainable_policy'])
+    return metadata
+
+
+def data_protocol(cfg, dataset_config, model_config, train_set, val_set):
+    metadata = model_data_protocol(dataset_config, model_config, train_set, val_set)
     identity = {key: cfg[key] for key in ('runner', 'data', 'optimizer', 'lr_scheduler', 'loss', 'evaluation',
                                           'precision', 'seed', 'deterministic', 'cudnn_benchmark', 'checkpoint')}
     identity['model_data'] = metadata
@@ -454,11 +511,38 @@ def append_epoch_metrics(epoch, metrics, classes, class_writer, confusion_stream
     if metrics is None:
         return
     write_jsonl(confusion_stream, {'epoch': epoch, 'split': 'val_tile', 'matrix': metrics['confusion_matrix']})
-    logger.info('Class                 support       IoU        F1 Precision    Recall')
     for name, values in zip(classes, metrics['per_class']):
         class_writer.writerow(dict(epoch=epoch, split='val_tile', class_name=name, **values))
+    log_class_metrics(logger, classes, metrics)
+
+
+def log_class_metrics(logger, classes, metrics):
+    logger.info('Class                 support       IoU        F1 Precision    Recall')
+    for name, values in zip(classes, metrics['per_class']):
         printable = [format_log_value(values[key]) for key in ('iou', 'f1', 'precision', 'recall')]
         logger.info('%-20s %9d %9s %9s %9s %9s', name, values['support_pixels'], *printable)
+
+
+def write_checkpoint_state(work_dir, state_path, summary):
+    fields = ('run_id', 'last_checkpoint', 'best_checkpoint', 'best_checkpoint_epoch', 'best_checkpoint_miou', 'progress')
+    write_json(work_dir / 'checkpoint_meta.json', {key: summary[key] for key in fields})
+    write_json(state_path, summary)
+
+
+def record_best_checkpoint(work_dir, state_path, summary, path):
+    progress = summary['progress']
+    summary.update(best_checkpoint=str(path), best_checkpoint_epoch=progress['best_epoch'],
+                   best_checkpoint_miou=progress['best_val_miou'])
+    write_checkpoint_state(work_dir, state_path, summary)
+
+
+def publish_best_checkpoint(work_dir, state_path, summary, checkpoint, previous, logger):
+    path = work_dir / best_checkpoint_name(checkpoint['progress']['best_epoch'])
+    managed_best = save_best_checkpoint(path, checkpoint)
+    record_best_checkpoint(work_dir, state_path, summary, path)
+    if previous is not None and not remove_previous_best(previous):
+        logger.warning('Retained a file that replaced the previous best checkpoint: %s', previous[0])
+    return managed_best
 
 
 def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, summary, state_path):
@@ -503,7 +587,8 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_epochs, eta_min=cfg['lr_scheduler']['eta_min'])
     scaler = torch.amp.GradScaler('cuda') if cfg['precision'] == 'fp16' else None
     criterion = DeepSupervisionCE(train_set.num_classes, train_set.ignore_index, cfg['loss']['head_weights'])
-    best_path, latest_path = work_dir / BEST_CHECKPOINT, work_dir / LATEST_CHECKPOINT
+    latest_path = work_dir / LATEST_CHECKPOINT
+    managed_best = None
     if resume is not None:
         model.load_state_dict(resume['model_state_dict'], strict=True)
         optimizer.load_state_dict(resume['optimizer'])
@@ -511,8 +596,11 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
         if scaler is not None:
             scaler.load_state_dict(resume['scaler'])
         if checkpoint_options['save_best'] and progress['best_epoch'] is not None:
-            inherit_best(resume, resume_source, best_path)
-            summary.update(best_checkpoint=str(best_path), best_checkpoint_epoch=progress['best_epoch'])
+            best_path = work_dir / best_checkpoint_name(progress['best_epoch'])
+            managed_best = inherit_best(resume, resume_source, best_path)
+            record_best_checkpoint(work_dir, state_path, summary, best_path)
+            logger.info('Inherited best mIoU: %s, best_epoch: %d, best_checkpoint: %s',
+                        format_log_value(progress['best_val_miou']), progress['best_epoch'], best_path)
         restore_rng(resume['rng'], generators, device)
         del resume
 
@@ -590,10 +678,6 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
                                                 rng=capture_rng(generators, device), experiment_config=run_config))
                 summary.update(last_checkpoint=str(latest_path), progress=next_progress)
                 logger.info('Saved latest checkpoint for epoch %d to %s', epoch, latest_path)
-            if improved and checkpoint_options['save_best']:
-                save_checkpoint(best_path, best_payload(checkpoint))
-                summary.update(best_checkpoint=str(best_path), best_checkpoint_epoch=epoch)
-                logger.info('Saved best checkpoint for epoch %d to %s', epoch, best_path)
             progress = next_progress
             summary['progress'] = progress
             record = dict(epoch=epoch, lr=lr, next_lr=optimizer.param_groups[0]['lr'], is_best=improved,
@@ -604,12 +688,13 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
             epochs.flush()
             per_class.flush()
             summary['last_epoch_metrics'] = record
-            write_json(work_dir / 'checkpoint_meta.json',
-                       {key: summary[key] for key in ('run_id', 'last_checkpoint', 'best_checkpoint',
-                                                     'best_checkpoint_epoch', 'progress')})
-            write_json(state_path, summary)
+            if improved and checkpoint_options['save_best']:
+                managed_best = publish_best_checkpoint(work_dir, state_path, summary, checkpoint, managed_best, logger)
+            else:
+                write_checkpoint_state(work_dir, state_path, summary)
             if improved:
-                logger.info('Best mIoU: %s, best_epoch: %d', format_log_value(score), epoch)
+                logger.info('Best mIoU: %s, best_epoch: %d, best_checkpoint: %s',
+                            format_log_value(score), epoch, summary['best_checkpoint'] or 'N/A')
 
 
 def main(args):
@@ -623,8 +708,10 @@ def main(args):
         raise ValueError('Choose an experiment output directory outside the prepared dataset')
     log_path = work_dir / datetime.now().strftime('%Y%m%d_%H%M%S.log')
     reserved = {log_path.name, 'configs', 'logs', 'visualizations', '.sam2unet-run',
-                LATEST_CHECKPOINT, BEST_CHECKPOINT, 'checkpoint_meta.json'}
-    if args.config.name.casefold() in {name.casefold() for name in reserved}:
+                LATEST_CHECKPOINT, LEGACY_BEST_CHECKPOINT, 'checkpoint_meta.json'}
+    config_name = args.config.name.casefold()
+    if (config_name in {name.casefold() for name in reserved}
+            or re.fullmatch(r'best_miou_epoch_[0-9]+\.pth', config_name)):
         raise ValueError(f'Experiment config name conflicts with an output name: {args.config.name}')
     claim_output_dirs(work_dir)
     start = perf_counter()
@@ -633,7 +720,8 @@ def main(args):
                     best_epoch=None, best_val_miou=None, best_run_id=None)
     summary = dict(status='running', started_at=timestamp(), experiment=cfg['name'], run_id=uuid4().hex,
                    work_dir=str(work_dir), resume_from=str(resume_source) if resume_source else None,
-                   progress=progress, last_checkpoint=None, best_checkpoint=None, best_checkpoint_epoch=None)
+                   progress=progress, last_checkpoint=None, best_checkpoint=None, best_checkpoint_epoch=None,
+                   best_checkpoint_miou=None)
     with run_logger(log_path) as logger:
         state_path.parent.mkdir(exist_ok=True)
         write_json(state_path, summary)

@@ -1,6 +1,6 @@
 # SAM2-UNet 全监督多类别训练
 
-`train.py` 读取实验、模型和数据集 JSON，构建 02C 的 Train、Val Dataset 与 PyTorch DataLoader，再以数据配置中的 `num_classes` 构建 02B 的 SAM2-UNet。Vaihingen 的训练读取已上传的 `processed/`，用 IRRG 和整数索引 GT 监督三个预测头。Test 保留给 02G，训练只构建 Train 和 Val 加载器。[数据加载接口](rs_dataset_loader.md) · [模型接口](sam2unet_multiclass_model.md)
+`train.py` 读取实验、模型和数据集 JSON，构建 02C 的 Train、Val Dataset 与 PyTorch DataLoader，再以数据配置中的 `num_classes` 构建 02B 的 SAM2-UNet。Vaihingen 的训练读取已上传的 `processed/`，用 IRRG 和整数索引 GT 监督三个预测头。独立 Test 由 `test.py` 读取 Test split。[数据加载接口](rs_dataset_loader.md) · [模型接口](sam2unet_multiclass_model.md)
 
 ## 配置与训练
 
@@ -32,19 +32,19 @@
 ## Checkpoint 与恢复
 
 - `latest.pth` 在每个完整 Epoch 后原子更新，包含模型、AdamW、Scheduler、适用的 GradScaler、Epoch、全局迭代和更新数、当时最佳状态、有效配置及随机状态。随机状态包含 Python、NumPy、PyTorch CPU、当前 CUDA 设备和两套 DataLoader generator。
-- `best_mIoU.pth` 仅在原始 Val tile mIoU 严格提高时更新，包含模型和训练／数据协议。分数相同保留较早的 Epoch。磁盘检查为临时写入保留空间。
-- `--resume-from` 接收可信的本项目 `latest.pth` 或旧实验的 `checkpoints/last.pth`，并要求显式指定新 `--work-dir`。恢复前核对原定总 Epoch、优化器和调度、精度、种子、批量配置、模型和类别信息，以及划分清单和 Patch 清单摘要。采用 `weights_only=True` 读取，从下一个完整 Epoch 续训。历史最优权重从源目录的 `best_mIoU.pth` 或旧版 `best.pth` 继承一次。若最新 Epoch 的最佳权重写入中断，可从同 Epoch 的恢复权重重建。旧实验续训需使用与 Checkpoint 匹配的原配置和验证模式。
+- `best_mIoU_epoch_<epoch>.pth` 仅在原始 Val tile mIoU 严格提高时保存，包含模型和训练／数据协议。例如 `best_mIoU_epoch_35.pth` 对应第 35 轮。新权重原子保存并更新元数据后，才移除本次运行管理的上一份 Best。分数相同保留较早的 Epoch。磁盘检查为临时写入保留空间。
+- `--resume-from` 接收可信的本项目 `latest.pth` 或旧实验的 `checkpoints/last.pth`，并要求显式指定新 `--work-dir`。恢复前核对原定总 Epoch、优化器和调度、精度、种子、批量配置、模型和类别信息，以及划分清单和 Patch 清单摘要。采用 `weights_only=True` 读取，从下一个完整 Epoch 续训。根据恢复权重记录的最佳 Epoch 查找 `best_mIoU_epoch_<epoch>.pth`，兼容同目录的 `best_mIoU.pth` 和 `best.pth`。继承到新实验时统一按 Epoch 命名。若最佳 Epoch 就是恢复权重的 Epoch，可直接从恢复权重重建 Best。旧实验续训需使用与 Checkpoint 匹配的原配置和验证模式。
 
 ## 实验产物
 
 | 目录 | 内容 |
 | --- | --- |
-| 实验根目录 | `source_<配置文件名>`、`<配置文件名>`、`YYYYMMDD_HHMMSS.log`、`latest.pth`、`best_mIoU.pth`、`checkpoint_meta.json` |
+| 实验根目录 | `source_<配置文件名>`、`<配置文件名>`、`YYYYMMDD_HHMMSS.log`、`latest.pth`、`best_mIoU_epoch_<epoch>.pth`、`checkpoint_meta.json` |
 | `configs/` | `dataset_config.json`、`model_config.json`、`split_manifest.json` |
 | `logs/` | 窗口耗时和跳步 `train_steps.jsonl`、`train_epochs.csv`、`per_class_metrics.csv`、`val_confusion.jsonl`、`run_config.json`、`environment.json`、`summary.json` |
 | `visualizations/epoch_NNN/<stem>/` | 固定 Val Patch 的 `input.png`、`gt.png`、`prediction.png` |
 
-原始和生效配置用同一配置文件名区分，原始副本带 `source_` 前缀。`environment.json` 保存实际 Git commit 和关键源码的 SHA-256，Git 信息不可用时记录为 `unavailable`。`checkpoint_meta.json` 记录最新和最佳 Epoch、最佳 mIoU 及权重路径。
+原始和生效配置用同一配置文件名区分，原始副本带 `source_` 前缀。`environment.json` 保存实际 Git commit 和关键源码的 SHA-256，Git 信息不可用时记录为 `unavailable`。`checkpoint_meta.json` 和 `summary.json` 用 `best_checkpoint`、`best_checkpoint_epoch` 和 `best_checkpoint_miou` 记录已发布的最佳权重路径、Epoch 及原始精度 mIoU。训练日志在保存或继承 Best 时同时显示这三项。
 
 `run_config.json` 的 `validation_protocol` 记录推理模式、输入尺寸、batch size、精度和 tile 融合开关。`summary.json` 记录 running、completed、failed 或 interrupted。
 
@@ -90,12 +90,50 @@ python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json \
 bash train.sh --resume-from /path/to/parent/latest.pth --work-dir /path/to/new_run
 ```
 
-现有 `test.py`、`eval.py` 仍使用二分类接口，六类别独立测试由 02G 接入。
+## 独立 Test 与 Patch 预测导出
+
+在远端项目目录的 `doris` 环境中运行原六类实验的独立 Test。
+
+```bash
+python test.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json \
+  /root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512/best_mIoU.pth \
+  --eval mIoU \
+  --show-dir /root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512/preds
+```
+
+`--eval mIoU` 输出与 Val 同口径的完整指标。`--show-dir` 省略时默认使用权重所在实验的 `preds/`，输出目录须为空或尚未创建。若目录已有结果，指定另一目录。`test.py` 接收原 `best_mIoU.pth` 和按 Epoch 命名的项目 Best 权重，以 `weights_only=True` 读取并严格加载 `model_state_dict`。测试会校验 Checkpoint 的模型与数据协议、类别、调色板、归一化、原始切片、划分清单及 Patch 元数据 SHA-256。原二分类推理入口为 `test_binary.py`，`test.py --checkpoint ...` 保留为兼容命令。
+
+Test 加载带索引 GT 的 `test` split，按 Tile ID 和 Patch stem 排序。Vaihingen 采用 IRRG、BF16、Batch Size 1，对每个原生 1024×1024 Patch 执行一次 Whole 前向。三个头按配置权重计算 Patch Loss，有效像元来自全部 Patch，重叠像元可以重复贡献 Loss。主头 FP32 Logits 按原始坐标在内存中融合，每个 Tile 经一次 Argmax 后以原始有效像元累计混淆矩阵。`255` 排除，Clutter 参与六类评价。全局指标从所有 Tile 的合计混淆矩阵计算。
+
+每幅 Tile 的最终预测按原始窗口裁回 Patch，文件 stem 与输入和 GT 对应。PNG 为按配置 palette 映射的 RGB 纯色图，TIFF 为单通道 uint8 类别索引。原 GT 中的 ignore 像元仍保存模型预测的类别。每幅 Tile 导出和统计后释放该 Tile 的数组。
+
+```text
+preds/
+  .sam2unet-run
+  YYYYMMDD_HHMMSS.log
+  target_prediction/<patch_stem>.png
+  target_prediction_index/<patch_stem>.tif
+  logs/
+    summary.json
+    per_class_metrics.csv
+    per_tile_metrics.csv
+    confusion_matrix.csv
+    confusion_matrix.png
+    run_config.json
+    environment.json
+```
+
+每 10 个 Patch 及最后一个短区间记录进度，`time` 和 `data_time` 分别是区间的每 Patch 平均墙钟耗时和主进程平均等待读取耗时，单位为秒。最终 `Test loss` 为 Patch Loss，后续指标为去重后的 Tile 指标。`summary.json` 分别记录 CUDA 前向事件累计时间、含读取和导出的测试墙钟时间、含初始化与指标输出的完整运行时间，以及 CUDA peak allocated 和 reserved 显存（MiB）。CSV 和 JSON 保留原始精度，混淆矩阵以 GT 为行、预测为列。任何样本或导出错误都会终止此次运行，正式结果以 `status=completed` 为准。
+
+`confusion_matrix.png` 使用同一份全局混淆矩阵绘制，格内标注原始像元数和按 GT 行归一化的百分比，无有效 GT 像元的行标为 `N/A`。绘图使用 Matplotlib，无需图形界面。
+
+正式 Vaihingen 验收应见 6 幅 Tile（Area 8、20、24、32、35、37）、57 个 Patch，两个预测目录分别有 57 个 PNG 和 57 个 TIFF。逐 Tile 有效像元数之和应等于全局混淆矩阵计数之和。
 
 ## 参考实现
 
 - 沿用原有 `train.py` 的 Epoch 循环、冻结模块混合状态、AdamW、余弦调度和固定样本记录，以及 `utils/logging_utils.py` 的运行目录保护和原子保存。[原版 SAM2-UNet train.py](https://github.com/WZH0120/SAM2-UNet/blob/main/train.py)
 - PSSAL-DA 的 `tools/train.py`、`tools/test.py` 和 `mmseg/apis/train.py` 提供配置和类别元信息参考。参考损失、累积指标、独立验证、默认运行与调度配置，以及 Checkpoint 空间和恢复校验。[训练入口](https://github.com/Doris208/PSSAL-DA/blob/main/tools/train.py) · [CE](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/models/losses/cross_entropy_loss.py) · [指标](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/metrics.py) · [评价 Hook](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/eval_hooks.py) · [Checkpoint 策略](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/checkpoint_policy.py) · [恢复计划](https://github.com/Doris208/PSSAL-DA/blob/main/tools/doris_checkpoint_plan.py)
+- 独立 Test 的配置与权重入口、`--eval` 与 `--show-dir` 参考 PSSAL-DA 和 HRDA。原尺寸推理及纯色 `target_prediction` 导出参考 PSSAL-DA 的分割器和测试 API。评价借鉴其忽略像元及全数据集累积方式，具体指标复用本项目的 `MulticlassConfusion`。[PSSAL-DA 测试入口](https://github.com/Doris208/PSSAL-DA/blob/main/tools/test.py) · [纯色预测导出](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/apis/test.py) · [独立数据集评价](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/custom.py) · [HRDA 测试入口](https://github.com/lhoyer/HRDA/blob/master/tools/test.py)
 - 实验根目录解析、配置快照和时间戳日志借鉴 PSSAL-DA 的 `tools/train.py`、默认运行配置和实际 HRDA 实验配置。滚动 `latest.pth`、按 mIoU 保存 best 及目录和续训校验参考其 Checkpoint 工具，保存周期沿用本项目的 Epoch。[默认运行配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/_base_/default_runtime.py) · [实验配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/hrda/goji26IRRG2goji30RGB_hrda_3vi_proto_struct_edge.py) · [滚动与最佳权重](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/doris_checkpoint.py)
 - 日志显示参考 `PrecisionLoggerHook` 的进度、学习率、ETA、耗时、allocated 峰值和字段筛选，以及文本与原始精度结构化记录的独立输出。沿用 Python logging 的控制台和文件 Handler，间隔由本项目 JSON 配置指定。[PrecisionLoggerHook](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/precision_logger.py) · [Logger](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/logger.py) · [默认运行配置](https://github.com/Doris208/PSSAL-DA/blob/main/configs/_base_/default_runtime.py)
 - 参考 PSSAL-DA 和 HRDA 的 `encoder_decoder.py` 实现窗口边界对齐、Logits 与 `count_mat` 累积。HRDA 的 `tools/train.py`、`mmseg/apis/train.py` 和 `configs/_base_/` 提供配置快照与独立验证结构参考。本项目以原生 PyTorch 实现三头累加及 tile 重建。[PSSAL-DA](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/models/segmentors/encoder_decoder.py) · [HRDA](https://github.com/lhoyer/HRDA/blob/master/mmseg/models/segmentors/encoder_decoder.py)

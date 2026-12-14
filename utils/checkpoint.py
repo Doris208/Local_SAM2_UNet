@@ -12,11 +12,15 @@ from .logging_utils import atomic_file
 
 FORMAT_VERSION = 1
 LATEST_CHECKPOINT = 'latest.pth'
-BEST_CHECKPOINT = 'best_mIoU.pth'
+LEGACY_BEST_CHECKPOINT = 'best_mIoU.pth'
+
+
+def best_checkpoint_name(epoch):
+    return f'best_mIoU_epoch_{epoch}.pth'
 
 
 def checkpoint_work_dir(source):
-    if source.name == 'last.pth' and source.parent.name == 'checkpoints':
+    if source.name in ('last.pth', 'best.pth') and source.parent.name == 'checkpoints':
         return source.parent.parent
     return source.parent
 
@@ -113,6 +117,30 @@ def best_payload(checkpoint):
     return {**{key: checkpoint[key] for key in fields}, 'kind': 'best'}
 
 
+def _file_identity(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+
+
+def save_best_checkpoint(path, checkpoint):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f'Refusing to replace an existing best checkpoint: {path}')
+    save_checkpoint(path, best_payload(checkpoint))
+    return path, _file_identity(path)
+
+
+def remove_previous_best(previous):
+    """Remove only the exact file this run published at the previous best path."""
+    path, identity = previous
+    try:
+        if _file_identity(path) != identity:
+            return False
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    return True
+
+
 def inherit_best(last, source, destination):
     """Copy the historical best or recover it from the newest complete epoch."""
     progress = last['progress']
@@ -120,11 +148,14 @@ def inherit_best(last, source, destination):
         return
     if progress['best_epoch'] == progress['epoch']:
         # last is published first. Its model is authoritative if a best write was interrupted.
-        best = best_payload(last)
+        best = last
     else:
-        best_names = ('best.pth', BEST_CHECKPOINT) if source.name == 'last.pth' else (BEST_CHECKPOINT, 'best.pth')
-        primary, fallback = (source.with_name(name) for name in best_names)
-        best_path = fallback if not primary.exists() and fallback.is_file() else primary
+        legacy_names = ('best.pth', LEGACY_BEST_CHECKPOINT)
+        if source.name != 'last.pth':
+            legacy_names = legacy_names[::-1]
+        names = (best_checkpoint_name(progress['best_epoch']), *legacy_names)
+        candidates = [source.with_name(name) for name in names]
+        best_path = next((path for path in candidates if path.is_file()), candidates[0])
         best = load_checkpoint(best_path, 'best')
         fields = ('best_epoch', 'best_val_miou', 'best_run_id')
         if (best['identity'] != last['identity']
@@ -132,4 +163,4 @@ def inherit_best(last, source, destination):
                 or best['progress']['epoch'] != progress['best_epoch']
                 or any(best['progress'][key] != progress[key] for key in fields)):
             raise ValueError(f'{best_path}: historical best does not match the resume checkpoint')
-    save_checkpoint(destination, best)
+    return save_best_checkpoint(destination, best)
