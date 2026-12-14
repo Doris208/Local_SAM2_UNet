@@ -61,8 +61,9 @@ def checkpoint_details(checkpoint, cfg, metadata):
     for name, recorded in (('metadata', checkpoint['metadata']), ('identity.model_data', identity.get('model_data'))):
         if not isinstance(recorded, dict):
             raise ValueError(f'Checkpoint is missing {name}')
-        fields = metadata.keys() - {'split_counts'}  # Train records Train/Val counts, Test indexes its own split.
-        mismatches = sorted(key for key in fields if recorded.get(key) != metadata[key])
+        # Train records Train/Val counts, Test indexes its own split. A recorded source label protocol must match.
+        fields = (metadata.keys() - {'split_counts'}) | (recorded.keys() & {'source_labels'})
+        mismatches = sorted(key for key in fields if recorded.get(key) != metadata.get(key))
         if mismatches:
             raise ValueError(f'Checkpoint {name} differs from the Test protocol: {", ".join(mismatches)}')
     if (any(identity.get(key) != cfg[key] for key in ('precision', 'loss'))
@@ -118,7 +119,7 @@ def run_test(args, cfg, dataset_config, model_config, checkpoint_path, output, l
     torch.use_deterministic_algorithms(cfg['deterministic'])
     torch.backends.cudnn.deterministic = cfg['deterministic']
     torch.backends.cudnn.benchmark = cfg['cudnn_benchmark']
-    dataset = build_dataset(cfg['dataset_config'], split='test', data_root=cfg['data_root'], with_labels=True)
+    dataset = build_dataset(dataset_config, split='test', with_labels=True)
     loader = prepare_tile_loader(cfg, dataset, torch.Generator().manual_seed(cfg['seed'] + 1))
     check_rgb_stems(dataset, dataset_config)
     metadata = model_data_protocol(dataset_config, model_config, dataset)

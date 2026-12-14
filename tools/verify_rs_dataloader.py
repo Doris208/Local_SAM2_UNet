@@ -31,13 +31,25 @@ def read_reference(path, mode):
         return np.array(raster)
 
 
-def verify_sample(sample, config):
+def verify_sample(sample, config, root):
     meta = sample['meta']
     image = read_reference(meta['image_path'], 'RGB')
     label = read_reference(meta['label_path'], 'L')
     height, width = meta['patch_shape'].tolist()
     require(image.shape == (height, width, 3) and label.shape == (height, width), 'Invalid patch dimensions')
     require(image.dtype == label.dtype == np.uint8, 'Expected uint8 source patches')
+    source_colors = label_colors(config.get('source_labels', config))
+    source_rgb = colorize_labels(label, source_colors, meta['label_path'])
+    if config.get('ann_dir_rgb') is not None:
+        rgb_path = root / config['ann_dir_rgb'] / meta['split'] / Path(meta['label_path']).name
+        if config.get('export_rgb_gt') or rgb_path.is_file():
+            np.testing.assert_array_equal(read_reference(rgb_path, 'RGB'), source_rgb, err_msg=str(rgb_path))
+    # Compare against the original labels for each substitution, including when IDs are swapped.
+    supervision = label.copy()
+    for source_id, target_id in config['loader'].get('label_remap', {}).items():
+        supervision[label == int(source_id)] = target_id
+    target_ids = set(range(config['num_classes'])) | {config['ignore_index']}
+    require(set(np.unique(supervision).tolist()) <= target_ids, 'Invalid remapped label IDs')
     if 'window' in meta:
         x1, y1, x2, y2 = meta['window'].tolist()
         tile_h, tile_w = meta['tile_shape'].tolist()
@@ -45,13 +57,13 @@ def verify_sample(sample, config):
                 'Invalid original window coordinates')
     x1, y1, x2, y2 = meta['crop_bbox'].tolist()
     require(0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height, 'Invalid online crop coordinates')
-    reference_image, reference_label = image[y1:y2, x1:x2], label[y1:y2, x1:x2]
+    reference_image, reference_label = image[y1:y2, x1:x2], supervision[y1:y2, x1:x2]
     out_h, out_w = meta['input_shape'].tolist()
     if meta['spatial_mode'] == 'resize':
         reference_image = np.array(Image.fromarray(reference_image).resize((out_w, out_h), Image.Resampling.BILINEAR))
         reference_label = np.array(Image.fromarray(reference_label).resize((out_w, out_h), Image.Resampling.NEAREST))
         if meta['split'] != 'train':
-            np.testing.assert_array_equal(sample['original_label'].numpy(), label)
+            np.testing.assert_array_equal(sample['original_label'].numpy(), supervision)
     if meta['horizontal_flip']:
         reference_image, reference_label = np.flip(reference_image, axis=1), np.flip(reference_label, axis=1)
     if meta['vertical_flip']:
@@ -63,10 +75,10 @@ def verify_sample(sample, config):
     np.testing.assert_allclose(sample['image'].numpy(), normalized.transpose(2, 0, 1), atol=1e-6, rtol=1e-6)
     np.testing.assert_array_equal(sample['label'].numpy(), reference_label)
     indices = set(np.unique(reference_label).tolist())
-    require(indices <= set(range(config['num_classes'])) | {config['ignore_index']}, 'Invalid label IDs')
+    require(indices <= target_ids, 'Invalid transformed label IDs')
     ignore_pixels = int(np.count_nonzero(reference_label == config['ignore_index']))
     require(meta['ignore_pixels'] == ignore_pixels and meta['all_ignore'] == (ignore_pixels == reference_label.size),
-            'Ignore counts disagree with the source patch')
+            'Ignore counts disagree with the transformed supervision')
     require(sample['image'].dtype == torch.float32 and sample['label'].dtype == torch.int64
             and sample['image'].shape == (3, out_h, out_w) and sample['label'].shape == (out_h, out_w)
             and torch.isfinite(sample['image']).all().item(), 'Invalid sample tensors')
@@ -80,20 +92,12 @@ def verify_sample(sample, config):
              'vertical_flip': meta['vertical_flip']}
     if 'tile_id' in meta:
         stats.update(tile_id=meta['tile_id'], tile_shape=meta['tile_shape'].tolist(), window=meta['window'].tolist())
-    return stats, (image, label, reference_image, reference_label)
+    return stats, (image, source_rgb, reference_image, reference_label)
 
 
-def save_preview(path, originals_and_transformed, sample, config, root):
-    image, label, transformed_image, transformed_label = originals_and_transformed
-    colors = label_colors(config)
-    original_rgb = colorize_labels(label, colors, 'preview index mask')
-    rgb_dir = config.get('ann_dir_rgb')
-    if rgb_dir is not None:
-        meta = sample['meta']
-        rgb_path = root / rgb_dir / meta['split'] / Path(meta['label_path']).name
-        if rgb_path.is_file():
-            np.testing.assert_array_equal(read_reference(rgb_path, 'RGB'), original_rgb)
-    transformed_rgb = colorize_labels(transformed_label, colors, 'preview transformed index mask')
+def save_preview(path, originals_and_transformed, config):
+    image, original_rgb, transformed_image, transformed_label = originals_and_transformed
+    transformed_rgb = colorize_labels(transformed_label, label_colors(config), 'preview transformed index mask')
     canvas = Image.new('RGB', (1024, 1072), '#181818')
     draw = ImageDraw.Draw(canvas)
     for slot, (array, title) in enumerate(zip((image, original_rgb, transformed_image, transformed_rgb),
@@ -165,24 +169,24 @@ def main():
     results = {}
     preview_written = False
     for split in selected:
-        dataset = build_dataset(args.dataset_config, split=split, data_root=root)
+        dataset = build_dataset(config, split=split, data_root=root)
         samples = []
         for index in sorted({0, len(dataset) // 2, len(dataset) - 1}):
             sample = dataset[index]
-            stats, arrays = verify_sample(sample, config)
+            stats, arrays = verify_sample(sample, config, root)
             samples.append(stats)
             if split != 'train':
                 repeated = dataset[index]
                 require(torch.equal(sample['image'], repeated['image']) and torch.equal(sample['label'], repeated['label']),
                         f'{split}: repeated sample changed')
             if args.preview and not preview_written:
-                save_preview(args.preview, arrays, sample, config, root)
+                save_preview(args.preview, arrays, config)
                 preview_written = True
         result = {'samples': len(dataset), 'tile_ids': sorted({r['tile_id'] for r in dataset.patch_metadata.values()}),
                   'representative_samples': samples,
                   'batch': verify_batch(dataset, args.batch_size, args.num_workers, args.seed)}
         if split != 'train':
-            images_only = build_dataset(args.dataset_config, split=split, data_root=root, with_labels=False)
+            images_only = build_dataset(config, split=split, data_root=root, with_labels=False)
             result['image_only_batch'] = verify_batch(images_only, args.batch_size, args.num_workers, args.seed)
         results[split] = result
 

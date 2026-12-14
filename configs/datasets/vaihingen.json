@@ -3,7 +3,7 @@
   "image_zip": "/root/shared-nvme/datasets/vaihingen/ISPRS_semantic_labeling_Vaihingen.zip",
   "label_zip": "/root/shared-nvme/datasets/vaihingen/ISPRS_semantic_labeling_Vaihingen_ground_truth_COMPLETE.zip",
   "data_root": "/root/shared-nvme/datasets/vaihingen/processed",
-  "num_classes": 6,
+  "num_classes": 5,
   "ignore_index": 255,
   "input_channels": 3,
   "channel_order": ["NIR", "Red", "Green"],
@@ -17,11 +17,17 @@
     "val": [4, 15, 21, 22, 23, 29, 38],
     "test": [8, 20, 24, 32, 35, 37]
   },
-  "classes": ["impervious_surface", "building", "low_vegetation", "tree", "car", "clutter"],
-  "palette": [[255, 255, 255], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0], [255, 0, 0]],
+  "classes": ["impervious_surface", "building", "low_vegetation", "tree", "car"],
+  "palette": [[255, 255, 255], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0]],
   "ignore_color": [0, 0, 0],
   "reduce_zero_label": false,
-  "label_encoding": "Single-channel uint8 class IDs 0 through 5; 255 for black ignore pixels",
+  "label_encoding": "Prepared uint8 GT stores class IDs 0 through 5 and ignore ID 255. Online supervision uses IDs 0 through 4 and maps clutter (5) to ignore (255).",
+  "source_labels": {
+    "classes": ["impervious_surface", "building", "low_vegetation", "tree", "car", "clutter"],
+    "palette": [[255, 255, 255], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 255, 0], [255, 0, 0]],
+    "ignore_index": 255,
+    "ignore_color": [0, 0, 0]
+  },
   "format_policy": "preserve_source_format",
   "image_format": "TIFF",
   "label_format": "TIFF",
@@ -39,6 +45,7 @@
   "loader": {
     "patch_metadata": "patch_metadata.csv",
     "patch_stem_template": "area{tile_id}_{x1}_{y1}_{x2}_{y2}",
+    "label_remap": {"5": 255},
     "normalization": {
       "pixel_scale": 255.0,
       "mean": [0.485, 0.456, 0.406],

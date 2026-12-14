@@ -6,7 +6,7 @@ SAM2-UNet 使用 SAM2 Hiera Large 提取四级特征。每个 Hiera Block 前的
 
 `SAM2UNet(checkpoint_path=None, num_classes=1)` 保留旧的第一个位置参数。指定的 `checkpoint_path` 由 `build_sam2` 按原有流程严格加载，使用 `sam2_hiera_l.yaml` 和原版 SAM2 Hiera Large 预训练文件 `sam2_hiera_large.pt`。构建后保留 Hiera trunk 并先冻结其原始参数，再包装 Adapter，使新增的 `prompt_learn` 可训练。RFB、Decoder 和三个预测头按各自模块定义初始化并参与微调。反向梯度可以穿过原始冻结 Block 传给 Adapter。
 
-原始 SAM2 预训练权重用于初始化 Hiera。Kvasir 二分类 SAM2-UNet 完整权重的 `head`、`side1` 和 `side2` 参数形状对应单通道，无法严格加载到六类别模型。后续加载完整多类别 Checkpoint 时，应以相同的 `num_classes` 构建模型并使用 `strict=True`。
+原始 SAM2 预训练权重用于初始化 Hiera。默认 Vaihingen 模型的 `head`、`side1` 和 `side2` 各输出五个通道。加载项目多类别 Checkpoint 时，用历史有效配置中的 `num_classes` 构建对应模型并使用 `strict=True`。
 
 ## 输入、输出与下游接口
 
@@ -40,7 +40,7 @@ prediction = logits.argmax(dim=1)
 
 ## 远端结构验证
 
-在远端 `doris` 环境中运行。默认验证使用一个 `512×512` 的随机样本，对三个分支分别计算 CrossEntropy，并检查 Adapter、RFB、Decoder 和输出头的梯度。一次 SGD 更新后逐值检查参数。冻结的原始 Hiera 保持 eval，Adapter 保持 train。`up4` 作为未调用模块应无梯度且参数保持一致。
+在远端 `doris` 环境中运行。默认验证使用一个 `512×512` 的随机样本，对三个分支分别计算 CrossEntropy，并检查 Adapter、RFB、Decoder 和输出头的梯度。一次 SGD 更新后逐值检查参数。冻结的原始 Hiera 保持 eval，Adapter 保持 train。`up4` 作为未调用模块应无梯度且参数保持一致。五类配置的理论参数量为 216,530,671，其中可训练参数为 4,381,375，实际值以远端报告为准。
 
 ```bash
 cd /root/projects/Local_SAM2_UNet

@@ -139,8 +139,50 @@ def parse_args(argv=None):
     return args
 
 
+def legacy_snapshot_dir(config_path, cfg):
+    root = config_path.parent
+    if any(cfg.get(key) is None for key in ('work_dir', 'data_root', 'hiera_checkpoint')):
+        return None
+    if config_path.with_name(f'source_{config_path.name}').is_file():
+        return root / 'configs'
+    if config_path.name.startswith('source_'):
+        return None
+    if (root / '.sam2unet-run').is_file() or (root / 'logs' / 'summary.json').is_file():
+        return root / 'configs'
+    # Also recognize an archived experiment that kept its local snapshots but lost its run marker.
+    recorded_dir = cfg['work_dir']
+    if (isinstance(recorded_dir, str) and recorded_dir.strip() and project_path(recorded_dir) == root
+            and any((root / 'configs' / name).is_file() for name in ('dataset_config.json', 'model_config.json'))):
+        return root / 'configs'
+    return None
+
+
+def resolve_subconfigs(config_path, cfg):
+    keys = ('dataset_config', 'model_config')
+    if all(isinstance(cfg[key], dict) for key in keys):
+        return cfg['dataset_config'], cfg['model_config']
+    snapshot_dir = legacy_snapshot_dir(config_path, cfg)
+    resolved = []
+    for key in keys:
+        value = cfg[key]
+        if isinstance(value, dict):
+            resolved.append(value)
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'{key} must be a JSON object or a nonempty JSON path')
+        path = project_path(value) if snapshot_dir is None else snapshot_dir / f'{key}.json'
+        if snapshot_dir is not None and not path.is_file():
+            raise FileNotFoundError(f'{config_path}: missing historical configuration snapshot {path}')
+        contents = read_json(path)
+        if not isinstance(contents, dict):
+            raise ValueError(f'{path}: {key} must be a JSON object')
+        resolved.append(contents)
+    return tuple(resolved)
+
+
 def resolve_config(args, source_bytes=None):
-    cfg = read_json(project_path(args.config)) if source_bytes is None else json.loads(source_bytes)
+    config_path = project_path(args.config)
+    cfg = read_json(config_path) if source_bytes is None else json.loads(source_bytes)
     top = {'dataset_config', 'model_config', 'work_dir_root', 'seed', 'device', 'precision',
            'deterministic', 'cudnn_benchmark', *SECTION_KEYS}
     validate_keys(cfg, top, {'name', 'work_dir', 'data_root', 'hiera_checkpoint'}, 'experiment')
@@ -157,21 +199,22 @@ def resolve_config(args, source_bytes=None):
         if value is not None:
             section[key] = value
     validate_config(cfg)
-    for key in ('dataset_config', 'model_config', 'work_dir_root'):
-        cfg[key] = str(project_path(cfg[key]))
+    dataset_config, model_config = resolve_subconfigs(config_path, cfg)
+    cfg['work_dir_root'] = str(project_path(cfg['work_dir_root']))
     work_dir = getattr(args, 'work_dir', None)
     if work_dir is None:
         work_dir = cfg.get('work_dir')
     if work_dir is None:
         work_dir = Path(cfg['work_dir_root']) / cfg['name']
     cfg['work_dir'] = str(project_path(work_dir))
-    dataset_config, model_config = (read_json(Path(cfg[key])) for key in ('dataset_config', 'model_config'))
-    for key, default in (
-        ('data_root', dataset_config['data_root']),
-        ('hiera_checkpoint', model_config['pretrained_checkpoint']),
+    for key, child, child_key in (
+        ('data_root', dataset_config, 'data_root'),
+        ('hiera_checkpoint', model_config, 'pretrained_checkpoint'),
     ):
         override = getattr(args, key, None)
-        cfg[key] = str(project_path(cfg.get(key, default) if override is None else override))
+        effective_path = cfg[key] if key in cfg else child[child_key]
+        cfg[key] = child[child_key] = str(project_path(effective_path if override is None else override))
+    cfg.update(dataset_config=dataset_config, model_config=model_config)
     width, height = validate_size(dataset_config['clip_size'], 'clip_size [W, H]')
     if dataset_config['loader']['val']['spatial_mode'] != 'native':
         raise ValueError('Tile validation requires native patches and their original index GT')
@@ -496,6 +539,13 @@ def model_data_protocol(dataset_config, model_config, dataset, *other_splits):
                     split_manifest_sha256=sha256(manifest_path.read_bytes()).hexdigest(),
                     loader=dataset_config['loader'], clip_size=dataset_config['clip_size'], stride_size=dataset_config['stride_size'],
                     output_heads=model_config['output_heads'], trainable_policy=model_config['trainable_policy'])
+    # Preserve the identity of historical runs with the implicit, unchanged label protocol.
+    if metadata['loader'].get('label_remap') == {}:
+        metadata['loader'] = {key: value for key, value in metadata['loader'].items() if key != 'label_remap'}
+    source_labels = dataset_config.get('source_labels')
+    default_source = {key: metadata[key] for key in ('classes', 'palette', 'ignore_index', 'ignore_color')}
+    if source_labels is not None and (metadata['loader'].get('label_remap') or source_labels != default_source):
+        metadata['source_labels'] = source_labels
     return metadata
 
 
@@ -559,8 +609,8 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
     torch.backends.cudnn.deterministic = cfg['deterministic']
     torch.backends.cudnn.benchmark = cfg['cudnn_benchmark']
 
-    train_set = build_dataset(cfg['dataset_config'], 'train', data_root=cfg['data_root'])
-    val_set = build_dataset(cfg['dataset_config'], 'val', data_root=cfg['data_root'])
+    train_set = build_dataset(dataset_config, 'train')
+    val_set = build_dataset(dataset_config, 'val')
     train_loader, val_loader, generators = prepare_loaders(cfg, train_set, val_set)
     metadata, identity = data_protocol(cfg, dataset_config, model_config, train_set, val_set)
     root_cfg, log_dir = work_dir / 'configs', work_dir / 'logs'
@@ -617,8 +667,7 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
         for name in ('train.py', 'SAM2UNet.py', 'utils/inference.py', 'utils/checkpoint.py')
     }
     root_cfg.mkdir(parents=True, exist_ok=True)
-    for name, contents in (('dataset_config', {**dataset_config, 'data_root': cfg['data_root']}),
-                           ('model_config', {**model_config, 'pretrained_checkpoint': cfg['hiera_checkpoint']}),
+    for name, contents in (('dataset_config', dataset_config), ('model_config', model_config),
                            ('split_manifest', metadata['split_manifest'])):
         write_json(root_cfg / f'{name}.json', contents)
     validation_protocol = dict(inference_mode=cfg['evaluation']['inference_mode'],

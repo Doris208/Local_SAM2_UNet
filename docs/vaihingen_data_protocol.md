@@ -16,9 +16,9 @@
 | 5 | clutter | (255, 0, 0) |
 | 255 | ignore | (0, 0, 0) |
 
-RGB 转换逐色精确匹配，遇到未知颜色会报告 area、RGB 和像元数并终止。Clutter 参与训练与评估。类别顺序沿用 PSSAL-DA，采用 Pillow 的 RGB 读取顺序，直接写入最终 ID。旧转换器的滑窗与元数据思路用于参考，数据准备脚本独立实现，仅依赖 Pillow、NumPy 和 Python 标准库。[PSSAL-DA 转换脚本](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_datasets/vaihingen.py) · [PSSAL-DA ISPRS 数据集](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/isprs.py) · [PSSAL-DA 标签加载](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/pipelines/loading.py)
+RGB 转换逐色精确匹配，遇到未知颜色会报告 area、RGB 和像元数并终止。离线准备使用 `source_labels` 的官方六类编码，保留 Clutter、原有 ignore 和离线统计。默认五类实验由 Dataset 在线把 Clutter 映射到 `255`，所有输入像元仍参与图像特征提取。[PSSAL-DA 转换脚本](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_datasets/vaihingen.py) · [PSSAL-DA ISPRS 数据集](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/isprs.py) · [PSSAL-DA 标签加载](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/pipelines/loading.py)
 
-彩色 GT 和预览共用配置的 `palette`、`ignore_index` 与 `ignore_color`，通过 NumPy 查找表把索引转为 RGB。遇到未知 ID 时终止并报告对应文件。后续彩色 Prediction Mask 应复用同一配置，保持 GT 与预测配色一致。[PSSAL-DA Goji 彩色标签转换](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_goji_labels_to_rgb.py)
+原始彩色 GT 使用 `source_labels.palette`，五类预测使用目标 `palette`。有效类别 `0–4` 在两套调色板中的颜色一致。验证脚本用源调色板逐像元核对原始 RGB GT，监督预览以黑色标记映射后的 ignore。[PSSAL-DA Goji 彩色标签转换](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_goji_labels_to_rgb.py)
 
 ## 原始 tile 划分
 

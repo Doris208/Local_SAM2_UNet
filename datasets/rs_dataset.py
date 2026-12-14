@@ -112,6 +112,38 @@ def read_patch_metadata(root, config, patch_shape):
     return groups
 
 
+def build_label_lookup(source, remap, num_classes, ignore_index):
+    if not isinstance(remap, dict):
+        raise ValueError('loader.label_remap must be an object mapping source ID strings to target IDs')
+    if source is None:
+        if remap:
+            raise ValueError('loader.label_remap requires an explicit source_labels protocol')
+        return None
+    if not isinstance(source, dict):
+        raise ValueError('source_labels must be an object')
+    classes, palette = source.get('classes'), source.get('palette')
+    source_ignore, ignore_color = source.get('ignore_index'), source.get('ignore_color')
+    if (not isinstance(classes, (list, tuple)) or type(source_ignore) is not int
+            or not 0 < len(classes) <= source_ignore <= 255
+            or not isinstance(palette, (list, tuple)) or len(palette) != len(classes)
+            or any(not isinstance(color, (list, tuple)) or len(color) != 3
+                   or any(type(channel) is not int or not 0 <= channel <= 255 for channel in color)
+                   for color in (*palette, ignore_color))):
+        raise ValueError('source_labels requires uint8 IDs, a distinct ignore ID and matching RGB colors')
+
+    source_ids = (*range(len(classes)), source_ignore)
+    target_ids = set(range(num_classes)) | {ignore_index}
+    if (remap.keys() - {str(index) for index in source_ids}
+            or any(type(value) is not int or value not in target_ids for value in remap.values())):
+        raise ValueError('loader.label_remap contains an invalid source or target class ID')
+    mapped_ids = [remap.get(str(index), index) for index in source_ids]
+    if set(mapped_ids) - target_ids or mapped_ids[-1] != ignore_index:
+        raise ValueError('loader.label_remap must map all source IDs to valid targets and preserve ignore semantics')
+    lookup = np.arange(256, dtype=np.uint8)
+    lookup[list(source_ids)] = mapped_ids
+    return lookup
+
+
 class RemoteSensingDataset(Dataset):
     """Index-matched image and mask patches with metadata suitable for default collation."""
 
@@ -141,6 +173,9 @@ class RemoteSensingDataset(Dataset):
             self.patch_shape = (height, width)
 
         loader = config['loader']
+        self.source_labels = config.get('source_labels')
+        self.label_lookup = build_label_lookup(self.source_labels, loader.get('label_remap', {}),
+                                               self.num_classes, self.ignore_index)
         self.transform = SegmentationTransform(loader[split], loader['normalization'], split, self.ignore_index)
         self.images = index_files(self.data_root / config['img_dir'] / split, config['image_suffix'])
         self.labels = None
@@ -180,6 +215,12 @@ class RemoteSensingDataset(Dataset):
         if self.labels is not None:
             label_path = self.labels[key]
             label = read_raster(label_path, 'L', image.shape[:2])
+            if self.label_lookup is not None:
+                invalid = ((label >= len(self.source_labels['classes']))
+                           & (label != self.source_labels['ignore_index']))
+                if invalid.any():
+                    raise ValueError(f'{label_path}: illegal source class IDs {np.unique(label[invalid]).tolist()}')
+                label = self.label_lookup[label]
             invalid = (label >= self.num_classes) & (label != self.ignore_index)
             if invalid.any():
                 raise ValueError(f'{label_path}: illegal class IDs {np.unique(label[invalid]).tolist()}')
@@ -198,6 +239,6 @@ class RemoteSensingDataset(Dataset):
 
 
 def build_dataset(config_path, split='train', data_root=None, with_labels=True):
-    """Build a split from its JSON protocol, with an optional data-root override."""
-    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+    """Build a split from a JSON path or an already parsed configuration."""
+    config = config_path if isinstance(config_path, dict) else json.loads(Path(config_path).read_text(encoding='utf-8'))
     return RemoteSensingDataset(config, split=split, data_root=data_root, with_labels=with_labels)

@@ -279,7 +279,8 @@ def process_tile(image_zip, label_zip, pair, tile_id, split, config, args, color
     coverage = np.zeros(labels.shape, dtype=bool)
     patch_counts = np.zeros(256, dtype=np.int64)
     tile_counts = np.bincount(labels.ravel(), minlength=256)
-    if tile_counts[list(range(config['num_classes']))].sum() == 0:
+    source_ignore = config.get('source_labels', config)['ignore_index']
+    if tile_counts[source_ignore] == labels.size:
         raise ValueError(f'area{tile_id}: COMPLETE GT has no valid class pixels')
     stems = set()
     for row in rows:
@@ -423,7 +424,7 @@ def export_existing_rgb_gt(output, config):
     if any((int(row['x2']) - int(row['x1']), int(row['y2']) - int(row['y1'])) != size for row in patches):
         raise ValueError('Patch metadata coordinates differ from the existing clip size')
 
-    rgb_summary = export_rgb_gt(output, patches, config, label_colors(config), size)
+    rgb_summary = export_rgb_gt(output, patches, config, label_colors(config.get('source_labels', config)), size)
     if summary.get('rgb_gt') != rgb_summary:
         summary['rgb_gt'] = rgb_summary
         with TemporaryDirectory(prefix='.rgb-summary-', dir=metadata) as temp:
@@ -436,9 +437,10 @@ def export_existing_rgb_gt(output, config):
 def prepare(image_zip, label_zip, pairs, inventory, config, args, output, started):
     manifest = build_split_manifest(pairs, config, args.split_manifest)
 
-    classes = dict(enumerate(config['classes']))
-    colors = label_colors(config)
-    ignore = config['ignore_index']
+    source_labels = config.get('source_labels', config)
+    classes = dict(enumerate(source_labels['classes']))
+    colors = label_colors(source_labels)
+    ignore = source_labels['ignore_index']
     classes[ignore] = 'ignore'
     tiles, patches, statistics = [], [], []
     split_summary = {}
@@ -494,11 +496,11 @@ def prepare(image_zip, label_zip, pairs, inventory, config, args, output, starte
         'image_suffixes': sorted({tile['image_suffix'] for tile in tiles}),
         'label_suffixes': sorted({tile['label_suffix'] for tile in tiles}),
         'channel_order': config['channel_order'],
-        'num_classes': config['num_classes'],
-        'classes': config['classes'],
-        'palette': config['palette'],
+        'num_classes': len(source_labels['classes']),
+        'classes': source_labels['classes'],
+        'palette': source_labels['palette'],
         'ignore_index': ignore,
-        'ignore_color': config['ignore_color'],
+        'ignore_color': source_labels['ignore_color'],
         'reduce_zero_label': config['reduce_zero_label'],
         'splits': split_summary,
         'total_patch_count': len(patches) if output is not None else 0,

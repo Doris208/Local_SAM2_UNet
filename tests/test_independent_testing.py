@@ -33,7 +33,7 @@ class IndependentTestTests(unittest.TestCase):
             args = independent.parse_args([CONFIG, str(checkpoint), '--eval', 'mIoU'])
             cfg, dataset_cfg, _ = resolve_config(args)
             self.assertEqual((args.eval, cfg['precision'], cfg['evaluation']['inference_mode']), ('mIoU', 'bf16', 'whole'))
-            self.assertEqual((cfg['data']['val_batch_size'], dataset_cfg['num_classes']), (1, 6))
+            self.assertEqual((cfg['data']['val_batch_size'], dataset_cfg['num_classes']), (1, 5))
             self.assertEqual(independent.resolve_output_dir(None, checkpoint, cfg), experiment / 'preds')
             legacy = experiment / 'checkpoints' / 'best.pth'
             self.assertEqual(independent.resolve_output_dir(None, legacy, cfg), experiment / 'preds')
@@ -102,9 +102,11 @@ class IndependentTestTests(unittest.TestCase):
             dataset = build_dataset(config_path, split='test', data_root=root, with_labels=True)
             loader = prepare_tile_loader(cfg, dataset, torch.Generator())
             self.assertEqual([batch['meta']['tile_id'][0] for batch in loader], ['10', '8'])
-            self.assertEqual(dataset[0]['label'].item(), 5)
+            self.assertEqual(dataset[0]['label'].item(), 255)
             metadata = model_data_protocol(dataset_cfg, model_cfg, dataset)
             self.assertEqual(metadata['split_counts'], {'test': {'patches': 2, 'tiles': 2}})
+            self.assertEqual(metadata['loader']['label_remap'], {'5': 255})
+            self.assertEqual(metadata['source_labels']['classes'][-1], 'clutter')
             trained_metadata = dict(metadata, split_counts={'train': {'patches': 1, 'tiles': 1},
                                                             'val': {'patches': 1, 'tiles': 1}})
             payload = dict(format_version=FORMAT_VERSION, kind='best', metadata=trained_metadata, run_id='fixture',
@@ -117,12 +119,24 @@ class IndependentTestTests(unittest.TestCase):
             checkpoint = load_checkpoint(path, 'best')
             details = independent.checkpoint_details(checkpoint, cfg, metadata)
             self.assertEqual((details['epoch'], details['best_val_miou']), (42, .71123456))
-            for key in ('num_classes', 'palette', 'patch_metadata_sha256', 'split_manifest_sha256', 'loader'):
+            for key in ('num_classes', 'palette', 'patch_metadata_sha256', 'split_manifest_sha256', 'loader', 'source_labels'):
                 with self.subTest(protocol_key=key):
                     changed = copy.deepcopy(metadata)
                     changed[key] = None
                     with self.assertRaisesRegex(ValueError, key):
                         independent.checkpoint_details(checkpoint, cfg, changed)
+            old_config = copy.deepcopy(dataset_cfg)
+            old_config.update(old_config.pop('source_labels'), num_classes=6)
+            old_config['loader'].pop('label_remap')
+            old_dataset = build_dataset(old_config, split='test', data_root=root, with_labels=True)
+            self.assertEqual(old_dataset[0]['label'].item(), 5)
+            old_metadata = model_data_protocol(old_config, model_cfg, old_dataset)
+            old_checkpoint = dict(checkpoint, metadata=old_metadata,
+                                  identity=dict(checkpoint['identity'], model_data=old_metadata))
+            self.assertEqual(independent.checkpoint_details(old_checkpoint, cfg, old_metadata), details)
+            for saved, current in ((old_checkpoint, metadata), (checkpoint, old_metadata)):
+                with self.assertRaisesRegex(ValueError, 'num_classes'):
+                    independent.checkpoint_details(saved, cfg, current)
 
     def test_fused_crops_rgb_and_global_metrics_agree(self):
         cfg, dataset_cfg, _ = resolve_config(independent.parse_args([CONFIG, 'best_mIoU.pth']))
@@ -141,9 +155,9 @@ class IndependentTestTests(unittest.TestCase):
             main[0, ids, 0, range(3)] = torch.tensor(strength, dtype=torch.float32)
             return main, main * .5, main * .25
 
-        loader = [patch_batch('8', 4, 0, 'west', [0, 5, 255]), patch_batch('8', 4, 1, 'east', [5, 255, 1]),
-                  patch_batch('9', 3, 0, 'single', [5, 0, 1])]
-        heads = [logit_heads([0, 1, 4], [2, 1, 1]), logit_heads([5, 2, 1], [3, 3, 3]),
+        loader = [patch_batch('8', 4, 0, 'west', [0, 4, 255]), patch_batch('8', 4, 1, 'east', [4, 255, 1]),
+                  patch_batch('9', 3, 0, 'single', [4, 0, 1])]
+        heads = [logit_heads([0, 1, 4], [2, 1, 1]), logit_heads([4, 2, 1], [3, 3, 3]),
                  logit_heads([0, 0, 1], [2, 2, 2])]
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -169,10 +183,10 @@ class IndependentTestTests(unittest.TestCase):
             self.assertEqual((count, patch_pixels, metrics['valid_pixels']), (2, 7, 6))
             self.assertAlmostEqual(losses['loss'], sum(losses[f'loss_{key}'] * weight for key, weight in
                                   zip(('main', 'aux1', 'aux2'), criterion.weights)))
-            self.assertEqual(metrics['confusion_matrix'][5], [1, 0, 0, 0, 0, 1])
+            self.assertEqual(metrics['confusion_matrix'][4], [1, 0, 0, 0, 1])
             self.assertEqual(metrics['OA'], 5 / 6)
             self.assertIsNone(metrics['per_class'][2]['iou'])
-            for stem, expected in {'west': [0, 5, 2], 'east': [5, 2, 1], 'single': [0, 0, 1]}.items():
+            for stem, expected in {'west': [0, 4, 2], 'east': [4, 2, 1], 'single': [0, 0, 1]}.items():
                 with Image.open(root / independent.INDEX_DIR / f'{stem}.tif') as image:
                     self.assertEqual((image.format, image.mode), ('TIFF', 'L'))
                     saved = np.array(image)
@@ -187,7 +201,7 @@ class IndependentTestTests(unittest.TestCase):
             with (root / 'confusion_matrix.csv').open(encoding='utf-8', newline='') as stream:
                 rows = list(csv.reader(stream))
                 self.assertEqual(rows[0], ['gt/pred', *dataset_cfg['classes']])
-                self.assertEqual(rows[-1], ['clutter', '1', '0', '0', '0', '0', '1'])
+                self.assertEqual(rows[-1], ['car', '1', '0', '0', '0', '1'])
 
 
 if __name__ == '__main__':

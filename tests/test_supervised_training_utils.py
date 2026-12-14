@@ -14,6 +14,7 @@ from PIL import Image
 import torch
 from torch.utils.data import DataLoader
 
+import test as independent_test
 import train
 from utils.checkpoint import (FORMAT_VERSION, LATEST_CHECKPOINT, best_checkpoint_name, best_payload, capture_rng,
                               checkpoint_work_dir, inherit_best, is_better, load_checkpoint, remove_previous_best,
@@ -188,16 +189,19 @@ class MetricsAndFusionTests(unittest.TestCase):
         self.assertEqual(dataset_cfg['loader']['train']['crop_size'], [512, 512])
         check_hiera_size(tuple(dataset_cfg['clip_size']))
         height, width = 4, 6
-        label = torch.arange(height * width).reshape(height, width) % 6
+        num_classes = dataset_cfg['num_classes']
+        label = torch.arange(height * width).reshape(height, width) % num_classes
         prediction = label.clone()
-        prediction[0, 0] = 5
+        prediction[0, 0] = 4
+        label[-1, -1] = 255
         raw_image = np.arange(height * width * 3, dtype=np.uint8).reshape(height, width, 3)
         image = torch.from_numpy(raw_image.copy()).permute(2, 0, 1).float()
-        main = torch.nn.functional.one_hot(prediction, 6).permute(2, 0, 1)[None].float()
+        main = torch.nn.functional.one_hot(prediction, num_classes).permute(2, 0, 1)[None].float()
         outputs = (main * 4, main * 2, main)
         model = Mock(return_value=outputs)
         colors = train.label_colors(dataset_cfg)
-        palette = np.array([colors[i] for i in range(6)], dtype=np.uint8)
+        palette = np.array(dataset_cfg['palette'], dtype=np.uint8)
+        gt = train.colorize_labels(label.numpy().astype(np.uint8), colors, 'test GT')
         with TemporaryDirectory() as temp:
             root = Path(temp)
             image_path = root / 'patch.tif'
@@ -206,28 +210,29 @@ class MetricsAndFusionTests(unittest.TestCase):
                 'tile_id': '1', 'tile_shape': torch.tensor([height, width]), 'spatial_mode': 'native',
                 'window': torch.tensor([0, 0, width, height]), 'filename': image_path.name,
                 'image_path': str(image_path), 'label_path': 'patch_gt.tif', 'stem': image_path.stem,
-                'ignore_pixels': 0,
+                'ignore_pixels': 1,
             }}], batch_size=1)
             with patch('utils.inference.slide_windows', side_effect=AssertionError('Whole called slide_windows')), \
                  patch('train.autocast', return_value=nullcontext()) as amp, \
                  patch('train.torch.cuda.synchronize'), patch('train.torch.cuda.reset_peak_memory_stats'), \
                  patch('train.cuda_memory', return_value={'peak_allocated_mib': 4, 'peak_reserved_mib': 6}):
-                result, metrics = train.validate(model, loader, DeepSupervisionCE(6, 255, (1, .4, .4)),
+                result, metrics = train.validate(model, loader, DeepSupervisionCE(num_classes, 255, (1, .4, .4)),
                                                  'cpu', cfg, root / 'visualizations', colors)
             amp.assert_called_once_with('bf16')
             model.eval.assert_called_once()
             model.assert_called_once()
             torch.testing.assert_close(model.call_args[0][0], image.unsqueeze(0))
-            for name, expected in (('input', raw_image), ('gt', palette[label.numpy()]),
+            for name, expected in (('input', raw_image), ('gt', gt),
                                    ('prediction', palette[prediction.numpy()])):
                 with Image.open(root / 'visualizations' / 'patch' / f'{name}.png') as exported:
                     self.assertEqual(exported.size, (width, height))
                     np.testing.assert_array_equal(np.array(exported), expected)
+        valid = label.numel() - 1
         for name, boost in zip(('main', 'aux1', 'aux2'), (4, 2, 1)):
-            expected = math.log(math.exp(boost) + 5) - boost * (label.numel() - 1) / label.numel()
+            expected = math.log(math.exp(boost) + num_classes - 1) - boost * (valid - 1) / valid
             self.assertAlmostEqual(result[f'val_patch_loss_{name}'], expected, places=6)
-        self.assertEqual(result['val_tile_valid_pixels'], label.numel())
-        self.assertEqual(metrics['confusion_matrix'][0][5], 1)
+        self.assertEqual(result['val_tile_valid_pixels'], valid)
+        self.assertEqual(metrics['confusion_matrix'][0][4], 1)
         self.assertEqual((result['val_peak_allocated_mib'], result['val_peak_reserved_mib']), (4, 6))
 
     def test_confusion_counts_macro_undefined_and_ignore(self):
@@ -328,6 +333,8 @@ class CheckpointAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg['optimizer']['weight_decay'], 0.0005)
         self.assertEqual(cfg['lr_scheduler']['eta_min'], 1e-7)
         self.assertEqual(cfg['logging'], dict(interval=10, vis_num_samples=4))
+        self.assertEqual(cfg['dataset_config'], dataset)
+        self.assertIsInstance(cfg['model_config'], dict)
         self.assertEqual(cfg['work_dir'], str(Path(cfg['work_dir_root']) / cfg['name']))
         self.assertEqual((cfg['precision'], cfg['evaluation']['inference_mode']), ('bf16', 'whole'))
         self.assertTrue(cfg['evaluation']['tile_fusion'])
@@ -364,7 +371,9 @@ class CheckpointAndConfigTests(unittest.TestCase):
         self.assertEqual((cfg['data']['train_batch_size'], cfg['data']['val_batch_size'], cfg['data']['num_workers']), (3, 1, 0))
         self.assertEqual(cfg['data_root'], str(train.PROJECT_ROOT / 'data/x'))
         self.assertEqual(cfg['hiera_checkpoint'], str(train.PROJECT_ROOT / 'weights/new.pt'))
-        self.assertEqual(dataset['num_classes'], 6)
+        self.assertEqual(dataset['data_root'], cfg['data_root'])
+        self.assertEqual(model['pretrained_checkpoint'], cfg['hiera_checkpoint'])
+        self.assertEqual(dataset['num_classes'], 5)
         self.assertEqual(model['sam2_model_config'], 'sam2_hiera_l.yaml')
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
@@ -373,6 +382,40 @@ class CheckpointAndConfigTests(unittest.TestCase):
             path.write_text(json.dumps(cfg), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'unknown keys.*typo'):
                 train.resolve_config(train.parse_args([str(path)]))
+
+    def test_legacy_effective_config_uses_local_snapshots(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshots = root / 'configs'
+            snapshots.mkdir()
+            cfg, dataset, model = train.resolve_config(train.parse_args([CONFIG]))
+            dataset.update(dataset.pop('source_labels'), num_classes=6)
+            dataset['loader'].pop('label_remap')
+            dataset_path, model_path = snapshots / 'dataset_config.json', snapshots / 'model_config.json'
+            train.write_json(dataset_path, dataset)
+            train.write_json(model_path, model)
+            original = train.read_json(train.PROJECT_ROOT / CONFIG)
+            legacy = dict(cfg, work_dir=str(root), dataset_config=original['dataset_config'],
+                          model_config='configs/models/missing_model.json')
+            path = root / Path(CONFIG).name
+            backup = root / f'source_{path.name}'
+            train.write_json(path, legacy)
+            train.write_json(backup, original)
+            args = independent_test.parse_args([str(path), 'best_mIoU.pth'])
+            effective, resolved_dataset, resolved_model = train.resolve_config(args)
+            self.assertEqual((resolved_dataset, resolved_model), (dataset, model))
+            self.assertEqual(effective['dataset_config']['classes'][-1], 'clutter')
+            self.assertNotIn('label_remap', effective['dataset_config']['loader'])
+
+            # A source backup still resolves its original references even inside an experiment.
+            (root / '.sam2unet-run').touch()
+            _, source_dataset, _ = train.resolve_config(train.parse_args([str(backup)]))
+            self.assertEqual(source_dataset['num_classes'], 5)
+            backup.rename(root / 'archived_input.json')
+            model_path.rename(snapshots / 'model_config_missing.json')
+            with self.assertRaisesRegex(FileNotFoundError, 'missing historical configuration snapshot.*model_config.json'):
+                train.resolve_config(args)
+            self.assertEqual(train.read_json(path), legacy)
 
     def payload(self, epoch, best_epoch, run='parent', origin='parent'):
         return dict(format_version=FORMAT_VERSION, kind='last', run_id=run, identity={'precision': 'fp32'},
@@ -515,9 +558,14 @@ class CheckpointAndConfigTests(unittest.TestCase):
             config_path = root / basename
             original = train.read_json(train.PROJECT_ROOT / CONFIG)
             original['work_dir_root'] = str(root / 'runs')
+            dataset_path, model_path = root / 'dataset.json', root / 'model.json'
+            train.write_json(dataset_path, train.read_json(train.project_path(original['dataset_config'])))
+            train.write_json(model_path, train.read_json(train.project_path(original['model_config'])))
+            original.update(dataset_config=str(dataset_path), model_config=str(model_path))
             config_path.write_text(json.dumps(original), encoding='utf-8')
             work_dir = root / 'runs' / original['name']
-            args = train.parse_args([str(config_path), '--epochs', '2'])
+            args = train.parse_args([str(config_path), '--epochs', '2', '--data-root', str(root / 'data'),
+                                     '--hiera-checkpoint', str(root / 'weight.pt')])
             with patch('train.torch.cuda.is_available', return_value=True), \
                  patch('train.train', side_effect=KeyboardInterrupt('test interrupt')):
                 with self.assertRaises(KeyboardInterrupt):
@@ -525,9 +573,19 @@ class CheckpointAndConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileExistsError, 'not empty'):
                     train.main(args)
             self.assertEqual((work_dir / f'source_{basename}').read_bytes(), config_path.read_bytes())
-            effective = train.read_json(work_dir / basename)
+            snapshot = work_dir / basename
+            effective = train.read_json(snapshot)
             self.assertEqual(effective['runner']['max_epochs'], 2)
             self.assertEqual(Path(effective['work_dir']), work_dir.resolve())
+            self.assertEqual(effective['dataset_config']['data_root'], effective['data_root'])
+            self.assertEqual(effective['model_config']['pretrained_checkpoint'], effective['hiera_checkpoint'])
+            train.write_json(dataset_path, {'num_classes': 1})
+            model_path.rename(root / 'relocated_model.json')
+            test_cfg, _, _ = train.resolve_config(independent_test.parse_args([str(snapshot), 'best_mIoU.pth']))
+            self.assertEqual(test_cfg, effective)
+            replay_dir = str((root / 'replay').resolve())
+            replay, _, _ = train.resolve_config(train.parse_args([str(snapshot), '--work-dir', replay_dir]))
+            self.assertEqual(replay, dict(effective, work_dir=replay_dir))
             logs = list(work_dir.glob('*.log'))
             self.assertEqual(len(logs), 1)
             self.assertRegex(logs[0].name, r'^\d{8}_\d{6}\.log$')

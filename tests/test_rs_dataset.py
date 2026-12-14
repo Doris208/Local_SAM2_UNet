@@ -33,6 +33,10 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         yy, xx = np.indices(self.label.shape, dtype=np.uint8)
         self.image = np.stack((self.label, xx * 30, yy * 90), axis=-1)
 
+    @property
+    def supervision(self):
+        return np.where(self.label == 5, 255, self.label)
+
     def write_pair(self, split, stem='patch', label_suffix='.tif'):
         img_dir, ann_dir = (self.root / self.config[key] / split for key in ('img_dir', 'ann_dir'))
         img_dir.mkdir(parents=True, exist_ok=True)
@@ -53,9 +57,9 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         self.assertEqual((sample['image'].dtype, sample['label'].dtype), (torch.float32, torch.int64))
         self.assertEqual((tuple(sample['image'].shape), tuple(sample['label'].shape)), ((3, 3, 7), (3, 7)))
         np.testing.assert_allclose(sample['image'].numpy(), self.expected_image(self.image), atol=1e-6)
-        np.testing.assert_array_equal(sample['label'].numpy(), self.label)
-        self.assertEqual(sample['label'].unique().tolist(), [0, 1, 2, 3, 4, 5, 255])
-        self.assertEqual(sample['meta']['ignore_pixels'], 3)
+        np.testing.assert_array_equal(sample['label'].numpy(), self.supervision)
+        self.assertEqual(sample['label'].unique().tolist(), [0, 1, 2, 3, 4, 255])
+        self.assertEqual(sample['meta']['ignore_pixels'], 6)
         self.assertFalse(sample['meta']['all_ignore'])
 
     def test_stem_pairs_mixed_suffixes_in_deterministic_order(self):
@@ -69,7 +73,7 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         sample = dataset[0]
         self.assertEqual(sample['meta']['filename'], 'alpha.tiff')
         self.assertTrue(sample['meta']['label_path'].endswith('alpha.png'))
-        np.testing.assert_array_equal(sample['label'].numpy(), self.label)
+        np.testing.assert_array_equal(sample['label'].numpy(), self.supervision)
 
     def test_reports_missing_extra_and_missing_directory(self):
         with self.assertRaisesRegex(FileNotFoundError, 'Data directory not found'):
@@ -106,12 +110,12 @@ class RemoteSensingDatasetTests(unittest.TestCase):
     def test_illegal_category_is_rejected_before_crop(self):
         self.label[0, 6] = 17
         _, label_path = self.write_pair('train')
-        with self.assertRaisesRegex(ValueError, r'patch\.tif: illegal class IDs \[17\]'):
+        with self.assertRaisesRegex(ValueError, r'patch\.tif: illegal source class IDs \[17\]'):
             RemoteSensingDataset(self.config, 'train')[0]
         self.assertTrue(label_path.is_file())
 
     def test_all_ignore_crop_preserves_ignore_ids(self):
-        self.label[:] = 255
+        self.label[:] = 5
         self.write_pair('train')
         sample = RemoteSensingDataset(self.config, 'train')[0]
         self.assertTrue(torch.all(sample['label'] == 255).item())
@@ -127,8 +131,14 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         self.assertEqual(sample['meta']['crop_bbox'].tolist(), [1, 1, 4, 3])
         self.assertEqual(sample['meta']['patch_shape'].tolist(), [3, 7])
         self.assertTrue(sample['meta']['horizontal_flip'] and sample['meta']['vertical_flip'])
-        np.testing.assert_array_equal(sample['label'].numpy(), self.label[1:3, 1:4][::-1, ::-1])
+        np.testing.assert_array_equal(sample['label'].numpy(), self.supervision[1:3, 1:4][::-1, ::-1])
         np.testing.assert_allclose(sample['image'].numpy(), self.expected_image(self.image[1:3, 1:4][::-1, ::-1]), atol=1e-6)
+
+    def test_label_remap_rejects_undeclared_ids_and_preserves_ignore(self):
+        for remap in ({'6': 255}, {'5': 5}, {'5': True}, {'5': 255, '255': 0}, {}):
+            with self.subTest(remap=remap), self.assertRaisesRegex(ValueError, 'loader.label_remap'):
+                self.config['loader']['label_remap'] = remap
+                RemoteSensingDataset(self.config, 'val')
 
     def test_rejects_crop_larger_than_patch_and_random_evaluation(self):
         self.write_pair('train')
@@ -144,10 +154,10 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         self.config['loader']['val'].update(spatial_mode='resize', resize_size=[5, 4])
         sample = RemoteSensingDataset(self.config, 'val')[0]
         expected_image = np.array(Image.fromarray(self.image).resize((4, 5), Image.Resampling.BILINEAR))
-        expected_mask = np.array(Image.fromarray(self.label).resize((4, 5), Image.Resampling.NEAREST))
+        expected_mask = np.array(Image.fromarray(self.supervision).resize((4, 5), Image.Resampling.NEAREST))
         np.testing.assert_allclose(sample['image'].numpy(), self.expected_image(expected_image), atol=1e-6)
         np.testing.assert_array_equal(sample['label'].numpy(), expected_mask)
-        np.testing.assert_array_equal(sample['original_label'].numpy(), self.label)
+        np.testing.assert_array_equal(sample['original_label'].numpy(), self.supervision)
         self.assertEqual(sample['label'].dtype, torch.int64)
 
     def test_eval_and_default_collate_are_deterministic(self):
@@ -158,6 +168,7 @@ class RemoteSensingDatasetTests(unittest.TestCase):
                 dataset = RemoteSensingDataset(self.config, split)
                 self.assertTrue(torch.equal(dataset[0]['image'], dataset[0]['image']))
                 self.assertTrue(torch.equal(dataset[0]['label'], dataset[0]['label']))
+                np.testing.assert_array_equal(dataset[0]['label'].numpy(), self.supervision)
                 batch = next(iter(DataLoader(dataset, batch_size=2)))
                 self.assertEqual(tuple(batch['image'].shape), (2, 3, 3, 7))
                 self.assertEqual(tuple(batch['label'].shape), (2, 3, 7))
@@ -185,6 +196,10 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         dataset = build_dataset(path, split='val', data_root=self.root)
         self.assertEqual(dataset.data_root, self.root.resolve())
         np.testing.assert_allclose(dataset[0]['image'].numpy(), self.expected_image(self.image), atol=1e-6)
+        inline = build_dataset(self.config, split='val', data_root=self.root)
+        self.assertEqual(inline.stems, dataset.stems)
+        torch.testing.assert_close(inline[0]['image'], dataset[0]['image'])
+        torch.testing.assert_close(inline[0]['label'], dataset[0]['label'])
 
     def test_patch_metadata_preserves_original_window_and_detects_split_leakage(self):
         self.write_pair('val', 'north')

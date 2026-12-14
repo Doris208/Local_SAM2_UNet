@@ -175,11 +175,12 @@ class VaihingenPreparationTests(unittest.TestCase):
 
     def test_colorization_uses_official_rgb_for_every_class_and_rejects_unknown_ids(self):
         config = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
-        colors = label_colors(config)
+        colors = label_colors(config['source_labels'])
         indices = np.array([list(OFFICIAL_COLORS)], dtype=np.uint8)
         rgb = colorize_labels(indices, colors, 'patch')
         np.testing.assert_array_equal(rgb, [list(OFFICIAL_COLORS.values())])
         np.testing.assert_array_equal(encode_labels(rgb, colors, 'patch'), indices)
+        self.assertNotIn(5, label_colors(config))
         with self.assertRaisesRegex(ValueError, 'unexpected class IDs'):
             colorize_labels(np.array([[6, 254]], dtype=np.uint8), colors, 'patch')
 
@@ -201,6 +202,8 @@ class VaihingenPreparationTests(unittest.TestCase):
                 pairs, inventory = match_archives(images, labels, expected_count=3)
                 summary = prepare(images, labels, pairs, inventory, config, args, output, perf_counter())
 
+            self.assertEqual(summary['num_classes'], 6)
+            self.assertEqual(summary['classes'][-1], 'clutter')
             rgb_root = output / config['ann_dir_rgb']
             train = rgb_root / 'train' / 'area1_0_0_7_2.tif'
             val = rgb_root / 'val' / 'area2_0_0_7_2.png'
