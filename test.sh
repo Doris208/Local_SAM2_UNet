@@ -1,6 +1,5 @@
-CUDA_VISIBLE_DEVICES="0" \
-python test.py \
---checkpoint "<set your checkpoint path here>" \
---test_image_path "<set your testing image dir here>" \
---test_gt_path "<set your testing mask dir here>" \
---save_path "<set your prediction results dir here>"
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+exec python test.py "$@"

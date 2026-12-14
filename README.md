@@ -9,12 +9,15 @@ Doris
 
 ## Clone Repository
 ```shell
-git clone https://github.com/WZH0120/SAM2-UNet.git
-cd SAM2-UNet/
+git clone --branch doris-01 https://github.com/Doris208/Local_SAM2_UNet.git
+cd Local_SAM2_UNet
 ```
 
+This project builds on the [original SAM2-UNet repository](https://github.com/WZH0120/SAM2-UNet).
+
 ## Prepare Datasets
-You can refer to the following repositories and their papers for the detailed configurations of the corresponding datasets.
+The original binary benchmarks used the following dataset preparation guides.
+
 - Camouflaged Object Detection. Please refer to [FEDER](https://github.com/ChunmingHe/FEDER). [#issue [#13](https://github.com/WZH0120/SAM2-UNet/issues/13), [#44](https://github.com/WZH0120/SAM2-UNet/issues/44)]
 - Salient Object Detection. Please refer to [SALOD](https://github.com/moothes/SALOD).
 - Marine Animal Segmentation. Please refer to [MASNet](https://github.com/zhenqifu/MASNet).
@@ -47,13 +50,22 @@ python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
 
 Use `--work-dir` to choose a separate experiment directory. The experiment root holds the config snapshots, timestamped training log, `latest.pth`, and `best_mIoU_epoch_<epoch>.pth`. Structured metrics and fixed validation images are saved under `logs/` and `visualizations/`. `bash train.sh` wraps the same entry point. See the [supervised training guide](docs/supervised_training.md).
 
-Use `python test.py <config> <checkpoint> --eval mIoU --show-dir <output>` for independent labeled Test evaluation. It scores fused original tiles and exports RGB and class-index Patch predictions. See the [independent Test guide](docs/supervised_training.md#独立-test-与-patch-预测导出).
+## Independent Test
 
-## Testing
-Our pre-trained models and prediction maps can be found on [Google Drive](https://drive.google.com/drive/folders/1w2fK8kLhtEmMWZ6G6w9_J17xwgfm3lev?usp=drive_link). Also, you can run `test.sh` to obtain your own predictions.
+Use the saved experiment config and its best checkpoint after training.
 
-## Evaluation
-After obtaining the prediction maps, you can run `eval.sh` to get most of the quantitative results. For the evaluation of mirror detection, please refer to `eval.py` in [HetNet](https://github.com/Catherine-R-He/HetNet) to obtain the results.
+```bash
+experiment=/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512
+best="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["best_checkpoint"])' "$experiment/checkpoint_meta.json")"
+bash test.sh "$experiment/vaihingen_irrg_hiera_l_512x512.json" "$best" \
+  --eval mIoU --show-dir "$experiment/preds"
+```
+
+`test.sh` wraps `test.py`. A single invocation computes the five-class metrics on fused original tiles and exports RGB and class-index Patch predictions. See the [independent Test guide](docs/supervised_training.md#独立-test-与-patch-预测导出).
+
+## Historical Binary Benchmarks
+
+Use `python test_binary.py --help` for binary inference. `python test.py --checkpoint ...` also accepts the historical binary arguments. `eval.py` and `eval.sh` evaluate the historical binary prediction maps. Mirror detection uses the evaluation script from [HetNet](https://github.com/Catherine-R-He/HetNet). The original SAM2-UNet checkpoint and prediction downloads are available on [Google Drive](https://drive.google.com/drive/folders/1w2fK8kLhtEmMWZ6G6w9_J17xwgfm3lev?usp=drive_link).
 
 ## Citation and Star
 Please cite the following paper and star this project if you use this repository in your research. Thank you!

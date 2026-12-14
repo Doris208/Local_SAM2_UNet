@@ -1,3 +1,4 @@
+# Historical binary evaluation for the upstream benchmarks.
 python eval.py \
 --dataset_name "<set your dataset name here>" \
 --pred_path "<set your prediction result path here>" \

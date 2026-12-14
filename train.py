@@ -141,18 +141,20 @@ def parse_args(argv=None):
 
 def legacy_snapshot_dir(config_path, cfg):
     root = config_path.parent
-    if any(cfg.get(key) is None for key in ('work_dir', 'data_root', 'hiera_checkpoint')):
+    effective_paths = ('work_dir', 'data_root', 'hiera_checkpoint')
+    if config_path.name.startswith('source_') or any(cfg.get(key) is None for key in effective_paths):
         return None
-    if config_path.with_name(f'source_{config_path.name}').is_file():
+    run_artifacts = (f'source_{config_path.name}', '.sam2unet-run', 'checkpoint_meta.json',
+                     'logs/summary.json', 'logs/run_config.json', 'configs/split_manifest.json')
+    if any((root / artifact).is_file() for artifact in run_artifacts):
         return root / 'configs'
-    if config_path.name.startswith('source_'):
-        return None
-    if (root / '.sam2unet-run').is_file() or (root / 'logs' / 'summary.json').is_file():
-        return root / 'configs'
-    # Also recognize an archived experiment that kept its local snapshots but lost its run marker.
     recorded_dir = cfg['work_dir']
-    if (isinstance(recorded_dir, str) and recorded_dir.strip() and project_path(recorded_dir) == root
-            and any((root / 'configs' / name).is_file() for name in ('dataset_config.json', 'model_config.json'))):
+    if not isinstance(recorded_dir, str) or not recorded_dir.strip() or project_path(recorded_dir) != root:
+        return None
+    # Older effective configs recorded absolute runtime paths even when only the JSON survives.
+    if all(isinstance(cfg[key], str) and Path(cfg[key]).is_absolute() for key in effective_paths):
+        return root / 'configs'
+    if any((root / 'configs' / name).is_file() for name in ('dataset_config.json', 'model_config.json')):
         return root / 'configs'
     return None
 

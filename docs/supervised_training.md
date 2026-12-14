@@ -47,7 +47,7 @@
 
 完整有效配置直接保存在实验目录，与 `latest.pth` 同级。例如，Vaihingen 默认保存至 `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512/vaihingen_irrg_hiera_l_512x512.json`。`work_dir` 表示这个实验目录本身。有效配置包含 CLI 覆盖后的参数，完整内嵌 `dataset_config` 和 `model_config`，包括实际使用的 `data_root` 和 `pretrained_checkpoint`。`source_<配置文件名>` 保留原始输入，`configs/` 仍保存两份子配置和划分清单。日常实验 JSON 可以继续引用仓库子配置。模型配置中的 `num_classes_source` 是来源说明，训练和测试都从有效 Dataset 配置读取类别数量。
 
-重新训练、测试或续训时可直接传入实验根目录下的有效配置。旧版有效配置若仍使用路径引用，会从其所在实验的 `configs/` 读取子快照。识别依据包括同名 `source_` 备份和运行目录标记。缺少所需的子快照时会报告缺失路径。有效配置保存的是参数和路径，仍需提供对应的实际数据、清单和权重。
+重新训练、测试或续训时可直接传入实验根目录下的有效配置。旧版有效配置若仍使用路径引用，会从其所在实验的 `configs/` 读取子快照。识别依据包括同名 `source_` 备份、运行记录，以及有效配置保存的绝对运行路径与当前实验目录的对应关系。缺少所需的子快照时会报告缺失路径。`source_` 文件按原始输入解析。有效配置保存的是参数和路径，仍需提供对应的实际数据、清单和权重。
 
 `environment.json` 保存实际 Git commit 和关键源码的 SHA-256，Git 信息不可用时记录为 `unavailable`。`checkpoint_meta.json` 和 `summary.json` 用 `best_checkpoint`、`best_checkpoint_epoch` 和 `best_checkpoint_miou` 记录已发布的最佳权重路径、Epoch 及原始精度 mIoU。训练日志在保存或继承 Best 时同时显示这三项。
 
@@ -104,13 +104,13 @@ python train.py /path/to/parent/experiment.json \
 ```bash
 experiment=/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512
 best="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["best_checkpoint"])' "$experiment/checkpoint_meta.json")"
-python test.py "$experiment/vaihingen_irrg_hiera_l_512x512.json" \
+bash test.sh "$experiment/vaihingen_irrg_hiera_l_512x512.json" \
   "$best" \
   --eval mIoU \
   --show-dir "$experiment/preds"
 ```
 
-`--eval mIoU` 输出与 Val 同口径的完整指标。`--show-dir` 省略时默认使用权重所在实验的 `preds/`，输出目录须为空或尚未创建。若目录已有结果，指定另一目录。`test.py` 接收原 `best_mIoU.pth` 和按 Epoch 命名的项目 Best 权重，以 `weights_only=True` 读取并严格加载 `model_state_dict`。测试会校验 Checkpoint 的模型与数据协议、类别、调色板、归一化、原始切片、划分清单及 Patch 元数据 SHA-256。原二分类推理入口为 `test_binary.py`，`test.py --checkpoint ...` 保留为兼容命令。
+`test.sh` 将参数传给 `test.py`，一次运行即可输出与 Val 同口径的完整指标和预测图。`--show-dir` 省略时默认使用权重所在实验的 `preds/`，输出目录须为空或尚未创建。若目录已有结果，指定另一目录。`test.py` 接收原 `best_mIoU.pth` 和按 Epoch 命名的项目 Best 权重，以 `weights_only=True` 读取并严格加载 `model_state_dict`。测试会校验 Checkpoint 的模型与数据协议、类别、调色板、归一化、原始切片、划分清单及 Patch 元数据 SHA-256。历史二分类推理使用 `test_binary.py` 或 `test.py --checkpoint ...`，历史二分类评价使用 `eval.py` 或 `eval.sh`。
 
 Test 加载带索引 GT 的 `test` split，按 Tile ID 和 Patch stem 排序。Vaihingen 采用 IRRG、BF16、Batch Size 1，对每个原生 1024×1024 Patch 执行一次 Whole 前向。三个头按配置权重计算 Patch Loss，有效像元来自全部 Patch，重叠像元可以重复贡献 Loss。主头 FP32 Logits 按原始坐标在内存中融合，每个 Tile 经一次 Argmax 后以映射后的原始有效像元累计混淆矩阵。全局指标从所有 Tile 的合计混淆矩阵计算。
 

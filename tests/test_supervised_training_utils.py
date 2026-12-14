@@ -409,6 +409,7 @@ class CheckpointAndConfigTests(unittest.TestCase):
 
             # A source backup still resolves its original references even inside an experiment.
             (root / '.sam2unet-run').touch()
+            train.write_json(backup, dict(legacy, model_config=original['model_config']))
             _, source_dataset, _ = train.resolve_config(train.parse_args([str(backup)]))
             self.assertEqual(source_dataset['num_classes'], 5)
             backup.rename(root / 'archived_input.json')
@@ -416,6 +417,33 @@ class CheckpointAndConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, 'missing historical configuration snapshot.*model_config.json'):
                 train.resolve_config(args)
             self.assertEqual(train.read_json(path), legacy)
+
+    def test_legacy_effective_config_without_backups_requires_snapshots(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / Path(CONFIG).name
+            original = train.read_json(train.PROJECT_ROOT / CONFIG)
+            cfg, _, _ = train.resolve_config(train.parse_args([CONFIG]))
+            legacy = dict(cfg, work_dir=str(root), dataset_config=original['dataset_config'],
+                          model_config=original['model_config'])
+            train.write_json(path, legacy)
+
+            # An output override must not alter where the historical snapshots are found.
+            args = train.parse_args([str(path), '--work-dir', str(root / 'replay')])
+            with self.assertRaisesRegex(FileNotFoundError, r'missing historical configuration snapshot.*dataset_config\.json'):
+                train.resolve_config(args)
+
+            # A development config can specify absolute runtime overrides and a separate output directory.
+            other_dir = str((root / 'other_experiment').resolve())
+            train.write_json(path, dict(legacy, work_dir=other_dir))
+            effective, dataset, _ = train.resolve_config(train.parse_args([str(path)]))
+            self.assertEqual(effective['work_dir'], other_dir)
+            self.assertEqual(dataset['num_classes'], 5)
+
+            # The saved run record still identifies the effective config after moving an experiment.
+            train.write_json(root / 'checkpoint_meta.json', {'run_id': 'parent'})
+            with self.assertRaisesRegex(FileNotFoundError, 'missing historical configuration snapshot'):
+                train.resolve_config(args)
 
     def payload(self, epoch, best_epoch, run='parent', origin='parent'):
         return dict(format_version=FORMAT_VERSION, kind='last', run_id=run, identity={'precision': 'fp32'},
