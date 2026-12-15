@@ -58,9 +58,11 @@ def run_updates(cfg, stream, p, session):
     while p['iter'] < cfg['runner']['max_iters']:
         start = perf_counter()
         pair = next(stream)
+        wait_s = perf_counter() - start
         target = pair.get('target')
         if not dual and ('target' not in pair or target is not None):
             raise RuntimeError('Source Only must not receive target data')
+        session.batch_wait_s = wait_s
         source = pair['source']
         size = len(source['meta']['stem'])
         lr = session.lr
@@ -157,6 +159,7 @@ class Session:
         self.confusion = MulticlassConfusion(dataset.num_classes, dataset.ignore_index, device)
         self.updates, self.seconds = 0, 0.
         self.colors = baseline.label_colors(stream.source_config)
+        self.data_wait_s = 0.
         if cfg['mode'] == 'ema':
             self.target_totals, self.target_window = ema.empty_stats(), ema.empty_stats()
             self.diagnostics = dict(no_gradient=0, concentrated=0)
@@ -259,6 +262,7 @@ class Session:
         self.totals.valid_pixels = window['valid_pixels']
         self.confusion.matrix.copy_(self.torch.tensor(window['matrix'], dtype=self.torch.int64))
         self.updates, self.seconds = window['updates'], window['seconds']
+        self.data_wait_s = window.get('data_wait_s', None if self.updates else 0.)
         best = ck.referenced_best(resume, Path(self.cfg['resume_from']).parent)
         if best is not None:
             ck.check_parameters(self.model.state_dict(), best['model_state_dict'])
@@ -338,6 +342,8 @@ class Session:
 
     def record_batch(self, source, size, valid, skipped, losses, lr, elapsed):
         self.seconds += elapsed
+        if self.data_wait_s is not None:
+            self.data_wait_s += self.batch_wait_s
         if skipped or self.cfg['trace_batches']:
             meta = source['meta']
             details = dict(batch_size=size, valid_pixels=valid, status=skipped or 'updated', losses=losses,
@@ -359,7 +365,7 @@ class Session:
         source = self.totals.compute()
         self.event('source_train', **source, valid_pixels=self.totals.valid_pixels,
                    train_crop=self.confusion.compute(), window_updates=self.updates, seconds=self.seconds,
-                   max_iters=self.cfg['runner']['max_iters'],
+                   max_iters=self.cfg['runner']['max_iters'], data_wait_s=getattr(self, 'data_wait_s', None),
                    **self.baseline.cuda_memory(self.device))
         if self.cfg['mode'] == 'ema':
             stats = ema.summarize(self.target_window, self.cfg['ema']['lambda_target'])
@@ -375,6 +381,7 @@ class Session:
         self.totals.sums.zero_()
         self.totals.valid_pixels = 0
         self.confusion.matrix.zero_()
+        self.data_wait_s = 0.
         self.updates, self.seconds = 0, 0.
         self.torch.cuda.reset_peak_memory_stats(self.device)
 
@@ -396,7 +403,8 @@ class Session:
         from utils.checkpoint import capture_rng
 
         window = dict(sums=self.totals.sums.tolist(), valid_pixels=self.totals.valid_pixels,
-                      matrix=self.confusion.matrix.tolist(), updates=self.updates, seconds=self.seconds)
+                      matrix=self.confusion.matrix.tolist(), updates=self.updates, seconds=self.seconds,
+                      data_wait_s=self.data_wait_s)
         payload = dict(format=ck.FORMATS[self.cfg['mode']], version=ck.VERSION, kind='latest', run_id=self.run_id,
                        parent=self.state['parent'], effective_config=self.cfg, initialization=self.initialization,
                        source_identity=self.source_id, resume_identity=self.resume_id, progress=self.p,

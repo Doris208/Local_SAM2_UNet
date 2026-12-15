@@ -168,7 +168,7 @@ class SAM2UNet(nn.Module):
         self.side2 = nn.Conv2d(64, self.num_classes, kernel_size=1)
         self.head = nn.Conv2d(64, self.num_classes, kernel_size=1)
 
-    def forward(self, x):
+    def forward(self, x, *, feature_hook=None, role='student'):
         if not isinstance(x, torch.Tensor) or x.ndim != 4 or x.shape[1] != 3:
             raise ValueError("Expected a BCHW tensor with three input channels")
         if not x.is_floating_point():
@@ -181,6 +181,9 @@ class SAM2UNet(nn.Module):
             raise ValueError(f"Hiera Large requires ceil(H/4) and ceil(W/4) to be multiples of 8; got {tuple(input_size)}")
 
         x1, x2, x3, x4 = self.encoder(x)
+        if feature_hook is not None:
+            from uda.extensions import feature_levels
+            x1, x2, x3, x4 = feature_levels((x1, x2, x3, x4), feature_hook, role, self.training)
         x1, x2, x3, x4 = self.rfb1(x1), self.rfb2(x2), self.rfb3(x3), self.rfb4(x4)
         x = self.up1(x4, x3)
         out1 = F.interpolate(self.side1(x), size=input_size, mode='bilinear', align_corners=False)

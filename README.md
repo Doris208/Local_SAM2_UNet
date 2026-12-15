@@ -69,6 +69,15 @@ python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py -
 python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
 ```
 
+## Independent UDA evaluation and baseline management
+
+See [student replay and target Test](docs/uda_evaluation.md), [baseline registration and reports](docs/uda_baselines.md) and [optional feature and mask hooks](docs/uda_extensions.md). Target Test requires a locked protocol. Both commands below are static previews.
+
+```bash
+python tools/test.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --split target_test --plan
+python tools/run_uda_baselines.py plan --group all --seed 2026
+```
+
 ## Independent Test for the supervised baseline
 
 Use the saved experiment config and its best checkpoint after training.

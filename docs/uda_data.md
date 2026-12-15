@@ -114,7 +114,7 @@ python -B tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_
 
 ## 长期命名与后续入口
 
-- [统一训练入口](uda_training.md) 使用 `python tools/train.py configs/sam2_unet/<方向>_sam2_unet.py`，按需追加 `--mode source_only` 或 `--mode ema`。EMA 的 `stream.target_size` 直接返回已建目标集长度。八方向独立训练。03-E 将读取方向配置和最佳学生权重。保留根目录的 `train.py`、`test.py`、`train.sh`、`test.sh`。
+- [统一训练入口](uda_training.md) 使用 `python tools/train.py configs/sam2_unet/<方向>_sam2_unet.py`，按需追加 `--mode source_only` 或 `--mode ema`。EMA 的 `stream.target_size` 直接返回已建目标集长度。EMA 八方向独立训练。[独立评价](uda_evaluation.md) 用评价方向配置选择唯一 split，并由[基线管理](uda_baselines.md)核对实际训练来源。保留根目录原有训练与测试入口。
 - 03-F 及后续创新消融沿用方向前缀和大写光谱，追加实际方法后缀，独立建配置，不改八份基线，不用隐式开关。
 - 组脚本放在 `scripts/`，按小写下划线命名，逐项显式列出配置，失败即止。例如 `train_comparison_<实际预算>.sh` 和 `train_ablation_26irrg2_30rgb_<实际预算>.sh`。只在预算确定后写步数。避免只含任务编号或含义不清的名称。
 - 后续实验目录使用 `/root/shared-nvme/experiments/sam2_unet/uda/<name_dataset>/<name>_<mode>/seed_<seed>/`。03-B 仅展示路径。预训练权重保留 `/root/shared-nvme/weights/sam2_hiera_large.pt`，后续训练沿用 CUDA 和 BF16 支持检查。

@@ -1,0 +1,345 @@
+"""One source replay or one explicitly locked target Test. Heavy imports are runtime-only."""
+
+import argparse
+import json
+from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
+
+from uda import checkpoint as ck
+from uda.config import EXPERIMENTS, MODES, PROJECT, load_config, plan, require
+from uda.protocol import (best_path, check_best, child, digest, key, load_lock, metrics, read,
+                          result_dir, safe_output)
+from uda.train_config import _MethodOption, _path
+from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument('config')
+    cli.add_argument('checkpoint', nargs='?')
+    cli.add_argument('--mode', required=True, choices=MODES, action=_MethodOption)
+    cli.add_argument('--split', required=True, choices=('source_val', 'target_test'), action=_MethodOption)
+    for name in ('run-dir', 'manifest', 'datasets-root', 'show-dir'):
+        cli.add_argument('--'+name)
+    cli.add_argument('--seed', type=int, default=2026)
+    cli.add_argument('--num-workers', type=int)
+    cli.add_argument('--eval', choices=['mIoU'], default='mIoU')
+    for flag in ('plan', 'export-patches', 'audit-source'):
+        cli.add_argument('--'+flag, action='store_true')
+    return cli
+
+
+def options(args):
+    source = args.split == 'source_val'
+    require(not (args.checkpoint and args.run_dir), 'Choose a best file or --run-dir')
+    require(not args.manifest or not source, 'Manifest only applies to target_test')
+    require(not args.audit_source or (source and (args.plan or args.run_dir)), 'Source audit needs --run-dir')
+    require(args.num_workers is None or args.num_workers >= 0, 'Negative workers')
+    require(0 <= args.seed < 2**32, 'Invalid seed')
+    if not args.plan:
+        require((args.checkpoint or args.run_dir) if source else args.manifest,
+                'source_val requires best or run directory. target_test requires a locked manifest.')
+    task = load_config(args.config)
+    info = plan(task, args.mode, args.seed, args.datasets_root)
+    for path in (args.run_dir, args.checkpoint, args.manifest, args.show_dir, info['datasets_root']):
+        if path is not None:
+            _path(path)
+    if args.show_dir:
+        output = _path(args.show_dir)
+        for p in (info['datasets_root'], args.run_dir, info['work_dir']):
+            if p:
+                require(output != _path(p) and _path(p) not in output.parents, 'Output overlaps data or training')
+    return task, info
+
+
+def selected_data(task, info, split, factory=None, resolver=None):
+    if factory is None:
+        from datasets import build_dataset as factory
+    if resolver is None:
+        from uda.data import labeled_config as resolver
+    role, part = {'source_val': ('source', 'val'), 'target_test': ('target', 'test')}[split]
+    cfg = resolver(task, info, role)
+    root = Path(info[role]['root'])
+    base = read(PROJECT / 'configs/datasets' / (info[role]['dataset'] + '.json'))
+    require(all(cfg[k] == base[k] for k in ('palette', 'ignore_color', 'reduce_zero_label')),
+            f'{root}: evaluation palette or label convention differs from project config')
+    spec = cfg['loader'][part]
+    require(spec['spatial_mode'] == 'native' and not any(v for k, v in spec.items() if k != 'spatial_mode'),
+            f'{root}: evaluation requires unaugmented native windows')
+    ds = factory(cfg, split=part, data_root=root, with_labels=True)
+    if part == 'test' and task['group'] == 'ngmseg':
+        area = cfg['domain'][-2:]
+        prefix = base['test_prefix'][area]
+        require(all(s.startswith(prefix) and ds.patch_metadata[s]['tile_id'] == prefix.rstrip('_') for s in ds.stems),
+                f'{root}: expected only {prefix} test windows')
+    return cfg, ds
+
+
+def fingerprint(ds, cfg):
+    root = ds.data_root
+    files = [root / 'metadata' / name for name in ('tile_manifest.csv', 'patch_metadata.csv', 'split_manifest.json')]
+    if cfg['domain'] != 'vaihingen':
+        files.append(root / 'metadata' / (cfg['view']+'.json'))
+    files.extend(ds.images.values())
+    files.extend(ds.labels.values())
+    return digest({p.relative_to(root).as_posix(): ck.file_digest(child(root, p.relative_to(root))) for p in files})
+
+
+def evidence(args, task, info):
+    record = replay = protocol = None
+    run = Path(args.run_dir).resolve() if args.run_dir else None
+    path = Path(args.checkpoint) if args.checkpoint else None
+    if args.split == 'target_test':
+        protocol = load_lock(args.manifest)
+        entry = key(info['task_id'], args.mode, args.seed)
+        origin = protocol['matrix']['evaluations'].get(entry)
+        require(origin is not None, f'{entry} is not registered')
+        record = protocol['runs'][origin]
+        registered = protocol['matrix']['training'][key(info['task_id'], 'ema', args.seed)]['settings']
+        require(all(info[role][k] == registered[role][k] for role in ('source', 'target')
+                    for k in ('domain', 'view', 'channel_order', 'dataset')), 'Direction changed after lock')
+        require(not run or run == Path(record['run_dir']), 'Run differs from lock')
+        run = Path(record['run_dir'])
+        if not args.datasets_root:
+            info.update(plan(task, args.mode, args.seed, protocol['matrix']['datasets_root']))
+        require(not (Path(args.manifest).parent / 'frozen').exists(), 'Frozen protocol is read-only')
+        if args.run_dir:
+            require(read(run / 'run_state.json')['best'] == record['best'], 'Run best changed')
+        if path is None:
+            path = best_path(run, record['best'])
+    elif run:
+        from uda.diagnostics import history, selection
+        events, state, cfg, _, _ = history(run)
+        require(cfg['task_id'] == info['task_id'] and cfg['mode'] == args.mode and cfg['seed'] == args.seed
+                and cfg.get('run_purpose') != 'probe', 'Wrong replay run')
+        replay = selection(events, state['best'])
+        path = best_path(run, state['best'])
+    require(path.is_file() and not path.is_symlink(), f'Invalid best: {path}')
+    sha = ck.file_digest(path)
+    require(not record or sha == record['sha256'], 'Best digest differs from lock')
+    best = ck.load_file(path, 'best', args.mode)
+    check_best(best, info, task, record)
+    if replay:
+        require(best['best'] == replay['best'] and best['source_identity'] == read(run/'configs/source_identity.json')
+                and (args.mode != 'ema' or best['adaptation_identity'] == read(run/'configs/adaptation_identity.json')),
+                'Student does not belong to replay logs')
+    return path, sha, best, protocol, record, replay
+
+
+def student_from_best(best, device):
+    from SAM2UNet import SAM2UNet
+
+    student = SAM2UNet(checkpoint_path=None, num_classes=best['source_identity']['protocol']['num_classes'])
+    ck.check_parameters(student.state_dict(), best['model_state_dict'])
+    student.load_state_dict(best['model_state_dict'], strict=True)
+    return student.to(device).requires_grad_(False).eval()
+
+
+def audit_heads(model, image, precision):
+    import torch
+    from train import autocast
+
+    with torch.inference_mode(), autocast(precision):
+        original = model(image)
+        observed = model(image, feature_hook=lambda features, context: features, role='student')
+        require(len(original) == len(observed) == 3, 'Three outputs required')
+        errors = [(x.float()-y.float()).abs().max().item() for x, y in zip(original, observed)]
+    require(all(v <= 1e-6 for v in errors), f'M1 identity failed: {errors}')
+    return errors
+
+
+def validate_replay(replay, tiles, m):
+    error = abs(replay[ck.METRIC] - m['mIoU'])
+    require(replay['val_tiles'] == tiles and replay['val_tile_valid_pixels'] == m['valid_pixels']
+            and replay['metrics']['confusion_matrix'] == m['confusion_matrix'] and error <= 1e-5,
+            f"Replay differs from source validation, mIoU error={error}, tiles={tiles}, valid={m['valid_pixels']}")
+    return dict(miou_error=error, tolerance=1e-5, confusion_exact=True, best_iter=replay['iter'])
+
+
+def _evaluate(args, task, info, output, evidence_tuple, event):
+    import torch
+    import train
+    from uda.exports import TileWriter
+    from utils.losses import DeepSupervisionCE
+
+    path, sha, best, protocol, record, replay = evidence_tuple
+    require(Path(train.__file__).resolve() == PROJECT/'train.py', 'Wrong training module')
+    start = perf_counter()
+    require(torch.cuda.is_available(), 'CUDA required for actual evaluation')
+    device = torch.device('cuda', torch.cuda.current_device())
+    src = best['source_identity']
+    require(src['precision'] != 'bf16' or torch.cuda.is_bf16_supported(including_emulation=False),
+            'Native CUDA BF16 required')
+    torch.use_deterministic_algorithms(src['deterministic'])
+    torch.backends.cudnn.deterministic = src['deterministic']
+    torch.backends.cudnn.benchmark = src['cudnn_benchmark']
+    model = student_from_best(best, device)
+    cfg = dict(precision=src['precision'], evaluation=src['evaluation'], data=dict(src['data']))
+    if args.num_workers is not None:
+        cfg['data']['num_workers'] = args.num_workers
+    ds_cfg, ds = selected_data(task, info, args.split)
+    if args.split == 'source_val':
+        require(all(ds_cfg[k] == v for k, v in src['protocol'].items()) and len(ds) == src['val_samples'],
+                'Source Val protocol changed')
+    files_sha = fingerprint(ds, ds_cfg)
+    loader = train.prepare_tile_loader(cfg, ds, torch.Generator().manual_seed(args.seed))
+    criterion = DeepSupervisionCE(ds.num_classes, ds.ignore_index, src['loss']['head_weights'])
+    env = environment_info(torch, device)
+    write_json(output/'configs/environment.json', env)
+    write_json(output/'configs/effective_config.json', dict(info=info, runtime=cfg,
+               args={k: v for k, v in vars(args).items() if not k.startswith('_')}))
+    write_json(output/'configs/dataset.json', ds_cfg)
+    writer = TileWriter(output, ds, ds_cfg, info, args.export_patches or args.audit_source, args.audit_source, event)
+    audit = {}
+    if args.audit_source:
+        fixed = next(iter(loader))['image'].to(device)
+        audit['head_errors'] = audit_heads(model, fixed, cfg['precision'])
+        audit['head_atol'] = 1e-6
+        del fixed
+    timing = dict(forward_s=0., data_wait_s=0.)
+    def progress(i, wait, forward):
+        timing['forward_s'] += forward
+        timing['data_wait_s'] += wait
+    torch.cuda.reset_peak_memory_stats(device)
+    losses, pixels, counts, tiles = train.evaluate_tiles(model, loader, criterion, device, cfg, on_input=writer.on_input,
+                                                        on_fused=writer.on_fused, on_progress=progress)
+    m, data = writer.finish(counts)
+    if replay:
+        audit.update(validate_replay(replay, tiles, m))
+    if args.audit_source:
+        audit.update(exports_verified=True, excluded=['M2', 'target_test', 'training'])
+        event('source_audit', **audit)
+    torch.cuda.synchronize(device)
+    timing.update(end_to_end_s=perf_counter()-start, includes_export=True, warmup='source audit only' if args.audit_source else 'none',
+                  gpu=env['gpu_name'], precision=cfg['precision'], patch_wh=ds_cfg['clip_size'], **train.cuda_memory(device))
+    result = dict(mode=args.mode, split=args.split, seed=args.seed, group=info['group'], direction=info['name_dataset'],
+                  train_task_id=record['train_task_id'] if record else (
+                      info['task_id'] if replay or args.mode == 'ema' else None), eval_task_id=info['task_id'],
+                  source=info['source'], target=info['target'], checkpoint=str(path), sha256=sha, best=best['best'],
+                  protocol_id=protocol['protocol_id'] if protocol else None, data_identity=data, files_sha256=files_sha,
+                  metrics=m, tiles=writer.tiles, tile_count=tiles, patch_count=len(ds), patch_ce=losses,
+                  patch_valid_pixels=pixels, resources=timing, audit=audit, exported_patches=writer.patches,
+                  formal=bool(record and not args.show_dir))
+    write_json(output / 'metrics.json', result)
+    return result
+
+
+def artifacts(root):
+    files = {}
+    for p in sorted(root.rglob('*')):
+        require(not p.is_symlink(), f'Linked evaluation output: {p}')
+        if p.is_file() and p.name not in ('run_state.json', '.sam2unet-run'):
+            files[p.relative_to(root).as_posix()] = ck.file_digest(p)
+    return files
+
+
+def verify_result(root, lock, name):
+    state = read(root/'run_state.json')
+    require(state['status'] == 'completed' and state['task'] == name and state['protocol_id'] == lock['protocol_id']
+            and {'metrics.json', 'per_class_metrics.csv', 'per_tile_metrics.csv', 'confusion_matrix.csv',
+                 'confusion_matrix.png', 'logs/test.log', 'logs/events.jsonl', 'configs/environment.json',
+                 'configs/effective_config.json', 'configs/dataset.json'} <= state['artifacts'].keys()
+            and state['artifacts'] == artifacts(root), f'{root}: incomplete or modified result. Use a new protocol directory.')
+    r = read(root/'metrics.json')
+    origin = lock['matrix']['evaluations'][name]
+    run = lock['runs'][origin]
+    task = load_config(lock['matrix']['training'][key(r['eval_task_id'], 'ema', r['seed'])]['config'])
+    info = plan(task, r['mode'], r['seed'])
+    require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
+            and key(r['eval_task_id'], r['mode'], r['seed']) == name and r['train_task_id'] == run['train_task_id']
+            and r['sha256'] == run['sha256'] and r['best'] == run['best'] and r['direction'] == info['name_dataset']
+            and r['group'] == task['group'] and r['data_identity']['classes'] == info['classes']
+            and all(r['data_identity'][k] == info['target'][k] for k in ('domain', 'view')),
+            f'{root}: unexpected result identity')
+    matrix = [[0]*5 for _ in range(5)]
+    index = read(root/'prediction_index.json')
+    require(len(index['patches']) == r['patch_count'] == state['patches'] and
+            len(index['tiles']) == len(r['tiles']) == r['tile_count'] == state['tiles'] and
+            digest([index['tiles'], index['patches']]) == r['data_identity']['spatial_sha256'], 'Spatial index mismatch')
+    require(set(index['tiles']) == {t['tile_id'] for t in r['tiles']} and
+            len({p['stem'] for p in index['patches']}) == r['patch_count'], 'Duplicate tile or patch')
+    if r['exported_patches']:
+        for patch in index['patches']:
+            for folder, ext in [('target_prediction_index', '.tif'), ('target_prediction', '.png')]:
+                require(child(root, folder+'/'+patch['stem']+ext).is_file(), f'Missing fused patch {patch}')
+    for t in r['tiles']:
+        tile = t['tile_id']
+        for folder, ext in [('tile_prediction_index', '.tif'), ('tile_prediction', '.png'), ('tile_gt', '.png'),
+                            ('comparisons', '.png'), ('previews/input', '.png'), ('previews/gt', '.png'),
+                            ('previews/prediction', '.png')]:
+            require(child(root, f'{folder}/{tile}{ext}').is_file(), f'Missing {folder}/{tile}')
+        actual = metrics(t['metrics']['confusion_matrix'], info['classes'], task['group'], allow_empty=True)
+        require(actual == t['metrics'], f'{tile}: inconsistent scores')
+        for row, values in zip(matrix, actual['confusion_matrix']):
+            for j, n in enumerate(values):
+                row[j] += n
+    require(metrics(matrix, info['classes'], task['group']) == r['metrics']
+            and r['metrics']['valid_pixels'] == r['data_identity']['valid_pixels'], 'Global scores differ')
+    return r
+
+
+def run(args, *, restart=False):
+    task, info = options(args)
+    if args.plan:
+        root = Path(args.manifest).parent if args.manifest else Path(EXPERIMENTS)/'baselines'/f'seed_{args.seed}'
+        if args.split == 'source_val':
+            root = Path(EXPERIMENTS)/'replays'/'<run_id>'
+        print(json.dumps(dict(info, runtime_checked=False, action='plan', split=args.split,
+                              selected=info['source' if args.split == 'source_val' else 'target'],
+                              output=args.show_dir or result_dir(root, info, args.split).as_posix()), allow_nan=False))
+        return
+    evidence_tuple = evidence(args, task, info)
+    path, sha, best, lock, record, replay = evidence_tuple
+    name = key(info['task_id'], args.mode, args.seed)
+    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'replays'/uuid4().hex
+    dest = result_dir(base, info, args.split)
+    if args.show_dir:
+        dest = safe_output(args.show_dir, base if lock else None)
+    else:
+        dest = child(base, dest.relative_to(base))
+    if restart and lock and dest.exists():
+        result = verify_result(dest, lock, name)
+        cfg, ds = selected_data(task, info, args.split)
+        require(fingerprint(ds, cfg) == result['files_sha256'] and
+                (not args.export_patches or result['exported_patches']), f'{name}: changed inputs or export contract')
+        print('Verified completed result', dest)
+        return
+    protected = [r['run_dir'] for r in lock['runs'].values()] if lock else []
+    output = safe_output(dest, info['datasets_root'], task['datasets_root'], info['work_dir'], *protected)
+    require(not output.exists(), f'{output} exists. Reuse through batch test or set a new output.')
+    claim_output_dirs(output)
+    (output/'configs').mkdir()
+    print('Evaluation output:', output, flush=True)
+    state = dict(status='running', protocol_id=lock['protocol_id'] if lock else None, task=name, tiles=0, patches=0)
+    write_json(output/'run_state.json', state)
+    try:
+        with run_logger(output/'logs/test.log') as logger, (output/'logs/events.jsonl').open('x', encoding='utf-8') as log:
+            def event(kind, **values):
+                line = json.dumps(dict(timestamp=timestamp(), event=kind, task=name, **values), allow_nan=False)
+                log.write(line+'\n')
+                log.flush()
+                logger.info('%s', line)
+                if kind == 'tile':
+                    state['tiles'] += 1
+                    state['patches'] += values['patches']
+                    write_json(output/'run_state.json', state)
+            try:
+                event('start', sha256=sha, split=args.split)
+                result = _evaluate(args, task, info, output, evidence_tuple, event)
+                event('completed', mIoU=result['metrics']['mIoU'], **result['resources'])
+            except BaseException:
+                logger.exception('Evaluation failed')
+                raise
+        state.update(status='completed', artifacts=artifacts(output))
+    except BaseException as exc:
+        state.update(status='failed', error=str(exc))
+        raise
+    finally:
+        write_json(output/'run_state.json', state)
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_intermixed_args(argv)
+    run(args)

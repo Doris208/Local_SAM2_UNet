@@ -417,7 +417,8 @@ def save_visualization(root, meta, label, logits, colors):
 
 
 @torch.inference_mode()
-def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_tile=None, on_progress=None):
+def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_tile=None, on_progress=None,
+                   on_input=None, on_fused=None):
     """Evaluate ordered native patches with at most one fused tile in memory."""
     model.eval()
     evaluation = cfg['evaluation']
@@ -434,14 +435,18 @@ def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_t
     def finish(current):
         logits, labels = current.finish()
         prediction = logits.argmax(axis=0)
-        if on_tile is None:
+        if on_tile is None and on_fused is None:
             confusion.update(prediction, labels)
         else:
             prediction = prediction.astype(np.uint8)
             tile_confusion = MulticlassConfusion(criterion.num_classes, criterion.ignore_index)
             tile_confusion.update(prediction, labels)
             confusion.matrix += tile_confusion.matrix
-            on_tile(current.tile_id, current.shape, patches, prediction, tile_confusion.compute())
+            metrics = tile_confusion.compute()
+            if on_fused is not None:
+                on_fused(current.tile_id, current.shape, patches, prediction, metrics, labels)
+            if on_tile is not None:
+                on_tile(current.tile_id, current.shape, patches, prediction, metrics)
         finished_tiles.add(current.tile_id)
 
     for i, batch in enumerate(loader):
@@ -478,7 +483,9 @@ def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_t
         logits = outputs[0][0].cpu().numpy()
         window = tuple(meta['window'][0].tolist())
         tile.add(logits, label, window)
-        if on_tile is not None:
+        if on_input is not None:
+            on_input(meta, batch['image'][0].numpy(), label)
+        if on_tile is not None or on_fused is not None:
             patches.append((meta['stem'][0], window))
         if on_patch is not None:
             on_patch(i, meta, label, logits)

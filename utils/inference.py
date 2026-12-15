@@ -1,12 +1,10 @@
 """Window logit averaging and overlap-aware stitching of prepared patches."""
 
 import numpy as np
-import torch
-
-from tools.prepare_vaihingen import window_starts
 
 
 def slide_windows(shape, crop_size, stride):
+    from tools.prepare_vaihingen import window_starts
     height, width = shape
     crop_h, crop_w = crop_size
     ys = window_starts(height, crop_h, stride[0])
@@ -21,6 +19,7 @@ def check_hiera_size(shape):
 
 def infer_logits(model, image, num_classes, mode='whole', crop_size=None, stride=None):
     """Return three full-resolution logit tensors. The caller owns device and precision."""
+    import torch
     batch, _, height, width = image.shape
 
     def forward(patch):

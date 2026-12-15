@@ -1,6 +1,3 @@
-import torch
-
-
 class BinaryConfusion:
     """Dataset-level pixel counts from already binarized predictions and targets."""
 
@@ -41,11 +38,13 @@ class MulticlassConfusion:
     """Integer counts indexed by [true class, predicted class]."""
 
     def __init__(self, num_classes, ignore_index, device='cpu'):
+        import torch
         self.num_classes = num_classes
         self.ignore_index = ignore_index
         self.matrix = torch.zeros((num_classes, num_classes), dtype=torch.int64, device=device)
 
     def update(self, prediction, target, *, check_ids=True):
+        import torch
         prediction, target = torch.as_tensor(prediction), torch.as_tensor(target)
         if prediction.shape != target.shape:
             raise ValueError(f'Prediction/target shape mismatch: {prediction.shape}, {target.shape}')
@@ -61,10 +60,14 @@ class MulticlassConfusion:
         self.matrix += torch.bincount(ids, minlength=count ** 2).reshape(count, count)
 
     def compute(self):
-        matrix = self.matrix.cpu()
-        correct = matrix.diag().tolist()
-        support = matrix.sum(dim=1).tolist()
-        predicted = matrix.sum(dim=0).tolist()
+        return self.from_counts(self.matrix.cpu().tolist())
+
+    @staticmethod
+    def from_counts(matrix):
+        """Also used for CPU-only audits of exported counts, without importing torch."""
+        correct = [row[i] for i, row in enumerate(matrix)]
+        support = list(map(sum, matrix))
+        predicted = list(map(sum, zip(*matrix)))
 
         def ratio(numerator, denominator):
             return numerator / denominator if denominator else None
@@ -82,4 +85,4 @@ class MulticlassConfusion:
                 'mIoU': mean(row['iou'] for row in per_class), 'mF1': mean(row['f1'] for row in per_class),
                 'mAcc': mean(row['recall'] for row in per_class),
                 'mPrecision': mean(row['precision'] for row in per_class),
-                'per_class': per_class, 'confusion_matrix': matrix.tolist()}
+                'per_class': per_class, 'confusion_matrix': matrix}

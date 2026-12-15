@@ -264,9 +264,9 @@ python tools/train.py "$CFG" --mode ema --run-purpose train --max-iters 10000 \
 
 例如有效区 3 个像元、接受 2 个、CE 为 2 和 4，则 coverage=2/3、loss_target=3。源损失 1.5、目标权重 0.5 时该步 loss_total=3。若下一步源损失仍为 1.5 且无接受，窗口 loss_total=2.25。
 
-## 8. 03-E 独立评价交接
+## 8. 03-E 独立评价与 03-F 基线登记
 
-仅交付学生加载契约。两类 best 都可以脱离 latest、教师、优化器和预训练文件加载。严格区分可信的正式实验、短跑与诊断。
+使用[独立评价入口](uda_evaluation.md)和[基线管理入口](uda_baselines.md)。两类 best 都可以脱离 latest、教师、优化器和预训练文件加载。下方代码说明技术加载契约。正式目标 Test 必须使用锁定清单，不能仅凭技术加载成功取得评价资格。可选接口见 [04 交接](uda_extensions.md)。
 
 | best 字段 | Source Only | EMA |
 |---|---|---|
@@ -303,5 +303,5 @@ def load_student(path, config, mode):
 ```
 
 - Source Only 的 A1/A3、C2/C3 仅在完整 `source_identity` 和正式运行登记一致后才能复用。EMA 仅原登记方向可用，不能跨光谱或跨方向复用。续训另用 `resume_identity`，不作为推理依赖。
-- 后续有标签的独立评价可复用 `train.evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch, on_tile, on_progress)`，三个回调可省略。按 tile、stem 排序，原生窗口、batch 1。使用 `utils.inference.infer_logits` 的 whole 分支和 `TileAccumulator.add/finish`，主头 FP32 logits 先融合再 argmax。返回 patch 损失、有效数、全局 metrics 和 tile 数。
+- 独立评价复用 `train.evaluate_tiles`，保留 on_patch、on_tile、on_progress，另提供可选 on_input 和 on_fused。按 tile、stem 排序，原生窗口、batch 1。使用 `utils.inference.infer_logits` 的 whole 分支和 `TileAccumulator.add/finish`，主头 FP32 logits 先融合再 argmax。返回 patch 损失、有效数、全局 metrics 和 tile 数。
 - `utils.metrics.MulticlassConfusion.update/compute` 忽略 255，合并原图混淆矩阵后给出 mIoU、mF1、OA、mAcc、mPrecision、per_class 与 confusion_matrix。保持组内类别顺序。03-D 只接入源 Val，目标真值、独立评价与结果汇总由 03-E 另行实施。

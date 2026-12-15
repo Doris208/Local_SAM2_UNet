@@ -90,12 +90,15 @@ def check_tensor(x, shape, device, name):
         raise FloatingPointError(f'Non-finite {name}')
 
 
-def select_pixels(confidence, classes, valid, threshold):
+def select_pixels(confidence, classes, valid, threshold, *, mask_hook=None):
     keep = valid & (confidence >= threshold)
+    if mask_hook is not None:
+        from uda.extensions import filter_pixels
+        keep = filter_pixels(confidence, classes, valid, keep, mask_hook)
     return keep, classes.masked_fill(~keep, 255)
 
 
-def predict(teacher, weak, valid, threshold, precision):
+def predict(teacher, weak, valid, threshold, precision, *, mask_hook=None, feature_hook=None):
     import torch
     from train import autocast
 
@@ -103,14 +106,15 @@ def predict(teacher, weak, valid, threshold, precision):
     shape = (weak.shape[0], 5, *weak.shape[2:])
     with torch.no_grad():
         with autocast(precision):
-            logits = teacher(weak)[0]
+            logits = (teacher(weak) if feature_hook is None else
+                      teacher(weak, feature_hook=feature_hook, role='teacher'))[0]
         check_tensor(logits, shape, weak.device, 'teacher logits')
         probs = torch.softmax(logits.float(), dim=1)
         del logits
         check_tensor(probs, shape, weak.device, 'teacher probabilities')
         confidence, classes = probs.max(dim=1)
         del probs
-        keep, pseudo = select_pixels(confidence, classes, valid, threshold)
+        keep, pseudo = select_pixels(confidence, classes, valid, threshold, mask_hook=mask_hook)
         stats = empty_stats()
         stats.update(updates=1, n_valid=int(valid.sum().item()), n_keep=int(keep.sum().item()),
                      valid_confidence=confidence[valid].sum(dtype=torch.float64).item(),

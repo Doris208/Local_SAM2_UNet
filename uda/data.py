@@ -32,8 +32,9 @@ def _seed_worker(_):
     np.random.seed(seed)
 
 
-def _source(task, info):
-    spec = info['source']
+def labeled_config(task, info, role):
+    """Resolve one supervised view, without constructing any split."""
+    spec = info[role]
     root = Path(spec['root'])
     domain, view = spec['domain'], spec['view']
     if domain == 'vaihingen':
@@ -66,6 +67,12 @@ def _source(task, info):
     check_hiera_size(cfg['clip_size'][::-1])
     check_hiera_size(loader['train'].get('crop_size', cfg['clip_size'][::-1]))
     cfg['data_root'] = str(root)
+    return cfg
+
+
+def _source(task, info):
+    cfg = labeled_config(task, info, 'source')
+    root = Path(cfg['data_root'])
     train, val = [build_dataset(cfg, split=s, data_root=root, with_labels=True) for s in ('train', 'val')]
     require(train.patch_metadata and val.patch_metadata, 'Source Train and Val require tile metadata')
     return cfg, train, val

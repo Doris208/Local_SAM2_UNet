@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 from .logging_utils import atomic_file
 
 
-def save_confusion_matrix(path, classes, matrix):
+def save_confusion_matrix(path, classes, matrix, *, title='Test confusion matrix'):
     counts = np.asarray(matrix, dtype=np.int64)
     support = counts.sum(axis=1, keepdims=True)
     percentages = np.divide(100.0 * counts, support, out=np.full(counts.shape, np.nan), where=support > 0)
@@ -22,7 +22,7 @@ def save_confusion_matrix(path, classes, matrix):
     labels = [name.replace('_', ' ') for name in classes]
     axes.set_xticks(ticks, labels, rotation=35, ha='right')
     axes.set_yticks(ticks, labels)
-    axes.set(xlabel='Predicted class', ylabel='Ground-truth class', title='Test confusion matrix')
+    axes.set(xlabel='Predicted class', ylabel='Ground-truth class', title=title)
     figure.colorbar(heatmap, ax=axes, label='Share of ground-truth class (%)')
 
     for (row, column), percentage in np.ndenumerate(percentages):
