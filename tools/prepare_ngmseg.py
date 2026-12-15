@@ -11,7 +11,8 @@ from PIL import Image, UnidentifiedImageError
 
 from datasets.rs_views import VIEWS, base_config, view_config
 from tools.prepare_vaihingen import SPLITS, colorize_labels, label_colors
-from tools.rs_preparation import Product, check, check_geo, digest, histogram, regular, tiff_info
+from tools.rs_preparation import (Product, check, check_geo, check_space, digest, histogram, linked,
+                                  regular, tiff_info, training_path)
 
 
 CORE = ('img_dir', 'rgb_dir', 'ann_dir', 'ndvi_dir', 'ndre_dir', 'cire_dir')
@@ -19,6 +20,8 @@ REFERENCE = {'26': ({'1', '5', '8', '9'}, {'3', '7'}, {'2'}), '30': ({'2', '11'}
 TIFF = ('.tif', '.tiff')
 WINDOW = re.compile(r'([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)_([0-9]+)')
 VIS = re.compile(r'_(rgb|vis)$', re.I)
+SIDECAR = re.compile(r'(?P<base>\d+_\d+_\d+_\d+_\d+(?:_(?:RGB|vis))?)(?P<ext>\.tiff?|\.png)?'
+                      r'\.(?:tfw|tifw|wld|aux\.xml|xml|json|prj|ovr|txt|csv|vat\.(?:dbf|cpg))', re.I)
 
 
 def coordinates(stem):
@@ -51,22 +54,30 @@ def check_keys(role, table, primary):
 
 def input_files(area):
     """Traverse only this area, never following a link or descending into raw imagery."""
-    check(area.is_dir() and not area.is_symlink(), f'Invalid area: {area}')
+    check(area.is_dir() and not linked(area), f'Invalid area: {area}')
     pending = [area]
     while pending:
         for p in sorted(pending.pop().iterdir()):
-            check(not p.is_symlink(), f'Link in NGMSeg input: {p}')
+            check(not linked(p), f'Link in NGMSeg input: {p}')
             if p.is_dir():
                 if (p.name.lower() in ('raw', 'processed', '26', '30') or p.name.startswith('.')
                         or re.match(r'^(?:26|30)_|^\d{4}(?:[_-]|$)', p.name)):
                     print('Out of scope:', p)
                 else:
                     pending.append(p)
+            elif (p.parent == area / 'label' and
+                  re.fullmatch(r'S2_crop_label_\d+(?:_RGB)?\.tif(?:\.ovr)?', p.name, re.I)):
+                print('Source scene label (not a patch):', p)
             else:
                 yield regular(p)
 
 
 def classify(relative):
+    companion = SIDECAR.fullmatch(relative.name)
+    if companion:
+        raster = relative.with_name(companion['base'] + (companion['ext'] or '.tif'))
+        split, role, stem, _ = classify(raster)
+        return split, role, stem, True
     parts = list(relative.parts[:-1])
     hits = [(i, re.sub('_vis$', '', name.lower())) for i, name in enumerate(parts)
             if re.fullmatch('(train|val|test)(_vis)?', name, re.I)]
@@ -75,6 +86,8 @@ def classify(relative):
     visual = parts.pop(i).lower().endswith('_vis')
     check(parts, f'Missing modality: {relative}')
     role = parts.pop(0)
+    if role.lower() in ('ann_dir_rgb_gt', 'ann_dir_rgb'):
+        role = 'ann_dir_rgb'
     if parts:
         check(len(parts) == 1 and parts[0].lower() in ('rgb', 'vis', 'visualization'),
               f'Unknown nested modality: {relative}')
@@ -97,10 +110,14 @@ def classify(relative):
         check(relative.suffix.lower() in TIFF or role == 'ann_dir_rgb' or role.endswith('_vis'),
               f'Expected TIFF: {relative}')
         return split, role, stem, False
-    m = re.fullmatch(r'(\d+_\d+_\d+_\d+_\d+)(?:_(?:RGB|vis))?(?:\.tiff?)?\.(tfw|tifw|wld|aux\.xml|xml|json|prj|ovr|txt|csv)',
-                     relative.name, re.I)
-    check(m, f'Unmatched sample sidecar: {relative}')
-    return split, role, m[1], True
+    raise ValueError(f'Unmatched sample sidecar: {relative}')
+
+
+def check_companion(path, candidates):
+    match = SIDECAR.fullmatch(path.name)
+    matches = [p for p in candidates if p.parent.parts == path.parent.parts and p.stem == match['base']
+               and (not match['ext'] or match['ext'] == p.suffix)]
+    check(len(matches) == 1, f'No unique matching raster for sidecar: {path}')
 
 
 def scan(area, prefix):
@@ -146,6 +163,8 @@ def scan(area, prefix):
         check(stem in keys[split], f'{area}: orphan visual/sidecar: {split}/{stem}')
         for role, path in sidecars.get((split, stem), []):
             check(role in roles or role == 'ann_dir_rgb', f'Unmatched sidecar: {path}')
+            check_companion(path, visuals.get((split, stem), []) if role == 'ann_dir_rgb'
+                            else [tables[split][role][stem]])
     for group in visuals.values():
         parents = [p.parent for p in group]
         check(len(set(parents)) == len(parents), f'Ambiguous GT visualizations: {group}')
@@ -313,8 +332,9 @@ class WindowBand:
         self.tile, self.y, self.height = tile, 0, height
         self.seen = np.zeros((patch_height, width), bool)
         self.data = {}
+        self.specs = {}
 
-    def add(self, x, y, arrays, stem):
+    def add(self, x, y, arrays, stem, nodata=None):
         delta = y - self.y
         check(0 <= delta <= len(self.seen) and self.seen[:delta].all(),
               f'{self.tile}: coverage gap before {stem}, strip y={self.y}')
@@ -327,12 +347,23 @@ class WindowBand:
         region = np.s_[:, x:x+label.shape[1]]
         overlap = self.seen[region]
         for key, pixels in arrays.items():
+            spec = (pixels.dtype, pixels.shape, (nodata or {}).get(key))
+            prior = self.specs.setdefault(key, spec)
+            check(prior == spec, f'{self.tile}/{key} {stem} xy=({x},{y}): dtype/shape/NoData {prior} != {spec}')
             if key not in self.data:
                 self.data[key] = np.empty(self.seen.shape + pixels.shape[2:], dtype=pixels.dtype)
             target = self.data[key][region]
             if overlap.any():
-                check(np.array_equal(target[overlap], pixels[overlap]),
-                      f'{self.tile}: overlapping {key} pixels conflict at {stem}')
+                different = target != pixels
+                if pixels.dtype.kind == 'f':
+                    different &= ~(np.isnan(target) & np.isnan(pixels))
+                if different.ndim == 3:
+                    different = different.any(axis=2)
+                different &= overlap
+                if different.any():
+                    dy, dx = np.unravel_index(different.argmax(), different.shape)
+                    raise ValueError(f'{self.tile}: overlapping {key} pixels conflict at {stem} '
+                                     f'xy=({x+dx},{y+dy}): {target[dy, dx]} != {pixels[dy, dx]}')
             target[:] = pixels
         result = histogram(label[~overlap])
         overlap[:] = True
@@ -386,7 +417,7 @@ def process_sample(area, row, tables, visuals, sidecars, roles, product, band, t
     filename = row['filename']
     stem = Path(filename).stem
     size = (row['patch_width'], row['patch_height'])
-    arrays, spatial = {}, {}
+    arrays, spatial, nodata, targets = {}, {}, {}, {}
     for role in roles:
         path = tables[src][role][stem]
         source = path.relative_to(area).as_posix()
@@ -401,13 +432,16 @@ def process_sample(area, row, tables, visuals, sidecars, roles, product, band, t
                 check(pixels.ndim == 2, f'{path}: expected a single-channel vegetation index')
         check(pixels.shape[:2] == size[::-1], f'{path}: shape differs from window')
         spatial[role] = {k: v for k, v in geo.items() if k != 'nodata'}
-        if role in CORE[:3]:
-            arrays[role] = pixels
+        arrays[role] = pixels
+        nodata[role] = geo.get('nodata')
         details = anomaly_counts(pixels, geo) if role not in CORE[:3] else {}
         types[role].add((str(pixels.dtype), pixels.shape))
         target = (filename if role in CORE[:2] else row['label_filename'] if role == 'ann_dir'
                   else stem + path.suffix)
-        product.raster(f'{role}/{split}/{target}', pixels, source, copy=copy, details=details)
+        targets[role] = f'{role}/{split}/{target}'
+        product.raster(targets[role], pixels, source, copy=copy, details=details)
+    check(np.array_equal(arrays['img_dir'][..., 1:], arrays['rgb_dir'][..., :2]),
+          f'{area.name}/{stem}: RGB and IRRG shared Red/Green bands differ')
     label = arrays['ann_dir']
     rgb = colorize_labels(label, product.colors, stem)
     originals = visuals.get((src, stem), [])
@@ -417,7 +451,8 @@ def process_sample(area, row, tables, visuals, sidecars, roles, product, band, t
         spatial[str(path)] = geo
     vis = next((p for p in originals if p.suffix.lower() in TIFF), None)
     source = ','.join(p.relative_to(area).as_posix() for p in originals) or f'ann_dir/{src}/{stem}'
-    product.raster(f"ann_dir_rgb/{split}/{row['label_filename']}", rgb, source, copy=vis)
+    targets['ann_dir_rgb'] = f"ann_dir_rgb/{split}/{row['label_filename']}"
+    product.raster(targets['ann_dir_rgb'], rgb, source, copy=vis)
     for role, path in sidecars.get((src, stem), []):
         if path.suffix.lower() in ('.tfw', '.tifw', '.wld'):
             values = list(map(float, path.read_text(encoding='utf-8-sig').split()))
@@ -426,10 +461,10 @@ def process_sample(area, row, tables, visuals, sidecars, roles, product, band, t
         # Keep sidecars outside raster directories so supervised indexing stays strict.
         rel = f'sidecars/{split}/{role}__{path.name}'
         product.raster(rel, None, path.relative_to(area).as_posix(), copy=path,
-                       details={'companion_for': role, 'stem': stem})
+                       details={'companion_for': targets[role], 'stem': stem})
     check_geo(spatial, stem)
     product.preview(split, stem, arrays['img_dir'], rgb)
-    product.patch(row, label, band.add(row['x1'], row['y1'], arrays, stem))
+    product.patch(row, label, band.add(row['x1'], row['y1'], arrays, stem, nodata))
 
 
 def prepare_area(area, root, mode, args, duplicates):
@@ -454,14 +489,15 @@ def prepare_area(area, root, mode, args, duplicates):
         suffixes = {p.suffix.lower() for s in ('train', 'val') for folder in folders
                     for p in tables[s][folder].values()}
         base[key] = next(iter(suffixes)) if len(suffixes) == 1 else '.tif'
-    final = area.parent / 'processed' / area.name
+    final = training_path(args, area.parent, area.name)
     configs = {v: view_config(base, final, v, area=area.name, encoding=encoding, size=size) for v in VIEWS}
-    sources = dict(path=str(area), label_encoding=encoding, original_patch_pixels=counts,
+    sources = dict(path=area.name, label_encoding=encoding, original_patch_pixels=counts,
                    excluded_old_test=old, moved=len(selected['test']),
                    original_manifests={p.relative_to(area).as_posix(): digest(p) for p in manifests})
     total = sum(p.stat().st_size for s in ('train', 'val') for table in tables[s].values() for p in table.values())
     total += sum(p.stat().st_size for items in sidecars.values() for _, p in items)
     total += sum(map(len, selected.values())) * size[0]*size[1]*3
+    check_space(area, total, mode)
     print(area, 'native W,H:', size, 'encoding:', encoding, 'estimated GiB:', round(total/2**30, 3),
           '+ manifests and staging headroom', flush=True)
     product = Product(root, mode, configs, scenes, sources, duplicates)
@@ -470,7 +506,7 @@ def prepare_area(area, root, mode, args, duplicates):
         for tile in scenes[split]:
             rows, info = scene_rows(groups[tile], split, size, shapes.get(tile))
             print(area.name, info, flush=True)
-            band = WindowBand(info['width'], info['height'], size[1], tile)
+            band = WindowBand(info['width'], info['height'], size[1], f'{area.name}/{tile}')
             for row in rows:
                 stem = Path(row['filename']).stem
                 row['filename'] = stem + base['image_suffix']

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import random
 import shutil
+import stat
 
 import numpy as np
 from PIL import Image
@@ -24,6 +25,24 @@ def check(ok, message):
         raise ValueError(message)
 
 
+def training_path(args, parent, *parts):
+    mount = args.training_datasets_root
+    base = parent if mount is None else mount / parent.name
+    return base.joinpath('processed', *parts)
+
+
+def check_space(parent, payload, mode):
+    free = shutil.disk_usage(parent).free
+    print(parent, 'estimated payload bytes:', payload, 'free bytes:', free, 'reserve GiB: 1', flush=True)
+    if mode == 'prepare':
+        check(free >= payload + 2**30, f'Insufficient space for {parent}')
+
+
+def linked(path):
+    return path.is_symlink() or bool(getattr(path.lstat(), 'st_file_attributes', 0)
+                                     & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def regular(path):
     check(not path.is_symlink() and path.is_file(), f'Expected regular input file: {path}')
     return path
@@ -38,10 +57,10 @@ def digest(path):
 
 
 def inventory(root):
-    check(root.is_dir() and not root.is_symlink(), f'Expected product directory: {root}')
+    check(root.is_dir() and not linked(root), f'Expected product directory: {root}')
     files = set()
     for path in root.rglob('*'):
-        check(not path.is_symlink(), f'Link in product: {path}')
+        check(not linked(path), f'Link in product: {path}')
         if not path.is_dir():
             check(path.stat().st_nlink == 1, f'Hard link in product: {path}')
             files.add(regular(path).relative_to(root).as_posix())
@@ -116,6 +135,7 @@ class Product:
         self.paths, self.hashes, self.files = set(), {}, []
         self.rows, self.tiles = [], []
         self.counts = {s: np.zeros((2, 256), np.int64) for s in SPLITS}
+        self.all_ignore = Counter()
         self.previews = set()
         self.duplicates = duplicates
         self.review = []
@@ -125,7 +145,8 @@ class Product:
             inventory(root)  # Refuse links before reading anything through the output tree.
 
     def destination(self, rel):
-        check(rel not in self.paths and not Path(rel).is_absolute() and '..' not in Path(rel).parts,
+        check(rel not in self.paths and not Path(rel).anchor and '..' not in Path(rel).parts
+              and '\\' not in rel and ':' not in rel and Path(rel).as_posix() == rel,
               f'{self.root}: duplicate or invalid path {rel}')
         self.paths.add(rel)
         path = self.root / rel
@@ -162,6 +183,8 @@ class Product:
             prior = self.duplicates.setdefault(key, (self.domain, split, filename))
             if prior != (self.domain, split, filename):
                 warning = f'Identical {role} pixels SHA256 {key[1]}: {prior} and {self.domain}/{rel}'
+                if prior[1] != split and not np.all(pixels == pixels[0, 0]):
+                    raise ValueError(f'Cross-split duplicate: {warning}')
                 print('REVIEW:', warning)
                 self.review.append(warning)
         if self.inspect:
@@ -208,7 +231,9 @@ class Product:
         split = row['split']
         row.update(dataset=self.cfg['dataset_name'], domain=self.domain)
         self.rows.append(row)
-        self.counts[split][0] += histogram(labels)
+        counts = histogram(labels)
+        self.all_ignore[split] += int(not counts[self.lookup != self.cfg['ignore_index']].any())
+        self.counts[split][0] += counts
         self.counts[split][1] += unique_counts
 
     def finish(self):
@@ -230,7 +255,10 @@ class Product:
             check(sum(t['width']*t['height'] for t in self.tiles if t['split'] == split) == tile.sum(),
                   f'{self.domain}/{split}: incomplete coverage')
             valid = self.lookup != cfg['ignore_index']
+            check(tile[valid].sum() > 0, f'{self.domain}/{split}: all Ignore after mapping and deduplication')
+            support = [int(tile[self.lookup == idx].sum()) for idx in range(cfg['num_classes'])]
             summary['splits'][split] = dict(tile_count=len(tiles), patch_count=len(rows),
+                                            all_ignore_patches=self.all_ignore[split], class_pixels=support,
                                             patch_valid_pixels=int(patch[valid].sum()),
                                             tile_valid_pixels=int(tile[valid].sum()))
             for idx in self.colors:
@@ -258,4 +286,5 @@ class Product:
         check(not delta, f'{self.root}: unexpected/missing files {sorted(delta)[:10]}')
         print(self.domain, 'verified files per modality/split:',
               dict(Counter('/'.join(f['path'].split('/')[:2]) for f in self.files)), flush=True)
-        verify_views(self.root, self.configs)
+        verify_views(self.root, {v: json.loads((self.root / 'metadata' / f'{v}.json').read_text(encoding='utf-8'))
+                                 for v in self.configs})

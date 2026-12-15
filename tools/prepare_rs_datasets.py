@@ -2,7 +2,7 @@
 
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -13,21 +13,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from tools import prepare_ngmseg, prepare_potsdam
-from tools.rs_preparation import check
+from tools.rs_preparation import check, linked
 
 
 ADAPTERS = {'potsdam': ('potsdam', prepare_potsdam), 'ngmseg': ('mydataset', prepare_ngmseg)}
 
 
+def deployment_root(value):
+    root = PurePosixPath(value)
+    if root.anchor != '/' or '..' in root.parts or '\\' in value or ':' in value:
+        raise argparse.ArgumentTypeError('Expected an absolute POSIX training mount')
+    return root
+
+
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--datasets-root', required=True, type=Path, help='explicit data mount')
+    parser.add_argument('--training-datasets-root', type=deployment_root,
+                        help='absolute POSIX mount for exported views only (default: local mount)')
     parser.add_argument('--dataset', choices=(*ADAPTERS, 'all'), default='all')
     group = parser.add_mutually_exclusive_group()
     for flag, mode in [('--inspect-only', 'inspect'), ('--prepare', 'prepare'), ('--verify-only', 'verify')]:
         group.add_argument(flag, dest='mode', action='store_const', const=mode)
     parser.set_defaults(mode='inspect')
     parser.add_argument('--potsdam-label-zip', type=Path, help='absolute or relative to ROOT/potsdam')
+    parser.add_argument('--potsdam-exclude-tiles', nargs='+', default=[], metavar='ROW_COL',
+                        help='omit whole tiles from all modalities after the seeded assignment')
     parser.add_argument('--ngmseg-label-encoding', default='auto',
                         choices=('auto', 'raw', 'reduced', '26=raw,30=reduced', '26=reduced,30=raw'),
                         help='area-wide evidence by default; raw = 1..5, reduced = 0..4')
@@ -40,10 +51,11 @@ def require_absent(path):
 
 
 def run_one(parent, adapter, args):
-    check(parent.is_dir() and not parent.is_symlink(), f'Missing or linked source directory: {parent}')
+    check(parent.is_dir() and not linked(parent), f'Missing or linked source directory: {parent}')
     final = parent / 'processed'
-    check(not final.is_symlink(), f'Linked output refused: {final}')
+    check(not final.is_symlink() and not (final.exists() and linked(final)), f'Linked output refused: {final}')
     print(args.mode, 'source:', parent, 'product:', final,
+          'exists:', final.exists(), 'training mount:', args.training_datasets_root,
           'free GiB:', round(shutil.disk_usage(parent).free / 2**30, 2), flush=True)
     if args.mode == 'prepare':
         require_absent(final)

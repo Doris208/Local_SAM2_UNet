@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -197,14 +198,42 @@ def verify_batch(dataset, batch_size, workers, seed):
         label = batch['label']
         require(label.dtype == torch.int64 and label.device.type == 'cpu' and label.shape == (n, height, width),
                 'Invalid CPU label batch')
+        require((((label >= 0) & (label < dataset.num_classes)) | (label == dataset.ignore_index)).all().item(),
+                'Unexpected label ID in batch')
         result.update(label_shape=list(label.shape), label_dtype=str(label.dtype))
     return result
+
+
+def audit_product(root, mount):
+    """Restrict dataset file access to one published domain in this standalone process."""
+    require(mount in root.parents, 'Expected product under the audited datasets mount')
+    counts = {}
+
+    def audit(event, args):
+        if event not in ('open', 'os.listdir', 'os.scandir') or not isinstance(args[0], str):
+            return
+        path = Path(args[0]).resolve()
+        if path == mount or mount in path.parents:
+            require(path == root or root in path.parents, f'Access outside product: {path}')
+            if event == 'open':
+                # pathlib on Python 3.8 also dispatches os.open with mode=None.
+                writes = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
+                require(not (args[2] & writes), f'Expected read-only access: {path}')
+            role = path.relative_to(root).parts
+            key = role[0] if role else '.'
+            counts[key] = counts.get(key, 0) + 1
+        elif path.suffix.lower() in ('.zip', '.tif', '.tiff', '.csv', '.jsonl'):
+            raise ValueError(f'External dataset file: {path}')
+
+    sys.addaudithook(audit)
+    return counts
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset-config', type=Path, default=PROJECT_ROOT / 'configs/datasets/vaihingen.json')
     parser.add_argument('--data-root', type=Path)
+    parser.add_argument('--audit-datasets-root', type=Path, help='audit a local product with zero workers')
     parser.add_argument('--check-train-images', action='store_true', help='derive a train inventory from images alone')
     parser.add_argument('--split', choices=('all', 'train', 'val', 'test'), default='all')
     parser.add_argument('--batch-size', type=int, default=2)
@@ -216,6 +245,9 @@ def main():
     if args.batch_size < 1 or args.num_workers < 0:
         parser.error('batch size must be positive and num-workers must be nonnegative')
 
+    if args.audit_datasets_root:
+        require(args.data_root and not args.num_workers, 'Audit requires explicit data root and zero workers')
+        audit = audit_product(args.data_root.resolve(), args.audit_datasets_root.resolve())
     config = json.loads(args.dataset_config.read_text(encoding='utf-8'))
     root = Path(config['data_root'] if args.data_root is None else args.data_root).resolve()
     for path in (args.report, args.preview):
@@ -233,8 +265,13 @@ def main():
     for split in selected:
         dataset = build_dataset(config, split=split, data_root=root)
         if split == 'train' and args.check_train_images:
-            images = {r['sample_id'].casefold() for r in train_images(config, root)}
+            records = list(train_images(config, root))
+            images = {r['sample_id'].casefold() for r in records}
             require(images == set(dataset.stems), 'Image-only train inventory differs from supervised samples')
+            if args.audit_datasets_root:
+                manifest = root / config['metadata_dir'] / f"train_images_{config['view']}.jsonl"
+                require(records == [json.loads(line) for line in manifest.read_text(encoding='utf-8').splitlines()],
+                        'Published image-only index differs from Train images')
         samples = []
         for index in sorted({0, len(dataset) // 2, len(dataset) - 1}):
             sample = dataset[index]
@@ -261,6 +298,10 @@ def main():
               'formats': {'image_suffix': config['image_suffix'], 'label_suffix': config['label_suffix']},
               'batch_size': args.batch_size, 'num_workers': args.num_workers, 'seed': args.seed,
               'total_samples': sum(result['samples'] for result in results.values()), 'splits': results}
+    if args.audit_datasets_root:
+        require(all(audit.get(k) for k in ('metadata', config['img_dir'], 'ann_dir', 'ann_dir_rgb')),
+                'Incomplete product access audit')
+        report.update(product_access=audit, train_images=len(records) if args.check_train_images and 'train' in selected else None)
     serialized = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

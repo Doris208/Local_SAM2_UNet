@@ -14,7 +14,7 @@ from PIL import Image
 
 from datasets.rs_views import VIEWS, base_config, view_config
 from tools.prepare_vaihingen import SPLITS, colorize_labels, encode_labels, patch_rows
-from tools.rs_preparation import Product, check, check_geo, histogram, regular, tiff_info
+from tools.rs_preparation import Product, check, check_geo, check_space, histogram, regular, tiff_info, training_path
 
 
 def tile_number(name):
@@ -23,15 +23,18 @@ def tile_number(name):
     return tuple(map(int, pairs[0]))
 
 
-def assign_tiles(ids, config):
+def assign_tiles(ids, config, excluded=()):
     ids = sorted(ids)
     check(len(ids) == len(set(ids)) == sum(config['split_counts'].values()),
           f'Expected 38 unique Potsdam tiles, got {len(ids)}: {ids}')
     random.Random(config['split_seed']).shuffle(ids)
+    check(len(excluded) == len(set(excluded)) and set(excluded) <= {f'{r}_{c}' for r, c in ids},
+          f'Unknown or repeated excluded tiles: {excluded}')
     splits = {}
     for split in SPLITS:
         count = config['split_counts'][split]
-        splits[split] = [f'{r}_{c}' for r, c in ids[:count]]
+        splits[split] = [f'{r}_{c}' for r, c in ids[:count] if f'{r}_{c}' not in excluded]
+        check(splits[split], f'Exclusions empty {split}')
         ids = ids[count:]
     return splits
 
@@ -108,12 +111,19 @@ def encode_complete(rgb, colors, tile):
         raise
 
 
-def compare_bands(rgb, irrg, tile):
+def compare_bands(rgb, irrg, tile, geo=None):
     result = {}
+    # Preserve both official rasters byte for byte at pixel level. The second and third
+    # planes of these archives coincide at the same indices, not at a one-band offset.
+    same_planes = np.array_equal(rgb[..., 1:], irrg[..., 1:]) and not np.array_equal(rgb[..., 0], irrg[..., 0])
+    if same_planes:
+        check(geo and all('affine' in geo[k] for k in ('rgb', 'irrg')), f'{tile}: missing affine for pairing')
+        check_geo({k: {'affine': geo[k]['affine']} for k in ('rgb', 'irrg')}, tile)
+        result['source_pairing'] = 'RGB[1:3] == IRRG[1:3] exactly; source bands preserved as supplied'
     for i, band in enumerate(('Red', 'Green')):
         diff = np.abs(np.subtract(rgb[..., i], irrg[..., i+1], dtype=np.int16))
         result[band] = dict(mae=float(diff.mean()), maximum=int(diff.max()), changed=int(np.count_nonzero(diff)))
-        check(result[band]['mae'] <= 5, f'{tile}: RGB/IRRG {band} mismatch: {result[band]}')
+        check(same_planes or result[band]['mae'] <= 5, f'{tile}: RGB/IRRG {band} mismatch: {result[band]}')
     return result
 
 
@@ -135,12 +145,12 @@ def boundary_evidence(label):
 def process_tile(product, zips, indices, tile, split):
     cfg = product.cfg
     key = tuple(map(int, tile.split('_')))
-    members = {k: idx[0][key].filename for k, idx in indices.items()}
+    members = {k: idx[0][key].filename.replace('\\', '/') for k, idx in indices.items()}
     images, geo = {}, {}
     for k in zips:
         images[k], geo[k] = read_tile(zips[k], indices[k], key, cfg['tile_size'])
     check_geo({k: {t: v for t, v in g.items() if t != 'world_file'} for k, g in geo.items()}, tile)
-    bands = compare_bands(images['rgb'], images['irrg'], tile)
+    bands = compare_bands(images['rgb'], images['irrg'], tile, geo)
     labels = encode_complete(images['gt'], product.colors, members['gt'])
     h, w = labels.shape
     rows = list(patch_rows(tile, split, w, h, cfg['clip_size'], cfg['stride_size'], '.tif', '.tif'))
@@ -170,7 +180,7 @@ def process_tile(product, zips, indices, tile, split):
         warning = dict(tile=tile, review='check boundary gaps; COMPLETE is user-confirmed only',
                        windows_short_black_gaps=evidence)
         product.review.append(warning)
-        print('REVIEW', warning)
+        print('REVIEW', tile, 'source black gaps in windows:', len(evidence), 'example:', next(iter(evidence.items())))
     counts = histogram(labels)
     print(tile, split, 'RG:', bands, 'RGB histogram (all pixels):',
           {str(tuple(c)): int(counts[i]) for i, c in product.colors.items()}, 'black:', counts[255], flush=True)
@@ -197,20 +207,33 @@ def run(parent, root, mode, args, duplicates):
         indices = {k: index_zip(z, k) for k, z in zips.items()}
         ids = {k: sorted(v[0]) for k, v in indices.items()}
         check(ids['rgb'] == ids['irrg'] == ids['gt'], f'Potsdam IDs differ: {ids}')
-        splits = assign_tiles(ids['gt'], cfg)
-        sources = {k: dict(path=str(path.resolve()), filename=path.name,
-                           member_example=indices[k][0][ids[k][0]].filename, auxiliary=indices[k][2])
+        excluded = sorted(args.potsdam_exclude_tiles)
+        splits = assign_tiles(ids['gt'], cfg, excluded)
+        cfg['split_counts'] = {s: len(tiles) for s, tiles in splits.items()}
+        kept = sum(cfg['split_counts'].values())
+        check_space(parent, kept * 64 * int(np.prod(cfg['clip_size'])) * 10, mode)
+        sources = {k: dict(filename=path.name,
+                           member_example=indices[k][0][ids[k][0]].filename.replace('\\', '/'),
+                           auxiliary=indices[k][2])
                    for k, path in paths.items()}
         print('COMPLETE (user_confirmed); full CRC, bands, colors, dimensions and windows:', sources, splits)
-        cfg['archives'] = {k: info['path'] for k, info in sources.items()}
-        views = {v: view_config(cfg, final, v) for v in VIEWS}
+        cfg['archives'] = {k: info['filename'] for k, info in sources.items()}
+        if excluded:
+            cfg['excluded_tiles'] = sources['excluded_tiles'] = excluded
+            for tile in excluded:
+                key = tuple(map(int, tile.split('_')))
+                for role, archive in zips.items():
+                    # Still read excluded members to EOF for archive-wide CRC verification.
+                    read_tile(archive, indices[role], key, cfg['tile_size'])
+                print('Excluded after assignment (all modalities):', tile, flush=True)
+        views = {v: view_config(cfg, training_path(args, parent), v) for v in VIEWS}
         product = Product(root, mode, views, splits, sources, duplicates)
         for split, tiles in splits.items():
             for tile in tiles:
                 process_tile(product, zips, indices, tile, split)
         counts = [sum(r['split'] == s for r in product.rows) for s in SPLITS]
-        check(counts == [1472, 512, 448], f'Unexpected window counts: {counts}')
-        print('TIFF pixel estimate GiB:', len(product.rows)*np.prod(cfg['clip_size'])*10/2**30,
+        check(counts == [64 * len(splits[s]) for s in SPLITS], f'Unexpected window counts: {counts}')
+        print('TIFF pixel estimate GiB:', len(product.rows)*int(np.prod(cfg['clip_size']))*10/2**30,
               '+ metadata and staging headroom. CRC verified.')
-        product.sources['checks'] = 'All ZIP members CRC; 38 aligned RGB/IRRG/GT; exact source color round trip'
+        product.sources['checks'] = f'All ZIP members CRC; 38 matched IDs; {kept} aligned RGB/IRRG/GT; exact GT colors'
         product.finish()

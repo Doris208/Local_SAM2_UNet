@@ -1,7 +1,8 @@
 """03-A pure protocol tests. No dataset or model required."""
 
 from io import BytesIO
-from pathlib import Path
+import json
+from pathlib import Path, PureWindowsPath
 import random
 import unittest
 from unittest.mock import patch
@@ -14,12 +15,63 @@ from datasets.rs_dataset import build_label_lookup
 from datasets.rs_views import base_config, train_images, view_config
 from tools import prepare_ngmseg as ng
 from tools import prepare_potsdam as pots
-from tools.prepare_rs_datasets import ADAPTERS, arguments, require_absent
+from tools.prepare_rs_datasets import ADAPTERS, arguments, deployment_root, require_absent
+from argparse import ArgumentTypeError
 from tools.prepare_vaihingen import colorize_labels, label_colors, patch_rows, window_starts
-from tools.rs_preparation import check_geo
+from tools.rs_preparation import Product, check_geo, training_path
 
 
 class PreparationTests(unittest.TestCase):
+    def test_portable_views(self):
+        mount = '/root/shared-nvme/datasets'
+        for invalid in ('relative', 'D:/datasets', '/root/../tmp', '/root\\datasets'):
+            with self.assertRaises(ArgumentTypeError):
+                deployment_root(invalid)
+        for name, area in [('potsdam', None), ('ngmseg', '26'), ('ngmseg', '30')]:
+            parent = 'mydataset' if area else 'potsdam'
+            for view in ('irrg', 'rgb'):
+                configs = []
+                for local in ('D:/datasets', 'E:/another/root'):
+                    args = arguments(['--datasets-root', local, '--training-datasets-root', mount])
+                    root = training_path(args, PureWindowsPath(local) / parent, *([area] if area else []))
+                    cfg = view_config(base_config(name), root, view, area=area, encoding='raw', size=(256, 256))
+                    self.assertEqual(cfg['data_root'], f'{mount}/{parent}/processed' + (f'/{area}' if area else ''))
+                    configs.append(json.dumps(cfg))
+                self.assertEqual(*configs)
+
+    def test_ignore_only_split_after_mapping(self):
+        cfg = view_config(base_config('potsdam'), '.', 'irrg')
+        product = Product(Path('.'), 'inspect', {'irrg': cfg}, {'train': ['1_1']}, {}, {})
+        product.tiles.append(dict(split='train', width=2, height=1))
+        product.patch(dict(filename='a.tif', tile_id='1_1', split='train'), np.array([[5, 255]], np.uint8),
+                      np.bincount([5, 255], minlength=256))
+        with self.assertRaisesRegex(ValueError, 'all Ignore'):
+            product.finish()
+
+    def test_scientific_overlap_and_sidecars(self):
+        for role in ('ndvi_dir', 'ndre_dir', 'cire_dir'):
+            band = ng.WindowBand(2, 1, 1, '26/2')
+            data = {'ann_dir': np.ones((1, 2), np.uint8), role: np.array([[np.nan, 1]], np.float32)}
+            band.add(0, 0, data, 'first')
+            band.add(0, 0, data, 'same')
+            with self.assertRaisesRegex(ValueError, 'NoData'):
+                band.add(0, 0, data, 'different', {role: '-1'})
+            with self.assertRaisesRegex(ValueError, 'dtype'):
+                band.add(0, 0, {**data, role: data[role].astype(np.float64)}, 'different')
+            data[role][0, 1] = 2
+            with self.assertRaisesRegex(ValueError, role + r'.*xy=\(1,0\)'):
+                band.add(0, 0, data, 'different')
+        stem = '2_0_0_2_1'
+        for directory, suffix in [('ann_dir/train', '_RGB'), ('ann_dir/train_vis', '_vis'),
+                                  ('ann_dir_RGB_GT/train', '')]:
+            raster = Path(directory) / (stem + suffix + '.tif')
+            for ext in ('.aux.xml', '.vat.dbf', '.vat.cpg'):
+                companion = Path(str(raster) + ext)
+                self.assertEqual(ng.classify(companion), ('train', 'ann_dir_rgb', stem, True))
+                ng.check_companion(companion, [raster])
+                with self.assertRaises(ValueError):
+                    ng.check_companion(companion, [raster.with_suffix('.TIF')])
+
     def test_scope_and_no_overwrite(self):
         self.assertEqual(set(ADAPTERS), {'potsdam', 'ngmseg'})
         for mount in ('/shared-nvme/datasets', '/root/shared-nvme/datasets'):
@@ -60,6 +112,8 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(actual[-1]['filename'], 'area2_10_4976_4976_6000_6000.tif')
             self.assertEqual(len(actual), 64)
         self.assertEqual(cfg['loader'], base_config('vaihingen')['loader'])
+        for key in ('num_classes', 'classes', 'palette', 'source_labels', 'ignore_color', 'ignore_index'):
+            self.assertEqual(cfg[key], base_config('vaihingen')[key])
 
     def test_tiff_and_world_coordinates_in_memory(self):
         pixels = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
@@ -85,9 +139,28 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(pots.compare_bands(rgb, rgb[..., [2, 0, 1]], '2_10')['Green']['changed'], 0)
         with self.assertRaisesRegex(ValueError, 'mismatch'):
             pots.compare_bands(rgb, rgb, '2_10')
+        source = rgb.copy()
+        source[..., 0] = 42
+        geo = {k: {'affine': [1, 0, 0, -1, 5, 7]} for k in ('rgb', 'irrg')}
+        original = source.copy()
+        self.assertIn('source_pairing', pots.compare_bands(rgb, source, '2_10', geo))
+        np.testing.assert_array_equal(source, original)
+        geo['rgb']['affine'][4] += 1
+        with self.assertRaisesRegex(ValueError, 'spatial metadata'):
+            pots.compare_bands(rgb, source, '2_10', geo)
         rgb[1, 0] = 7
         with self.assertRaisesRegex(ValueError, r'2_10.*xy=\(0,1\)'):
             pots.encode_complete(rgb, colors, '2_10')
+
+    def test_exclusion_preserves_other_tiles(self):
+        cfg = base_config('potsdam')
+        ids = [(i//10+1, i%10+1) for i in range(38)]
+        original = pots.assign_tiles(ids, cfg)
+        kept = pots.assign_tiles(ids, cfg, original['train'][:2])
+        self.assertEqual(kept, dict(original, train=original['train'][2:]))
+        self.assertEqual(list(map(len, kept.values())), [21, 8, 7])
+        with self.assertRaises(ValueError):
+            pots.assign_tiles(ids, cfg, ['0_0'])
 
     def test_ngmseg_partition_conserves_all_keys(self):
         for area, ids, prefix in [('26', ['2', '20', '12'], '2_'), ('30', ['4', '42', '14'], '4_')]:
