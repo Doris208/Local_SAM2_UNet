@@ -326,11 +326,11 @@ class MetricsAndFusionTests(unittest.TestCase):
 class CheckpointAndConfigTests(unittest.TestCase):
     def test_baseline_defaults_and_exact_output_dir(self):
         cfg, dataset, _ = train.resolve_config(train.parse_args([CONFIG]))
-        self.assertEqual(cfg['runner']['max_epochs'], 100)
+        self.assertEqual(cfg['runner']['max_epochs'], 200)
         self.assertEqual(cfg['data'], dict(train_batch_size=4, val_batch_size=1, num_workers=4,
                                            pin_memory=True, drop_last=False))
-        self.assertEqual(cfg['optimizer']['lr'], 0.0005)
-        self.assertEqual(cfg['optimizer']['weight_decay'], 0.0005)
+        self.assertEqual(cfg['optimizer']['lr'], 0.0006)
+        self.assertEqual(cfg['optimizer']['weight_decay'], 0.01)
         self.assertEqual(cfg['lr_scheduler']['eta_min'], 1e-7)
         self.assertEqual(cfg['logging'], dict(interval=10, vis_num_samples=4))
         self.assertEqual(cfg['dataset_config'], dataset)
@@ -391,6 +391,10 @@ class CheckpointAndConfigTests(unittest.TestCase):
             cfg, dataset, model = train.resolve_config(train.parse_args([CONFIG]))
             dataset.update(dataset.pop('source_labels'), num_classes=6)
             dataset['loader'].pop('label_remap')
+            dataset['loader']['train'] = dict(spatial_mode='random_crop', crop_size=[512, 512],
+                                              horizontal_flip_prob=.5, vertical_flip_prob=.5)
+            cfg['runner']['max_epochs'] = 100
+            cfg['optimizer'].update(lr=.0005, weight_decay=.0005)
             dataset_path, model_path = snapshots / 'dataset_config.json', snapshots / 'model_config.json'
             train.write_json(dataset_path, dataset)
             train.write_json(model_path, model)
@@ -607,6 +611,12 @@ class CheckpointAndConfigTests(unittest.TestCase):
             self.assertEqual(Path(effective['work_dir']), work_dir.resolve())
             self.assertEqual(effective['dataset_config']['data_root'], effective['data_root'])
             self.assertEqual(effective['model_config']['pretrained_checkpoint'], effective['hiera_checkpoint'])
+            augmentation = effective['dataset_config']['loader']['train']
+            self.assertEqual(augmentation['scale_factors'], [.75, 1., 1.25, 1.5])
+            self.assertEqual(augmentation['cat_max_ratio'], .75)
+            self.assertEqual(augmentation['crop_max_attempts'], 10)
+            self.assertEqual(augmentation['rotate90_prob'], .25)
+            self.assertEqual(augmentation['photometric'], dict(prob=.25, brightness_limit=.1, contrast_limit=.1))
             train.write_json(dataset_path, {'num_classes': 1})
             model_path.rename(root / 'relocated_model.json')
             test_cfg, _, _ = train.resolve_config(independent_test.parse_args([str(snapshot), 'best_mIoU.pth']))

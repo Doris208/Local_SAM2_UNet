@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from datasets import build_dataset
 from datasets.rs_dataset import read_raster
-from datasets.transforms import validate_size
+from datasets.transforms import SegmentationTransform, validate_size
 from tools.prepare_vaihingen import colorize_labels, label_colors
 from utils.checkpoint import (FORMAT_VERSION, LATEST_CHECKPOINT, LEGACY_BEST_CHECKPOINT, best_checkpoint_name, capture_rng,
                               checkpoint_work_dir, inherit_best, is_better, load_checkpoint, remove_previous_best,
@@ -218,20 +218,15 @@ def resolve_config(args, source_bytes=None):
         cfg[key] = child[child_key] = str(project_path(effective_path if override is None else override))
     cfg.update(dataset_config=dataset_config, model_config=model_config)
     width, height = validate_size(dataset_config['clip_size'], 'clip_size [W, H]')
-    if dataset_config['loader']['val']['spatial_mode'] != 'native':
+    loader_config = dataset_config['loader']
+    if loader_config['val']['spatial_mode'] != 'native':
         raise ValueError('Tile validation requires native patches and their original index GT')
-    train_settings = dataset_config['loader']['train']
-    train_mode = train_settings['spatial_mode']
-    if train_mode == 'random_crop':
-        train_shape = validate_size(train_settings['crop_size'], 'train crop_size [H, W]')
-        if train_shape[0] > height or train_shape[1] > width:
-            raise ValueError('Training crop exceeds the prepared patch dimensions')
-    elif train_mode == 'resize':
-        train_shape = validate_size(train_settings['resize_size'], 'train resize_size [H, W]')
-    elif train_mode == 'native':
-        train_shape = (height, width)
-    else:
-        raise ValueError(f'Unsupported training spatial mode {train_mode}')
+    transform = SegmentationTransform(loader_config['train'], loader_config['normalization'],
+                                      'train', dataset_config['ignore_index'])
+    train_shape = transform.size or (height, width)
+    if (transform.mode == 'random_crop' and not transform.scale_factors
+            and (train_shape[0] > height or train_shape[1] > width)):
+        raise ValueError('Training crop exceeds the prepared patch dimensions')
     check_hiera_size(train_shape)
     evaluation = cfg['evaluation']
     if evaluation['inference_mode'] == 'slide':
@@ -666,7 +661,8 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
                        deterministic_algorithms=torch.are_deterministic_algorithms_enabled())
     environment['source_sha256'] = {
         name: sha256((PROJECT_ROOT / name).read_bytes()).hexdigest()
-        for name in ('train.py', 'SAM2UNet.py', 'utils/inference.py', 'utils/checkpoint.py')
+        for name in ('train.py', 'SAM2UNet.py', 'utils/inference.py', 'utils/checkpoint.py',
+                     'datasets/transforms.py', 'datasets/rs_dataset.py')
     }
     root_cfg.mkdir(parents=True, exist_ok=True)
     for name, contents in (('dataset_config', dataset_config), ('model_config', model_config),
@@ -677,6 +673,7 @@ def train(cfg, dataset_config, model_config, work_dir, resume_source, logger, su
                                precision=cfg['precision'], tile_fusion=cfg['evaluation']['tile_fusion'])
     run_config = dict(**cfg, resume_from=summary['resume_from'],
                       data_protocol=metadata, parameters=params, steps_per_epoch=len(train_loader),
+                      planned_train_batches=max_epochs * len(train_loader),
                       validation_protocol=validation_protocol,
                       timing='window wall time with CUDA synchronization at logging boundaries; data time is host batch wait')
     write_json(log_dir / 'environment.json', environment)

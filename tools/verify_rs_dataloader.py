@@ -55,9 +55,48 @@ def verify_sample(sample, config, root):
         tile_h, tile_w = meta['tile_shape'].tolist()
         require(0 <= x1 < x2 <= tile_w and 0 <= y1 < y2 <= tile_h and (y2 - y1, x2 - x1) == (height, width),
                 'Invalid original window coordinates')
+    normalization = config['loader']['normalization']
+    settings = config['loader'][meta['split']]
+    photometric = settings.get('photometric', {})
+    scales = settings.get('scale_factors', ())
+    augmentation = meta.get('augmentation')
+    uses_augmentation = bool(scales or settings.get('cat_max_ratio', 1) < 1
+                             or settings.get('rotate90_prob', 0) or photometric.get('prob', 0))
+    require((augmentation is not None) == uses_augmentation, 'Missing or unexpected augmentation parameters')
+    reference_image, reference_label = image, supervision
+    if augmentation is not None:
+        require(meta['split'] == 'train', 'Evaluation used train-only augmentation')
+        scale = augmentation['scale_factor']
+        require(scale in (scales or (1.0,)), 'Unexpected scale factor')
+        scaled_h, scaled_w = max(1, round(height * scale)), max(1, round(width * scale))
+        require(augmentation['scaled_shape'].tolist() == [scaled_h, scaled_w], 'Invalid scaled dimensions')
+        require(augmentation['crop_space'] == ('scaled_padded_patch' if scales else 'original_patch'),
+                'Invalid crop coordinate space')
+        if (scaled_h, scaled_w) != (height, width):
+            size = (scaled_w, scaled_h)
+            reference_image = np.array(Image.fromarray(image).resize(size, Image.Resampling.BILINEAR))
+            reference_label = np.array(Image.fromarray(supervision).resize(size, Image.Resampling.NEAREST))
+        pad_h, pad_w = augmentation['pad_bottom_right'].tolist()
+        if scales:
+            crop_h, crop_w = settings['crop_size']
+            expected_padding = (max(0, crop_h - scaled_h), max(0, crop_w - scaled_w))
+        else:
+            expected_padding = (0, 0)
+        require((pad_h, pad_w) == expected_padding, 'Invalid crop padding')
+        if pad_h or pad_w:
+            mean_pixels = np.asarray(normalization['mean'], dtype=np.float32) * normalization['pixel_scale']
+            fill = np.rint(np.clip(mean_pixels, 0, 255)).astype(np.uint8)
+            reference_image = np.stack([
+                np.pad(band, ((0, pad_h), (0, pad_w)), constant_values=color)
+                for band, color in zip(reference_image.transpose(2, 0, 1), fill)
+            ], axis=-1)
+            reference_label = np.pad(reference_label, ((0, pad_h), (0, pad_w)), constant_values=config['ignore_index'])
     x1, y1, x2, y2 = meta['crop_bbox'].tolist()
-    require(0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height, 'Invalid online crop coordinates')
-    reference_image, reference_label = image[y1:y2, x1:x2], supervision[y1:y2, x1:x2]
+    crop_height, crop_width = reference_label.shape
+    require(0 <= x1 < x2 <= crop_width and 0 <= y1 < y2 <= crop_height, 'Invalid online crop coordinates')
+    if meta['spatial_mode'] == 'random_crop':
+        require([y2 - y1, x2 - x1] == list(settings['crop_size']), 'Unexpected online crop dimensions')
+    reference_image, reference_label = reference_image[y1:y2, x1:x2], reference_label[y1:y2, x1:x2]
     out_h, out_w = meta['input_shape'].tolist()
     if meta['spatial_mode'] == 'resize':
         reference_image = np.array(Image.fromarray(reference_image).resize((out_w, out_h), Image.Resampling.BILINEAR))
@@ -69,7 +108,24 @@ def verify_sample(sample, config, root):
     if meta['vertical_flip']:
         reference_image, reference_label = np.flip(reference_image, axis=0), np.flip(reference_label, axis=0)
 
-    normalization = config['loader']['normalization']
+    if augmentation is not None:
+        angle = augmentation['rotation_degrees']
+        require(angle == 0 or (settings.get('rotate90_prob', 0) > 0 and angle in (90, 180, 270)),
+                'Invalid rotation angle')
+        if angle:
+            require(reference_label.shape[0] == reference_label.shape[1], 'Rotation requires a square output')
+            reference_image = np.rot90(reference_image, angle // 90)
+            reference_label = np.rot90(reference_label, angle // 90)
+        contrast, brightness = augmentation['contrast_factor'], augmentation['brightness_factor']
+        if augmentation['photometric_applied']:
+            limit = photometric.get('contrast_limit', 0)
+            require(photometric.get('prob', 0) > 0 and 1 - limit <= contrast <= 1 + limit
+                    and abs(brightness) <= photometric.get('brightness_limit', 0), 'Invalid photometric coefficients')
+            pixels = reference_image.astype(np.float32) * contrast + brightness * 255.0
+            pixels = np.minimum(np.maximum(pixels, 0), 255)
+            reference_image = np.round(pixels).astype(np.uint8)
+        else:
+            require((contrast, brightness) == (1.0, 0.0), 'Unexpected inactive photometric coefficients')
     normalized = (reference_image.astype(np.float64) / normalization['pixel_scale']
                   - normalization['mean']) / normalization['std']
     np.testing.assert_allclose(sample['image'].numpy(), normalized.transpose(2, 0, 1), atol=1e-6, rtol=1e-6)
@@ -92,6 +148,9 @@ def verify_sample(sample, config, root):
              'vertical_flip': meta['vertical_flip']}
     if 'tile_id' in meta:
         stats.update(tile_id=meta['tile_id'], tile_shape=meta['tile_shape'].tolist(), window=meta['window'].tolist())
+    if augmentation is not None:
+        stats['augmentation'] = {key: value.tolist() if torch.is_tensor(value) else value
+                                 for key, value in augmentation.items()}
     return stats, (image, source_rgb, reference_image, reference_label)
 
 

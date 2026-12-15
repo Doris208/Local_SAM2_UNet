@@ -8,9 +8,9 @@
 
 | 项目 | 默认值 |
 | --- | --- |
-| 训练 | 100 Epoch，batch size 4，4 workers，pin memory，`drop_last=false` |
-| 输入 | Train 512×512 在线随机裁剪，Val 1024×1024 原始 Patch |
-| 优化器 | AdamW，LR `0.0005`，weight decay `0.0005`，betas `(0.9, 0.999)` |
+| 训练 | 200 Epoch，batch size 4，4 workers，pin memory，`drop_last=false` |
+| 输入 | Train 512×512 在线增强，Val 1024×1024 原始 Patch |
+| 优化器 | AdamW，LR `0.0006`，weight decay `0.01`，betas `(0.9, 0.999)` |
 | 调度 | Epoch-based CosineAnnealingLR，`eta_min=1e-7` |
 | 深监督 | 主头、side1、side2 的 CE 权重分别为 `1.0`、`0.4`、`0.4` |
 | 精度 | CUDA BF16，可显式选择 `fp32` 或 `fp16` |
@@ -19,7 +19,9 @@
 
 原始 Hiera Large 初始化沿用 02B。每轮恢复训练状态时保留原始 Hiera 的 eval 状态，使梯度经冻结 Block 回传到可训练 Adapter。AdamW 接收 `requires_grad=True` 的参数，运行配置记录总参数、可训练与冻结参数，以及保留且未参与前向的 `up4`。BF16 要求显卡原生支持。FP16 使用 GradScaler，并记录梯度溢出跳步。正式入口要求 CUDA。
 
-203 张训练 Patch 每轮组成 51 个 Batch。100 轮预计共 5100 次迭代，实际优化器更新数以跳步统计为准。
+203 张训练 Patch 每轮组成 51 个 Batch，200 轮共计划 10,200 个 Batch。启动日志与 `run_config.json` 记录 `runner.max_epochs`、`steps_per_epoch` 及按两者乘积计算的 `planned_train_batches`。实际进度与更新次数分别由 `global_iter`、`optimizer_updates` 及跳步字段记录。对比组与消融组按各自数据集的实际 Batch 数统一预算。
+
+Train 按配置执行标签映射、随机缩放、必要补边、SmartCrop、翻转、整数倍旋转、影像亮度与对比度扰动、归一化，输出固定 512×512 张量。正式新 Baseline 从原始 Hiera Large 预训练权重初始化，以 Val mIoU 选 Best，再做独立 Test。[在线增强及坐标说明](rs_dataset_loader.md)
 
 每个分支以 FP32 对有效像元的 CE 求和，使用有效像元数做分母，整轮沿用同一归约。全 ignore Batch 跳过前向和优化器更新。有限 Loss 的 FP16 溢出 Batch 计入像元 Loss 和 crop 指标，并单独计入跳步。整轮无更新时退出。余弦调度在每次成功训练的 Epoch 后更新一次。硬件和 PyTorch 版本的变化可能改变浮点结果。
 
@@ -48,6 +50,8 @@
 完整有效配置直接保存在实验目录，与 `latest.pth` 同级。例如，Vaihingen 默认保存至 `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512/vaihingen_irrg_hiera_l_512x512.json`。`work_dir` 表示这个实验目录本身。有效配置包含 CLI 覆盖后的参数，完整内嵌 `dataset_config` 和 `model_config`，包括实际使用的 `data_root` 和 `pretrained_checkpoint`。`source_<配置文件名>` 保留原始输入，`configs/` 仍保存两份子配置和划分清单。日常实验 JSON 可以继续引用仓库子配置。模型配置中的 `num_classes_source` 是来源说明，训练和测试都从有效 Dataset 配置读取类别数量。
 
 重新训练、测试或续训时可直接传入实验根目录下的有效配置。旧版有效配置若仍使用路径引用，会从其所在实验的 `configs/` 读取子快照。识别依据包括同名 `source_` 备份、运行记录，以及有效配置保存的绝对运行路径与当前实验目录的对应关系。缺少所需的子快照时会报告缺失路径。`source_` 文件按原始输入解析。有效配置保存的是参数和路径，仍需提供对应的实际数据、清单和权重。
+
+缺少新增强字段的历史快照沿用原裁剪、翻转及随机数调用顺序。100 Epoch、LR `5e-4` 的历史实验可用其原有效配置执行独立 Test，或在满足原计划剩余 Epoch 和 Checkpoint 协议校验时续训。
 
 `environment.json` 保存实际 Git commit 和关键源码的 SHA-256，Git 信息不可用时记录为 `unavailable`。`checkpoint_meta.json` 和 `summary.json` 用 `best_checkpoint`、`best_checkpoint_epoch` 和 `best_checkpoint_miou` 记录已发布的最佳权重路径、Epoch 及原始精度 mIoU。训练日志在保存或继承 Best 时同时显示这三项。
 
@@ -80,6 +84,12 @@
 cd /root/projects/Local_SAM2_UNet
 conda activate doris
 python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
+```
+
+一轮 Smoke Test 使用独立输出目录。
+
+```bash
+bash train.sh --epochs 1 --work-dir /root/shared-nvme/experiments/sam2_unet/smoke_vaihingen
 ```
 
 从历史实验的有效配置重新训练时，用 `--work-dir` 指定新的实验目录。
@@ -140,6 +150,8 @@ preds/
 
 ## 参考实现
 
+- 训练增强参考 GeoSeg 的离散 RandomScale、SmartCropV1、Vaihingen 上的 RandomRotate90、LoveDA 上的翻转与亮度对比度扰动，以及 UNetFormer 配置中的 AdamW 参数。项目基于现有 Pillow、NumPy 和 PyTorch 独立实现。[GeoSeg 变换](https://github.com/WangLibo1995/GeoSeg/blob/main/geoseg/datasets/transform.py) · [GeoSeg Vaihingen 配置](https://github.com/WangLibo1995/GeoSeg/blob/main/config/vaihingen/unetformer.py) · [UNetFormer](https://arxiv.org/abs/2109.08937)
+- PSSAL-DA 和 MMSegmentation 的同步 Resize、RandomCrop 的 `cat_max_ratio` 与 ignore 过滤、PhotoMetricDistortion 的亮度与对比度实现提供算法参考。卫星影像增强、旋转鲁棒性与跨域建筑提取研究提供几何变换、光谱保真和跨任务验证的背景。[PSSAL-DA](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/pipelines/transforms.py) · [MMSegmentation](https://github.com/open-mmlab/mmsegmentation/blob/v0.16.0/mmseg/datasets/pipelines/transforms.py) · [AAAI 2025](https://doi.org/10.1609/aaai.v39i27.35028) · [旋转鲁棒性](https://doi.org/10.3390/s26175674) · [跨域建筑提取](https://doi.org/10.3390/rs18081176)
 - 沿用原有 `train.py` 的 Epoch 循环、冻结模块混合状态、AdamW、余弦调度和固定样本记录，以及 `utils/logging_utils.py` 的运行目录保护和原子保存。[原版 SAM2-UNet train.py](https://github.com/WZH0120/SAM2-UNet/blob/main/train.py)
 - PSSAL-DA 的 `tools/train.py`、`tools/test.py` 和 `mmseg/apis/train.py` 提供配置和类别元信息参考。参考损失、累积指标、独立验证、默认运行与调度配置，以及 Checkpoint 空间和恢复校验。[训练入口](https://github.com/Doris208/PSSAL-DA/blob/main/tools/train.py) · [CE](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/models/losses/cross_entropy_loss.py) · [指标](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/metrics.py) · [评价 Hook](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/core/evaluation/eval_hooks.py) · [Checkpoint 策略](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/utils/checkpoint_policy.py) · [恢复计划](https://github.com/Doris208/PSSAL-DA/blob/main/tools/doris_checkpoint_plan.py)
 - 独立 Test 的配置与权重入口、`--eval` 与 `--show-dir` 参考 PSSAL-DA 和 HRDA。原尺寸推理及纯色 `target_prediction` 导出参考 PSSAL-DA 的分割器和测试 API。评价借鉴其忽略像元及全数据集累积方式，具体指标复用本项目的 `MulticlassConfusion`。[PSSAL-DA 测试入口](https://github.com/Doris208/PSSAL-DA/blob/main/tools/test.py) · [纯色预测导出](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/apis/test.py) · [独立数据集评价](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/custom.py) · [HRDA 测试入口](https://github.com/lhoyer/HRDA/blob/master/tools/test.py)

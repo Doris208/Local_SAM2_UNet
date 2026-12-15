@@ -54,8 +54,13 @@
     "train": {
       "spatial_mode": "random_crop",
       "crop_size": [512, 512],
+      "scale_factors": [0.75, 1.0, 1.25, 1.5],
+      "cat_max_ratio": 0.75,
+      "crop_max_attempts": 10,
       "horizontal_flip_prob": 0.5,
-      "vertical_flip_prob": 0.5
+      "vertical_flip_prob": 0.5,
+      "rotate90_prob": 0.25,
+      "photometric": {"prob": 0.25, "brightness_limit": 0.1, "contrast_limit": 0.1}
     },
     "val": {"spatial_mode": "native", "horizontal_flip_prob": 0.0, "vertical_flip_prob": 0.0},
     "test": {"spatial_mode": "native", "horizontal_flip_prob": 0.0, "vertical_flip_prob": 0.0}

@@ -126,6 +126,15 @@ class IndependentTestTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, key):
                         independent.checkpoint_details(checkpoint, cfg, changed)
             old_config = copy.deepcopy(dataset_cfg)
+            old_config['loader']['train'] = dict(spatial_mode='random_crop', crop_size=[512, 512],
+                                                 horizontal_flip_prob=.5, vertical_flip_prob=.5)
+            old_five = build_dataset(old_config, split='test', data_root=root, with_labels=True)
+            old_five_metadata = model_data_protocol(old_config, model_cfg, old_five)
+            old_five_checkpoint = dict(checkpoint, metadata=old_five_metadata,
+                                       identity=dict(checkpoint['identity'], model_data=old_five_metadata))
+            self.assertEqual(independent.checkpoint_details(old_five_checkpoint, cfg, old_five_metadata), details)
+            with self.assertRaisesRegex(ValueError, 'loader'):
+                independent.checkpoint_details(old_five_checkpoint, cfg, metadata)
             old_config.update(old_config.pop('source_labels'), num_classes=6)
             old_config['loader'].pop('label_remap')
             old_dataset = build_dataset(old_config, split='test', data_root=root, with_labels=True)

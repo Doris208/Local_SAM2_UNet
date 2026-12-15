@@ -1,6 +1,7 @@
 import csv
 import json
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from datasets import RemoteSensingDataset, build_dataset
+from datasets.transforms import SegmentationTransform
 
 
 CONFIG = Path(__file__).resolve().parents[1] / 'configs/datasets/vaihingen.json'
@@ -27,7 +29,8 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         self.config['loader'].pop('patch_stem_template')
         self.config['data_root'] = str(self.root)
         self.config['clip_size'] = [7, 3]
-        self.config['loader']['train']['crop_size'] = [2, 3]
+        self.config['loader']['train'] = dict(spatial_mode='random_crop', crop_size=[2, 3],
+                                              horizontal_flip_prob=.5, vertical_flip_prob=.5)
         self.label = np.array([[0, 1, 2, 3, 4, 5, 255], [2, 3, 4, 5, 0, 1, 255],
                                [255, 0, 5, 4, 3, 2, 1]], dtype=np.uint8)
         yy, xx = np.indices(self.label.shape, dtype=np.uint8)
@@ -230,6 +233,119 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         save_rows()
         with self.assertRaisesRegex(ValueError, 'multiple splits'):
             RemoteSensingDataset(self.config, 'val')
+
+
+class AugmentationTests(unittest.TestCase):
+    def setUp(self):
+        loader = json.loads(CONFIG.read_text(encoding='utf-8'))['loader']
+        self.settings, self.normalization = loader['train'], loader['normalization']
+
+    def transform(self, **settings):
+        crop = dict(spatial_mode='random_crop', crop_size=[2, 2], **settings)
+        return SegmentationTransform(crop, self.normalization, 'train', 255)
+
+    def test_all_configured_scales_produce_fixed_input_and_valid_ids(self):
+        labels = np.resize(np.array([0, 1, 2, 3, 4, 255], dtype=np.uint8), (1024, 1024))
+        image = np.repeat(labels[..., None], 3, axis=-1)
+        transform = SegmentationTransform(self.settings, self.normalization, 'train', 255)
+        for scale in self.settings['scale_factors']:
+            with self.subTest(scale=scale), patch('datasets.transforms.random.choice', return_value=scale):
+                sample = transform(image, labels, 'fixture')
+                self.assertEqual(tuple(sample['image'].shape), (3, 512, 512))
+                self.assertEqual(tuple(sample['label'].shape), (512, 512))
+                self.assertTrue(set(sample['label'].unique().tolist()) <= {0, 1, 2, 3, 4, 255})
+                trace = sample['meta']['augmentation']
+                self.assertEqual(trace['scaled_shape'].tolist(), [int(1024 * scale)] * 2)
+                self.assertEqual(trace['pad_bottom_right'].tolist(), [0, 0])
+                self.assertEqual(trace['crop_space'], 'scaled_padded_patch')
+
+    def test_small_scaled_patch_pads_only_with_ignored_supervision(self):
+        image = np.full((2, 2, 3), 20, dtype=np.uint8)
+        labels = np.full((2, 2), 4, dtype=np.uint8)
+        sample = self.transform(scale_factors=[.5])(image, labels, 'fixture')
+        self.assertEqual(sample['meta']['augmentation']['pad_bottom_right'].tolist(), [1, 1])
+        self.assertEqual(sample['meta']['ignore_pixels'], 3)
+        self.assertEqual(sample['label'].tolist(), [[4, 255], [255, 255]])
+
+    def test_smart_crop_accepts_exact_ratio_and_bounded_fallback(self):
+        transform = self.transform(cat_max_ratio=.75, crop_max_attempts=3)
+        labels = np.array([[0, 0, 1, 1, 255, 255], [0, 0, 1, 2, 255, 255]], dtype=np.uint8)
+        image = np.zeros((2, 6, 3), dtype=np.uint8)
+        for expected_x, expected_calls, all_ignore in ((2, 4, False), (2, 6, False), (4, 6, True)):
+            with self.subTest(calls=expected_calls, all_ignore=all_ignore):
+                candidate = labels.copy()
+                if expected_calls == 6:
+                    candidate[1, 3] = 1
+                if all_ignore:
+                    candidate[:] = 255
+                with patch('datasets.transforms.random.randint', side_effect=[0, 0, 2, 0, 4, 0]) as randint:
+                    sample = transform(image, candidate, 'fixture')
+                self.assertEqual(randint.call_count, expected_calls)
+                self.assertEqual(sample['meta']['crop_bbox'].tolist(), [expected_x, 0, expected_x + 2, 2])
+                self.assertEqual(sample['meta']['all_ignore'], all_ignore)
+
+    def test_flips_rotation_and_shared_band_photometry(self):
+        labels = np.array([[0, 1], [2, 255]], dtype=np.uint8)
+        image = np.arange(12, dtype=np.uint8).reshape(2, 2, 3) * 20
+        transform = self.transform(horizontal_flip_prob=1, vertical_flip_prob=1, rotate90_prob=1,
+                                   photometric=dict(prob=1, contrast_limit=.1, brightness_limit=.1))
+        with patch('datasets.transforms.random.randint', side_effect=[0, 0, 1]), \
+             patch('datasets.transforms.random.uniform', side_effect=[1.1, .1]):
+            sample = transform(image, labels, 'fixture')
+        expected_label = np.rot90(labels[::-1, ::-1])
+        geometric_image = np.rot90(image[::-1, ::-1])
+        expected_image = np.rint(np.clip(1.1 * geometric_image.astype(np.float32) + 25.5, 0, 255)).astype(np.uint8)
+        expected_pixels = (expected_image / 255 - self.normalization['mean']) / self.normalization['std']
+        np.testing.assert_array_equal(sample['label'].numpy(), expected_label)
+        np.testing.assert_allclose(sample['image'].numpy(), expected_pixels.transpose(2, 0, 1), atol=1e-6)
+        self.assertTrue(sample['image'].is_contiguous() and sample['label'].is_contiguous())
+        self.assertEqual(sample['meta']['augmentation']['rotation_degrees'], 90)
+
+    def test_seed_reproducibility_and_legacy_rng_sequence(self):
+        state = random.getstate()
+        self.addCleanup(random.setstate, state)
+        image = np.arange(48, dtype=np.uint8).reshape(4, 4, 3)
+        labels = np.arange(16, dtype=np.uint8).reshape(4, 4) % 5
+        extended = self.transform(scale_factors=[.75, 1, 1.25, 1.5], cat_max_ratio=.75,
+                                  horizontal_flip_prob=.5, vertical_flip_prob=.5, rotate90_prob=.25,
+                                  photometric=dict(prob=.25, brightness_limit=.1, contrast_limit=.1))
+        random.seed(2026)
+        first = extended(image, labels, 'fixture')
+        random.seed(2026)
+        second = extended(image, labels, 'fixture')
+        torch.testing.assert_close(first['image'], second['image'])
+        torch.testing.assert_close(first['label'], second['label'])
+        first_trace, second_trace = first['meta']['augmentation'], second['meta']['augmentation']
+        for key, value in first_trace.items():
+            if torch.is_tensor(value):
+                torch.testing.assert_close(value, second_trace[key])
+            else:
+                self.assertEqual(value, second_trace[key])
+
+        legacy = self.transform(horizontal_flip_prob=.5, vertical_flip_prob=.5)
+        expected_rng = random.Random(2026)
+        x, y = expected_rng.randint(0, 2), expected_rng.randint(0, 2)
+        horizontal, vertical = expected_rng.random() < .5, expected_rng.random() < .5
+        random.seed(2026)
+        sample = legacy(image, labels, 'fixture')
+        self.assertEqual(random.getstate(), expected_rng.getstate())
+        self.assertNotIn('augmentation', sample['meta'])
+        self.assertEqual(sample['meta']['crop_bbox'].tolist(), [x, y, x + 2, y + 2])
+        expected = labels[y:y + 2, x:x + 2][::(-1 if vertical else 1), ::(-1 if horizontal else 1)]
+        np.testing.assert_array_equal(sample['label'].numpy(), expected)
+
+    def test_invalid_augmentation_and_eval_settings_are_rejected(self):
+        for settings in (dict(scale_factors=[float('inf')]), dict(scale_factors=[0]), dict(crop_max_attempts=0),
+                         dict(cat_max_ratio=0), dict(rotate90_prob=1.1), dict(photometric={'contrast_limit': 1.1})):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.transform(**settings)
+        with self.assertRaisesRegex(ValueError, 'square output size'):
+            SegmentationTransform(dict(spatial_mode='random_crop', crop_size=[2, 3], rotate90_prob=.25),
+                                  self.normalization, 'train', 255)
+        for split in ('val', 'test'):
+            with self.subTest(split=split), self.assertRaisesRegex(ValueError, 'must be deterministic'):
+                SegmentationTransform(dict(spatial_mode='native', photometric={'prob': .25}),
+                                      self.normalization, split, 255)
 
 
 if __name__ == '__main__':

@@ -42,7 +42,7 @@ pip install -r requirements.txt
 In the remote CUDA environment, run `python tools/verify_sam2unet_multiclass.py` to check the Vaihingen model's five-channel logits, gradients, and one optimizer step. See the [multiclass model interface](docs/sam2unet_multiclass_model.md).
 
 ## Training
-In the remote `doris` CUDA environment, use the prepared Vaihingen dataset and original SAM2 Hiera Large weights. The five-class baseline maps Clutter to ignore during data loading. It runs 100 epochs with training batch size 4 and BF16 Whole validation. The default experiment directory is `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512`.
+In the remote `doris` CUDA environment, use the prepared Vaihingen dataset and original SAM2 Hiera Large weights. The five-class baseline runs 200 epochs with batch size 4, AdamW at `6e-4` with weight decay `0.01`, and BF16 Whole validation. Training uses synchronized random scaling, class-ratio-aware cropping, flips and 90-degree rotations, followed by shared-band brightness and contrast. The default experiment directory is `/root/shared-nvme/experiments/sam2_unet/vaihingen_irrg_hiera_l_512x512`.
 
 ```bash
 python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json

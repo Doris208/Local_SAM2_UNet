@@ -8,16 +8,22 @@
 
 | Split | 在线处理 | 单样本 Image | 单样本 Label |
 | --- | --- | --- | --- |
-| Train | 在离线 1024×1024 Patch 中随机裁 512×512，分别以 0.5 的概率同步水平、垂直翻转 | `[3,512,512]` | `[512,512]` |
+| Train | 离散随机缩放、必要补边、512×512 SmartCrop、翻转、旋转及亮度与对比度扰动 | `[3,512,512]` | `[512,512]` |
 | Val、Test | 原尺寸、确定性加载 | `[3,1024,1024]` | `[1024,1024]` |
 
 Image 保持 NIR、Red、Green 顺序，按配置将像元除以 255，再使用 ImageNet mean/std 归一化，返回 CPU `torch.float32`。默认 DataLoader 将 Image 组批为 BCHW，将 `torch.int64` Label 组批为 BHW。Val、Test 支持 `with_labels=False`，此时返回 `image` 和 `meta`，无需索引 GT 或 RGB GT 目录。
+
+默认 Train 先校验并映射标签，再等概率选择 `0.75、1.0、1.25、1.5` 倍缩放。影像使用双线性，GT 使用最近邻。补边位于下方及右侧，影像以归一化均值对应的原始像元值填充，GT 以 `ignore_index` 填充。
+
+SmartCrop 在同一 Patch 上检查至多 10 个窗口，优先接受至少有两类有效像元且最大类别占比不超过 `0.75` 的窗口。其余情况采用最后一个含有效像元的窗口。所有候选均为 ignore 时保留最后一个窗口，训练按现有逻辑跳过全 ignore Batch。
+
+水平和垂直翻转各以 `0.5` 的概率执行。旋转以 `0.25` 的概率触发，在 `90°、180°、270°` 中等概率选择，要求输出为方形。光度增强以 `0.25` 的概率触发，三个波段共用同一组 `a∈[0.9,1.1]` 和 `b∈[-0.1,0.1]`。计算 `a×I+255×b` 后裁剪并舍入为 uint8，再归一化。Val、Test 采用原生 Patch。
 
 `loader` 可显式设定 `spatial_mode: "resize"` 与 `resize_size: [H, W]`。影像用双线性，标签用最近邻。Val、Test 有标签且开启 Resize 时，`original_label` 保留缩放前的尺寸和映射后的监督 ID。配置中的在线尺寸使用 H、W 顺序，02A 的 `clip_size` 使用 W、H 顺序。正式训练输入尺寸及 batch size 由远端显存验证决定。
 
 ## 元数据与 02B 接口
 
-Vaihingen 从 `patch_metadata.csv` 读取文件名、tile ID、尺寸及坐标，并与 `split_manifest.json` 和固定 area 分组交叉校验。`meta` 中的 `tile_shape`、`patch_shape`、`input_shape` 使用 H、W 顺序，`tile_id` 保留为字符串。`window` 是原始 tile 中的离线 Patch 坐标，`crop_bbox` 是离线 Patch 中的在线裁剪坐标，均采用左闭右开的 `[x1,y1,x2,y2]`。翻转和 Resize 模式独立记录，坐标不受在线变换覆盖。整数尺寸、坐标使用张量，批量形状分别为 `[B,2]`、`[B,4]`。
+Vaihingen 从 `patch_metadata.csv` 读取文件名、tile ID、尺寸及坐标，并与 `split_manifest.json` 和固定 area 分组交叉校验。`window`、`tile_shape`、`patch_shape` 保留原始物理坐标和尺寸，`input_shape` 记录模型输入。`crop_bbox` 和 `window` 均用左闭右开的 `[x1,y1,x2,y2]`。开启在线缩放时，`crop_bbox` 位于缩放并补边后的 Patch 坐标系。`meta.augmentation` 记录坐标系、实际尺度、缩放后 H/W、下方及右侧补边量、逆时针旋转角度和光度系数。翻转状态沿用 `horizontal_flip` 与 `vertical_flip`。
 
 在远端项目根目录中可按下面的方式创建数据加载器。默认 Vaihingen 模型接收 `[B,3,H,W]` 并返回三个 `[B,5,H,W]` logits，索引 GT 的形状为 `[B,H,W]`。重叠 Patch 由 Val 或 Test 按原始 Tile 融合后评价。[模型接口](sam2unet_multiclass_model.md)
 
@@ -39,4 +45,4 @@ python -B tools/verify_rs_dataloader.py --data-root "D:\Local_SAM2_UNet\shared-n
 python -B -m unittest discover -s tests -p test_rs_dataset.py -v
 ```
 
-脚本核对全部路径与清单，逐像元比对每个集合代表性样本的源六类 RGB GT 和映射后的监督标签，并读取监督及仅影像 Batch。`--report` 和 `--preview` 可分别写一份新 JSON 和 PNG 到 Git 忽略的输出目录。预览使用源调色板展示原始 GT，并用目标调色板展示模型输入 GT。种子 2031 使首个训练预览样本同时经历水平和垂直翻转。
+脚本核对全部路径与清单，逐像元比对各集合代表样本的源六类 RGB GT，并按记录参数独立重建增强后的图像与监督标签。`--report` 和 `--preview` 可分别写一份新 JSON 和 PNG 到 Git 忽略的输出目录。预览使用源调色板展示原始 GT，并用目标调色板展示模型输入 GT。
