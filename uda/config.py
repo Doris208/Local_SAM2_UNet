@@ -1,0 +1,135 @@
+"""Literal, one-level direction configs. Keep plan/list independent of torch and data mounts."""
+
+import ast
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+DIRECTIONS = PROJECT / 'configs/sam2_unet'
+BASES = PROJECT / 'configs/_base_/datasets'
+EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet/uda'
+MODES = ('source_only', 'ema')
+CLASSES = {
+    'isprs': ['impervious_surface', 'building', 'low_vegetation', 'tree', 'car'],
+    'ngmseg': ['goji', 'vegetation', 'building', 'water', 'road'],
+}
+CHANNELS = {'irrg': ['NIR', 'Red', 'Green'], 'rgb': ['Red', 'Green', 'Blue']}
+ALIASES = {'vaihingen': 'vaihingen', 'potsdam': 'potsdam', 'ZN_26': 'goji26', 'HN_30': 'goji30'}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _fields(value, fields, context):
+    require(isinstance(value, dict) and set(value) == set(fields.split()), f'{context}: expected {fields}')
+
+
+def _read(path, fields):
+    entries = {}
+    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    for stmt in tree.body:
+        where = f'{path}:{stmt.lineno}'
+        require(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name),
+                f'{where}: expected a literal assignment')
+        key = stmt.targets[0].id
+        require(key not in entries, f'{where}: duplicate {key}')
+        for node in ast.walk(stmt.value):
+            if isinstance(node, ast.Dict):
+                keys = [ast.literal_eval(k) for k in node.keys]
+                require(all(isinstance(k, str) for k in keys) and len(set(keys)) == len(keys),
+                        f'{where}: invalid or duplicate dictionary key')
+        entries[key] = ast.literal_eval(stmt.value)
+    _fields(entries, fields, path)
+    return entries
+
+
+def _validate_base(base, filename):
+    city = filename == 'uda_isprs.py'
+    group = 'isprs' if city else 'ngmseg'
+    require(base['group'] == group and base['exp'] == filename[4:-3] + '_uda', 'Wrong base group')
+    mount = base['datasets_root']
+    require(isinstance(mount, str) and PurePosixPath(mount).anchor == '/' and '\\' not in mount
+            and '..' not in PurePosixPath(mount).parts, 'Expected absolute Linux datasets_root')
+    domains = base['domains']
+    _fields(domains, 'vaihingen potsdam' if city else 'ZN_26 HN_30', 'domains')
+    for domain, spec in domains.items():
+        _fields(spec, 'dataset root views', domain)
+        expected = domain + '/processed' if city else 'mydataset/processed/' + domain[-2:]
+        require(spec['dataset'] == (domain if city else group) and spec['root'] == expected
+                and spec['views'] == (['irrg'] if domain == 'vaihingen' else ['irrg', 'rgb']),
+                f'Invalid dataset, path or views for {domain}')
+    geometry = base['target_geometry']
+    if city:
+        _fields(geometry, 'spatial_mode crop_size', 'target_geometry')
+        size = geometry['crop_size']
+        require(geometry['spatial_mode'] == 'random_crop' and isinstance(size, list) and len(size) == 2
+                and all(type(i) is int and i > 0 for i in size), 'Invalid ISPRS crop')
+    else:
+        require(geometry == {'spatial_mode': 'native'}, 'NGMSeg requires native windows')
+    photo = base['target_photometric']
+    _fields(photo, 'prob brightness_limit contrast_limit', 'target_photometric')
+    require(all(type(v) in (float, int) and 0 <= v <= 1 for v in photo.values()), 'Invalid photometry')
+    require(base['normalization'] == dict(pixel_scale=255., mean=[0.485, 0.456, 0.406],
+                                           std=[0.229, 0.224, 0.225]), 'Unexpected normalization')
+
+
+def load_config(config):
+    path = PROJECT / config
+    require(path.parent.resolve() == DIRECTIONS.resolve() and path.suffix == '.py'
+            and path.resolve().parent == DIRECTIONS.resolve() and not path.is_symlink(),
+            f'Expected a direction in {DIRECTIONS}: {path}')
+    entry = _read(path, '_base_ task_id name name_dataset data')
+    refs = entry.pop('_base_')
+    require(isinstance(refs, list) and len(refs) == 1 and refs[0] in
+            ('../_base_/datasets/uda_isprs.py', '../_base_/datasets/uda_goji.py'), f'{path}: invalid _base_')
+    base_path = (path.parent / refs[0]).resolve()
+    require(base_path.parent == BASES.resolve() and base_path.name == PurePosixPath(refs[0]).name,
+            f'{path}: base escapes datasets')
+    base = _read(base_path, 'exp group datasets_root domains target_geometry target_photometric normalization')
+    _validate_base(base, base_path.name)
+    prefix = 'A' if base['group'] == 'isprs' else 'C'
+    require(isinstance(entry['task_id'], str) and re.fullmatch(prefix + '[1-4]', entry['task_id']),
+            f'{path}: unknown task or group')
+    _fields(entry['data'], 'train', path)
+    train = entry['data']['train']
+    _fields(train, 'source target', path)
+    names = []
+    for role in ('source', 'target'):
+        item = train[role]
+        _fields(item, 'domain view', role)
+        domain, view = item['domain'], item['view']
+        require(domain in base['domains'] and view in base['domains'][domain]['views'],
+                f'{path}: invalid {role} domain/view {domain}/{view}')
+        names.append(ALIASES[domain] + view.upper())
+    require(train['source']['domain'] != train['target']['domain'], f'{path}: same domain')
+    direction = '2'.join(names)
+    require(entry['name_dataset'] == direction and entry['name'] == path.stem == direction + '_sam2_unet',
+            f'{path}: direction conflicts with filename or name fields')
+    return dict(base, **entry, config='configs/sam2_unet/' + path.name)
+
+
+def list_configs():
+    tasks = [load_config(p) for p in DIRECTIONS.glob('*_sam2_unet.py')]
+    for key in ('task_id', 'name_dataset'):
+        require(len({t[key] for t in tasks}) == len(tasks), f'Duplicate {key}')
+    require(len(tasks) == 8, 'Expected eight baseline directions')
+    return sorted(tasks, key=lambda t: t['task_id'])
+
+
+def plan(task, mode='source_only', seed=2026, datasets_root=None):
+    require(mode in MODES and type(seed) is int and seed >= 0, 'Invalid mode or seed')
+    root = task['datasets_root'] if datasets_root is None else str(datasets_root)
+    require(bool(root), 'Empty datasets root')
+    mount = PureWindowsPath(root) if PureWindowsPath(root).drive else PurePosixPath(root)
+    result = {k: task[k] for k in ('task_id', 'config', 'name_dataset', 'name', 'group')}
+    work = PurePosixPath(EXPERIMENTS) / task['name_dataset'] / (task['name'] + '_' + mode) / f'seed_{seed}'
+    result.update(mode=mode, seed=seed, datasets_root=mount.as_posix(), work_dir=work.as_posix(),
+                  classes=CLASSES[task['group']])
+    for role, selected in task['data']['train'].items():
+        spec = task['domains'][selected['domain']]
+        result[role] = dict(selected, dataset=spec['dataset'], root=(mount / spec['root']).as_posix(),
+                            channel_order=CHANNELS[selected['view']], active=role == 'source' or mode == 'ema')
+    return result

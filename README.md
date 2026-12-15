@@ -52,6 +52,14 @@ python train.py configs/sam2_unet/vaihingen_irrg_hiera_l_512x512.json
 
 Use `--work-dir` to choose a separate experiment directory. The experiment root holds the config snapshots, timestamped training log, `latest.pth`, and `best_mIoU_epoch_<epoch>.pth`. Structured metrics and fixed validation images are saved under `logs/` and `visualizations/`. `bash train.sh` wraps the same entry point. See the [supervised training guide](docs/supervised_training.md).
 
+## UDA data
+
+See the [eight direction configs and dual-domain data interface](docs/uda_data.md). Preview a direction without reading the datasets or loading a model.
+
+```bash
+python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
+```
+
 ## Independent Test
 
 Use the saved experiment config and its best checkpoint after training.
