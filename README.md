@@ -16,6 +16,8 @@ cd Local_SAM2_UNet
 This project builds on the [original SAM2-UNet repository](https://github.com/WZH0120/SAM2-UNet).
 
 ## Prepare Datasets
+For the remote-sensing study, see [03-A 数据准备与域协议](docs/rs_domain_protocol.md). Reuse the accepted Vaihingen product. Prepare Potsdam and NGMSeg only on the data host.
+
 The original binary benchmarks used the following dataset preparation guides.
 
 - Camouflaged Object Detection. Please refer to [FEDER](https://github.com/ChunmingHe/FEDER). [#issue [#13](https://github.com/WZH0120/SAM2-UNet/issues/13), [#44](https://github.com/WZH0120/SAM2-UNet/issues/44)]

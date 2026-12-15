@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from datasets import build_dataset
+from datasets.rs_views import train_images
 from tools.prepare_vaihingen import colorize_labels, label_colors
 
 
@@ -159,8 +160,9 @@ def save_preview(path, originals_and_transformed, config):
     transformed_rgb = colorize_labels(transformed_label, label_colors(config), 'preview transformed index mask')
     canvas = Image.new('RGB', (1024, 1072), '#181818')
     draw = ImageDraw.Draw(canvas)
+    view = config.get('view', 'irrg').upper()
     for slot, (array, title) in enumerate(zip((image, original_rgb, transformed_image, transformed_rgb),
-                                               ('Original IRRG', 'Original RGB GT', 'Model input IRRG', 'Model input RGB GT'))):
+                                               (f'Original {view}', 'Original RGB GT', f'Model input {view}', 'Model input RGB GT'))):
         x, y = (slot % 2) * 512, (slot // 2) * 536
         panel = Image.fromarray(array)
         panel.thumbnail((512, 512), Image.Resampling.NEAREST)
@@ -203,6 +205,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset-config', type=Path, default=PROJECT_ROOT / 'configs/datasets/vaihingen.json')
     parser.add_argument('--data-root', type=Path)
+    parser.add_argument('--check-train-images', action='store_true', help='derive a train inventory from images alone')
     parser.add_argument('--split', choices=('all', 'train', 'val', 'test'), default='all')
     parser.add_argument('--batch-size', type=int, default=2)
     parser.add_argument('--num-workers', type=int, default=0)
@@ -229,6 +232,9 @@ def main():
     preview_written = False
     for split in selected:
         dataset = build_dataset(config, split=split, data_root=root)
+        if split == 'train' and args.check_train_images:
+            images = {r['sample_id'].casefold() for r in train_images(config, root)}
+            require(images == set(dataset.stems), 'Image-only train inventory differs from supervised samples')
         samples = []
         for index in sorted({0, len(dataset) // 2, len(dataset) - 1}):
             sample = dataset[index]

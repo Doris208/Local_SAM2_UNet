@@ -1,0 +1,38 @@
+{
+  "dataset_name": "ngmseg",
+  "domains": {"26": "ZN_26", "30": "HN_30"},
+  "test_prefix": {"26": "2_", "30": "4_"},
+  "gt_variant": "original_patch_labels",
+  "input_channels": 3,
+  "channel_order": ["NIR", "Red", "Green"],
+  "num_classes": 5,
+  "classes": ["goji", "vegetation", "building", "water", "road"],
+  "palette": [[220, 20, 60], [34, 139, 34], [70, 70, 70], [0, 0, 255], [244, 164, 96]],
+  "ignore_index": 255,
+  "ignore_color": [0, 0, 0],
+  "source_labels": {
+    "classes": ["void", "goji", "vegetation", "building", "water", "road"],
+    "palette": [[0, 0, 0], [220, 20, 60], [34, 139, 34], [70, 70, 70], [0, 0, 255], [244, 164, 96]],
+    "ignore_index": 255,
+    "ignore_color": [0, 0, 0]
+  },
+  "reduce_zero_label": false,
+  "img_dir": "img_dir",
+  "ann_dir": "ann_dir",
+  "ann_dir_rgb": "ann_dir_rgb",
+  "image_suffix": ".tif",
+  "label_suffix": ".tif",
+  "export_rgb_gt": true,
+  "metadata_dir": "metadata",
+  "split_manifest": "metadata/split_manifest.json",
+  "stride_size": null,
+  "loader": {
+    "patch_metadata": "patch_metadata.csv",
+    "patch_stem_template": "{tile_id}_{source_x1}_{source_y1}_{source_x2}_{source_y2}",
+    "label_remap": {"0": 255, "1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "255": 255},
+    "normalization": {"pixel_scale": 255.0, "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]},
+    "train": {"spatial_mode": "native"},
+    "val": {"spatial_mode": "native"},
+    "test": {"spatial_mode": "native"}
+  }
+}
