@@ -60,6 +60,14 @@ See the [eight direction configs and dual-domain data interface](docs/uda_data.m
 python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
 ```
 
+## Source Only training
+
+See the [Source Only guide](docs/uda_training.md) for the CUDA smoke run, source validation, group scripts and resume commands. Show the effective training plan with
+
+```bash
+python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode source_only --plan
+```
+
 ## Independent Test
 
 Use the saved experiment config and its best checkpoint after training.
