@@ -8,7 +8,7 @@ while (($#)); do
     case "$1" in
         --all-directions) all=true ;;
         --mode)
-            [[ ${2:-} == source_only ]] || { echo "03-D 尚未实现" >&2; exit 2; }
+            [[ ${2:-} == source_only ]] || { echo "Use train_ema_isprs.sh for EMA." >&2; exit 2; }
             shift ;;
         --mode=source_only) ;;
         --mode=*|--work-dir|--work-dir=*|--resume-from|--resume-from=*)

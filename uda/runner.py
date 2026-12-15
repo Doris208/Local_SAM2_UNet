@@ -7,19 +7,22 @@ import random
 from time import perf_counter
 from uuid import uuid4
 
-from uda import checkpoint as ck
+from uda import checkpoint as ck, ema
 from uda.config import PROJECT, BASES, require
-from uda.train_config import RECIPE
+from uda.train_config import EMA_RECIPE, RECIPE
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
 
 
 def source_stream(task, cfg, factory=None):
     if factory is None:
         from uda.data import build_train_stream as factory
-    require(cfg['mode'] == 'source_only' and not cfg['target']['active'], 'Unexpected target activation')
+    dual = cfg['mode'] == 'ema'
+    require(cfg['mode'] in ck.FORMATS and cfg['target']['active'] is dual, 'Unexpected target activation')
+    extra = dict(target_batch_size=cfg['ema']['target_batch_size']) if dual else {}
     data = cfg['data']
-    return factory(task, mode='source_only', seed=cfg['seed'], source_batch_size=data['train_batch_size'],
-                   num_workers=data['num_workers'], pin_memory=data['pin_memory'], datasets_root=cfg['datasets_root'])
+    return factory(task, mode=cfg['mode'], seed=cfg['seed'], source_batch_size=data['train_batch_size'],
+                   num_workers=data['num_workers'], pin_memory=data['pin_memory'], datasets_root=cfg['datasets_root'],
+                   **extra)
 
 
 def advance(p, delivered, samples, skipped, cfg):
@@ -51,21 +54,35 @@ def advance(p, delivered, samples, skipped, cfg):
 
 
 def run_updates(cfg, stream, p, session):
+    dual = cfg['mode'] == 'ema'
     while p['iter'] < cfg['runner']['max_iters']:
         start = perf_counter()
         pair = next(stream)
-        if pair['target'] is not None:
+        target = pair.get('target')
+        if not dual and ('target' not in pair or target is not None):
             raise RuntimeError('Source Only must not receive target data')
         source = pair['source']
         size = len(source['meta']['stem'])
         lr = session.lr
-        valid, skipped, losses = session.update(source)
+        if dual:
+            try:
+                target_size = ema.check_target(target, cfg['target'])
+                valid, skipped, losses = session.update(source, target)
+            except (ValueError, RuntimeError, FloatingPointError, TypeError, AttributeError) as error:
+                meta = target.get('meta') if isinstance(target, dict) else None
+                ids = meta.get('sample_id') if isinstance(meta, dict) else None
+                raise RuntimeError(f"{cfg['task_id']}/{cfg['name_dataset']} delivered={stream.delivered} "
+                                   f"source={source['meta']['stem']} target={ids}: {error}") from error
+            p['target_samples'] += target_size
+        else:
+            valid, skipped, losses = session.update(source)
         events = advance(p, stream.delivered, size, skipped, cfg)
         if not skipped:
             session.after_update()
             p.update(lr=lr, next_lr=session.lr)
         elapsed = perf_counter() - start
         session.record_batch(source, size, valid, skipped, losses, lr, elapsed)
+        del pair, source, target
         if skipped:
             if p['consecutive_skips'] >= cfg['runner']['max_consecutive_skips']:
                 raise RuntimeError(f"Too many consecutive skips at batch {stream.delivered}: {skipped}")
@@ -91,22 +108,33 @@ def source_loss(model, source, valid, criterion, device, cfg):
     transfer = dict(device=device, non_blocking=cfg['data']['pin_memory'])
     image = source['image'].to(**transfer)
     labels = source['label'].to(**transfer)
+    if cfg['mode'] == 'ema':
+        import torch
+        require(labels.ndim == 3 and labels.dtype == torch.long and labels.device == device
+                and labels.shape[0] == len(source['meta']['stem']), 'Invalid source labels')
+        ema.check_tensor(image, (labels.shape[0], 3, *labels.shape[1:]), device, 'source image')
     with autocast(cfg['precision']):
         outputs = model(image)
+    if cfg['mode'] == 'ema':
+        for i, out in enumerate(outputs):
+            ema.check_tensor(out, (labels.shape[0], 5, *labels.shape[1:]), device, f'source logits {i}')
     sums = criterion.sums(outputs, labels)
     return criterion.objective(sums, valid), sums.detach(), outputs[0].detach().argmax(dim=1), labels
 
 
-def optimize(loss, optimizer, scaler):
+def commit_step(optimizer, scaler):
     if scaler is None:
-        loss.backward()
         optimizer.step()
         return None
     scale = scaler.get_scale()
-    scaler.scale(loss).backward()
     scaler.step(optimizer)
     scaler.update()
     return 'fp16_overflow' if scaler.get_scale() < scale else None
+
+
+def optimize(loss, optimizer, scaler):
+    ema.backward(loss, scaler)
+    return commit_step(optimizer, scaler)
 
 
 class Session:
@@ -129,13 +157,22 @@ class Session:
         self.confusion = MulticlassConfusion(dataset.num_classes, dataset.ignore_index, device)
         self.updates, self.seconds = 0, 0.
         self.colors = baseline.label_colors(stream.source_config)
+        if cfg['mode'] == 'ema':
+            self.target_totals, self.target_window = ema.empty_stats(), ema.empty_stats()
+            self.diagnostics = dict(no_gradient=0, concentrated=0)
+            self.audit = cfg['run_purpose'] in ('smoke', 'probe')
+            self.first_prediction = True
 
     @property
     def lr(self):
         return self.optimizer.param_groups[0]['lr']
 
     def event(self, event, **values):
-        record = dict(timestamp=timestamp(), event=event, run_id=self.run_id, **self.p)
+        record = dict(timestamp=timestamp(), event=event, run_id=self.run_id, mode=self.cfg['mode'],
+                      task_id=self.cfg['task_id'], direction=self.cfg['name_dataset'], **self.p)
+        if self.cfg['mode'] == 'ema':
+            record.update(run_purpose=self.cfg['run_purpose'], pseudo_threshold=self.cfg['ema']['pseudo_threshold'],
+                          lambda_target=self.cfg['ema']['lambda_target'])
         record.update(values)
         line = json.dumps(record, ensure_ascii=False, allow_nan=False)
         self.events.write(line + '\n')
@@ -150,7 +187,7 @@ class Session:
         torch, cfg = self.torch, self.cfg
         resume = None
         if cfg['resume_from']:
-            resume = ck.load_file(cfg['resume_from'], 'latest')
+            resume = ck.load_file(cfg['resume_from'], 'latest', cfg['mode'])
             self.initialization = resume['initialization']
         else:
             path = cfg['hiera_checkpoint']
@@ -165,6 +202,10 @@ class Session:
         self.model = SAM2UNet(checkpoint_path=None if resume else cfg['hiera_checkpoint'],
                               num_classes=self.stream.source_train.num_classes).to(self.device)
         self.pretrained_eval = [m for m in self.model.modules() if not m.training]
+        if cfg['mode'] == 'ema':
+            self.teacher = ema.clone_teacher(self.model, torch.equal if self.audit else None)
+            if self.audit:
+                self.event('teacher_copy', independent=True, equal=True, eval_no_grad=True)
         trainable = {name: p for name, p in self.model.named_parameters() if p.requires_grad}
         params = list(trainable.values())
         opt = cfg['optimizer']
@@ -198,6 +239,13 @@ class Session:
         require(set(moments) == active and all(v['step'].item() == self.p['iter'] for v in moments.values()),
                 'Missing AdamW state or incorrect successful-step count')
         self.model.load_state_dict(resume['model_state_dict'], strict=True)
+        if self.cfg['mode'] == 'ema':
+            ck.check_parameters(self.teacher.state_dict(), resume['teacher_state_dict'])
+            self.teacher.load_state_dict(resume['teacher_state_dict'], strict=True)
+            ema.check_teacher(self.teacher)
+            self.target_totals = resume['target_totals']
+            self.target_window = resume['window']['target']
+            self.diagnostics = resume['diagnostics']
         self.optimizer.load_state_dict(resume['optimizer'])
         self.scheduler.load_state_dict(resume['scheduler'])
         require(self.scheduler.get_last_lr() == [self.lr] and self.lr == self.p['next_lr'], 'Restored lr mismatch')
@@ -222,6 +270,9 @@ class Session:
         base = BASES / ('uda_isprs.py' if task['group'] == 'isprs' else 'uda_goji.py')
         for path in (PROJECT / task['config'], base, RECIPE):
             (root / path.name).write_bytes(path.read_bytes())
+        if self.cfg['mode'] == 'ema':
+            (root / EMA_RECIPE.name).write_bytes(EMA_RECIPE.read_bytes())
+            write_json(root / 'adaptation_identity.json', self.resume_id['adaptation'])
         env = environment_info(self.torch, self.device)
         env.update(trainable_parameters=sum(p.numel() for p in params),
                    total_parameters=sum(p.numel() for p in self.model.parameters()),
@@ -231,24 +282,58 @@ class Session:
                            ('resume_identity', self.resume_id)]:
             write_json(root / (name + '.json'), data)
 
-    def update(self, source):
+    def update(self, source, target=None):
+        if target is not None:
+            self.batch_stats = None
+            self.trace = dict(teacher_attempted=False, target_backward=False, target_contributed=False)
+            if self.cfg['trace_batches']:
+                self.trace.update(target_meta=ema.trace_meta(target['meta']),
+                                  positions=self.stream.state_dict()['positions'])
         valid = self.baseline.batch_valid_pixels(source)
         if not valid:
             return 0, 'all_ignore', None
         self.optimizer.zero_grad(set_to_none=True)
         supervised, sums, prediction, labels = source_loss(
             self.model, source, valid, self.criterion, self.device, self.cfg)
-        total_loss = supervised
-        if not self.torch.isfinite(total_loss).item():
+        if not self.torch.isfinite(supervised).item():
             raise FloatingPointError(f'Non-finite source loss at delivered batch {self.stream.delivered}')
-        skipped = optimize(total_loss, self.optimizer, self.scaler)
-        self.totals.update(sums, valid)
-        self.confusion.update(prediction, labels, check_ids=False)
+        if target is None:
+            skipped = optimize(supervised, self.optimizer, self.scaler)
+        else:
+            source_value = supervised.detach().item()
+            ema.backward(supervised, self.scaler)
+            del supervised
+            if self.audit and self.first_prediction:
+                from uda.smoke import state_digest
+                self.event('teacher_before_prediction', digest=state_digest(self.teacher.state_dict()))
+                self.first_prediction = False
+            stats, evidence = ema.target_step(self.model, self.teacher, target, self.cfg, self.device,
+                                              self.scaler, source_value)
+            self.batch_stats = stats
+            self.trace.update(teacher_attempted=True, target_backward=bool(stats['target_updates']), **evidence)
+            skipped = commit_step(self.optimizer, self.scaler)
+            if not skipped:
+                self.trace['target_contributed'] = bool(stats['target_updates'])
+                self.p['target_updates'] += stats['target_updates']
+                ema.accumulate(self.target_totals, stats)
+                ema.accumulate(self.target_window, stats)
+        if target is None or not skipped:
+            self.totals.update(sums, valid)
+            self.confusion.update(prediction, labels, check_ids=False)
         losses = self.criterion.means(sums, valid) if self.cfg['trace_batches'] or skipped else None
         return valid, skipped, losses
 
     def after_update(self):
+        if self.cfg['mode'] == 'ema':
+            decay = ema.alpha(self.p['iter'], self.cfg['ema']['alpha_max'])
+            evidence = ema.update_teacher(self.model, self.teacher, decay, self.torch, self.audit)
+            self.p['alpha'] = decay
+            self.p['ema_updates'] += 1
+            if self.audit:
+                self.trace['teacher_check'] = evidence
         self.scheduler.step()
+        if self.cfg['mode'] == 'ema':
+            require(self.scheduler.last_epoch == self.p['ema_updates'] == self.p['iter'], 'EMA scheduling mismatch')
         self.updates += 1
 
     def record_batch(self, source, size, valid, skipped, losses, lr, elapsed):
@@ -257,6 +342,12 @@ class Session:
             meta = source['meta']
             details = dict(batch_size=size, valid_pixels=valid, status=skipped or 'updated', losses=losses,
                            lr=lr, next_lr=self.lr, scheduler_step=self.scheduler.last_epoch, seconds=elapsed)
+            if self.cfg['mode'] == 'ema':
+                stats = self.batch_stats
+                report = ema.summarize(stats, self.cfg['ema']['lambda_target']) if stats is not None else None
+                if skipped and report:
+                    report.update(updates=0, target_updates=0)
+                details.update(self.trace, target_unlabeled=report)
             if skipped:
                 self.event('skip', **details)
             if self.cfg['trace_batches']:
@@ -265,10 +356,22 @@ class Session:
 
     def log_window(self):
         self.torch.cuda.synchronize(self.device)
-        self.event('source_train', **self.totals.compute(), valid_pixels=self.totals.valid_pixels,
+        source = self.totals.compute()
+        self.event('source_train', **source, valid_pixels=self.totals.valid_pixels,
                    train_crop=self.confusion.compute(), window_updates=self.updates, seconds=self.seconds,
                    max_iters=self.cfg['runner']['max_iters'],
                    **self.baseline.cuda_memory(self.device))
+        if self.cfg['mode'] == 'ema':
+            stats = ema.summarize(self.target_window, self.cfg['ema']['lambda_target'])
+            stats['mean_step_source'] = stats['loss_source']
+            stats['loss_source'] = source['loss']
+            flags = dict(no_gradient=not stats['target_updates'],
+                         concentrated=bool(stats['n_keep'] and max(stats['class_ratios']) >= .95))
+            for key, flag in flags.items():
+                self.diagnostics[key] = self.diagnostics[key]+1 if flag else 0
+            warnings = [k for k, v in self.diagnostics.items() if v >= 2]
+            self.event('target_unlabeled', window=stats, diagnostics=self.diagnostics, warnings=warnings)
+            self.target_window = ema.empty_stats()
         self.totals.sums.zero_()
         self.totals.valid_pixels = 0
         self.confusion.matrix.zero_()
@@ -285,6 +388,8 @@ class Session:
             return result, metrics
         finally:
             self.baseline.set_train_mode(self.model, self.pretrained_eval)
+            if self.cfg['mode'] == 'ema':
+                ema.check_teacher(self.teacher)
             self.torch.cuda.reset_peak_memory_stats(self.device)
 
     def save(self, improved):
@@ -292,12 +397,17 @@ class Session:
 
         window = dict(sums=self.totals.sums.tolist(), valid_pixels=self.totals.valid_pixels,
                       matrix=self.confusion.matrix.tolist(), updates=self.updates, seconds=self.seconds)
-        payload = dict(format=ck.FORMAT, version=ck.VERSION, kind='latest', run_id=self.run_id,
+        payload = dict(format=ck.FORMATS[self.cfg['mode']], version=ck.VERSION, kind='latest', run_id=self.run_id,
                        parent=self.state['parent'], effective_config=self.cfg, initialization=self.initialization,
                        source_identity=self.source_id, resume_identity=self.resume_id, progress=self.p,
                        best=self.p['best'], model_state_dict=self.model.state_dict(), optimizer=self.optimizer.state_dict(),
                        scheduler=self.scheduler.state_dict(), scaler=self.scaler.state_dict() if self.scaler else None,
                        stream=self.stream.state_dict(), window=window, rng=capture_rng(self.generators, self.device))
+        if self.cfg['mode'] == 'ema':
+            window['target'] = self.target_window
+            payload.update(mode='ema', adaptation_identity=self.resume_id['adaptation'], inference_role='student',
+                           run_purpose=self.cfg['run_purpose'], teacher_state_dict=self.teacher.state_dict(),
+                           target_totals=self.target_totals, diagnostics=self.diagnostics)
         ck.validate_latest(payload, self.cfg, self.resume_id, resume=False)
         self.managed_best = ck.publish(self.work, payload, improved, self.managed_best)
         self.state.update(latest=dict(path='latest.pth', iter=self.p['iter']), best=self.p['best'])
@@ -320,7 +430,10 @@ def claim_work(cfg):
 def run(task, cfg):
     work = claim_work(cfg)
     state = dict(run_id=uuid4().hex, parent=None, resume_from=cfg['resume_from'], status='running',
-                 task_id=cfg['task_id'], progress=ck.initial_progress(), latest=None, best=None, failure=None)
+                 mode=cfg['mode'], task_id=cfg['task_id'], progress=ck.initial_progress(cfg['mode']),
+                 latest=None, best=None, failure=None)
+    if cfg['mode'] == 'ema':
+        state.update(run_purpose=cfg['run_purpose'], direction=cfg['name_dataset'])
     state_path = work / 'run_state.json'
     write_json(state_path, state)
     with run_logger(work / 'logs/train.log') as logger:
@@ -329,7 +442,7 @@ def run(task, cfg):
             import torch
 
             if not torch.cuda.is_available():
-                raise RuntimeError('Source Only requires CUDA. No CPU fallback.')
+                raise RuntimeError('Training requires CUDA. No CPU fallback.')
             device = torch.device('cuda', torch.cuda.current_device())
             if cfg['precision'] == 'bf16' and not torch.cuda.is_bf16_supported(including_emulation=False):
                 raise RuntimeError('Native CUDA BF16 unsupported. Select fp16 or fp32 explicitly.')
@@ -352,7 +465,7 @@ def run(task, cfg):
                 session.event(status)
         except BaseException as error:
             state.update(status='failed', failure=f'{type(error).__name__}: {error}')
-            logger.exception('Source Only failed')
+            logger.exception('%s failed', cfg['mode'])
             raise
         finally:
             write_json(state_path, state)

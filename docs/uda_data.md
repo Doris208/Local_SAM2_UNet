@@ -56,9 +56,9 @@ bash scripts/inspect_goji.sh source_only
 - 源端只构建 Train 和 Val。读取所选影像目录与 `ann_dir` 下的 train、val，使用 `metadata/patch_metadata.csv` 和 `metadata/split_manifest.json`。沿用 02H 监督变换。源 Val 原生大小，按 Tile 和 stem 排序，batch 为 1。
 - `source_only` 只保留目标名称和静态路径信息，不访问目标目录。`ema` 的目标只读上表中的清单来源及选中 Train 影像。不会访问标签、统计、监督配置、其他视图、指数、Val、Test 或原始资料。目标缺清单就报错。旧监督 Dataset 的 Train 标签要求保留。
 - 每次目标取样解码一次。ISPRS 共享均匀随机 512×512 裁剪，NGMSeg 使用清单原生尺寸。尺寸须满足 Hiera 的 `ceil(H/4)` 和 `ceil(W/4)` 均可被 8 整除。裁剪超过影像范围时只在右下填充，归一化后的填充值为零。真实像元包括黑色均有效，只有填充区为 False。
-- `weak` 保持几何结果，`strong` 在归一化前以 0.25 概率对三通道共用一个对比度和亮度。两者幅度均为 0.1。可在公共策略中设 `prob=0` 关闭或设 `prob=1` 强制。两路各除以 255，再以均值 [0.485, 0.456, 0.406] 和标准差 [0.229, 0.224, 0.225] 归一化一次。几何掩膜留给 03-D 与教师置信度结合。
+- `weak` 保持几何结果，`strong` 在归一化前以 0.25 概率对三通道共用一个对比度和亮度。两者幅度均为 0.1。可在公共策略中设 `prob=0` 关闭或设 `prob=1` 强制。两路各除以 255，再以均值 [0.485, 0.456, 0.406] 和标准差 [0.229, 0.224, 0.225] 归一化一次。EMA 教师使用 weak，学生使用 strong。几何掩膜与教师置信度共同筛选像元，类别 0 有效。
 
-## 03-C 接口
+## 03-C 与 03-D 共用接口
 
 ```python
 from uda.config import load_config
@@ -114,7 +114,7 @@ python -B tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_
 
 ## 长期命名与后续入口
 
-- [03-C 源域训练](uda_training.md) 使用 `python tools/train.py configs/sam2_unet/<方向>_sam2_unet.py --mode source_only`。03-D 计划沿用该入口并加入 `--mode ema`。03-E 计划由 `tools/test.py` 读取方向配置和学生权重。保留根目录的 `train.py`、`test.py`、`train.sh`、`test.sh`，新增同名入口时避免引入自身。
+- [统一训练入口](uda_training.md) 使用 `python tools/train.py configs/sam2_unet/<方向>_sam2_unet.py`，按需追加 `--mode source_only` 或 `--mode ema`。EMA 的 `stream.target_size` 直接返回已建目标集长度。八方向独立训练。03-E 将读取方向配置和最佳学生权重。保留根目录的 `train.py`、`test.py`、`train.sh`、`test.sh`。
 - 03-F 及后续创新消融沿用方向前缀和大写光谱，追加实际方法后缀，独立建配置，不改八份基线，不用隐式开关。
 - 组脚本放在 `scripts/`，按小写下划线命名，逐项显式列出配置，失败即止。例如 `train_comparison_<实际预算>.sh` 和 `train_ablation_26irrg2_30rgb_<实际预算>.sh`。只在预算确定后写步数。避免只含任务编号或含义不清的名称。
 - 后续实验目录使用 `/root/shared-nvme/experiments/sam2_unet/uda/<name_dataset>/<name>_<mode>/seed_<seed>/`。03-B 仅展示路径。预训练权重保留 `/root/shared-nvme/weights/sam2_hiera_large.pt`，后续训练沿用 CUDA 和 BF16 支持检查。

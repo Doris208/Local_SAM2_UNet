@@ -60,15 +60,16 @@ See the [eight direction configs and dual-domain data interface](docs/uda_data.m
 python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
 ```
 
-## Source Only training
+## Source Only and EMA training
 
-See the [Source Only guide](docs/uda_training.md) for the CUDA smoke run, source validation, group scripts and resume commands. Show the effective training plan with
+See the [training guide](docs/uda_training.md) for group scripts, CUDA smoke and gradient checks, resume commands and student checkpoint formats. Both modes select the student on source validation. EMA also uses unlabeled target Train images. Preview either plan without loading data or models.
 
 ```bash
 python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode source_only --plan
+python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
 ```
 
-## Independent Test
+## Independent Test for the supervised baseline
 
 Use the saved experiment config and its best checkpoint after training.
 

@@ -74,7 +74,7 @@ class Plans(unittest.TestCase):
             self.assertIsNone(resumed['hiera_checkpoint'])
 
     def test_bad_arguments(self):
-        for args in (['--mode', 'ema'], ['--seed', '-1'], ['--num-workers', '-1'], ['--log-interval', '0'],
+        for args in (['--mode', 'ema', '--target-batch-size', '0'], ['--seed', '-1'], ['--num-workers', '-1'], ['--log-interval', '0'],
                      ['--source-batch-size', '0'], ['--max-iters', '3', '--stop-after-iters', '3'],
                      ['--resume-from', 'latest.pth'], ['--resume-from', '/parent/latest.pth', '--work-dir', '/parent/new'],
                      ['--resume-from', '/parent/best.pth', '--work-dir', '/new'], ['--val-interval', '0'],
@@ -85,7 +85,7 @@ class Plans(unittest.TestCase):
                 self.assertNotEqual(error.exception.code, 0)
                 start.assert_not_called()
                 if 'ema' in args:
-                    self.assertIn('03-D 尚未实现', msg.getvalue())
+                    self.assertIn('target batch size', msg.getvalue())
 
     def test_dedup_gate(self):
         for a, b in [('A1', 'A3'), ('C2', 'C3')]:

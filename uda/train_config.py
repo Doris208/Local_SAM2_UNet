@@ -9,6 +9,7 @@ from uda.config import PROJECT, _fields, _read, load_config, plan, require
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
+EMA_RECIPE = PROJECT / 'configs/_base_/uda/ema.py'
 MODEL = PROJECT / 'configs/models/sam2_unet_hiera_large.json'
 SECTIONS = {
     'runner': 'max_iters max_consecutive_skips',
@@ -27,10 +28,23 @@ OVERRIDES = {
 }
 
 
+class _MethodOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = vars(namespace).setdefault('_method_options', set())
+        if self.dest in seen and getattr(namespace, self.dest) != values:
+            parser.error(f'Conflicting values for {option_string}')
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
 def parser():
-    cli = argparse.ArgumentParser(description='Train one student on the selected source only.', allow_abbrev=False)
+    cli = argparse.ArgumentParser(description='Train one Source Only or EMA student.', allow_abbrev=False)
     cli.add_argument('config')
-    cli.add_argument('--mode', choices=('source_only', 'ema'), default='source_only')
+    cli.add_argument('--mode', choices=('source_only', 'ema'), default='source_only', action=_MethodOption)
+    cli.add_argument('--run-purpose', choices=('train', 'smoke', 'probe'), action=_MethodOption)
+    cli.add_argument('--target-batch-size', type=int, action=_MethodOption)
+    for option in ('--ema-alpha-max', '--pseudo-threshold', '--lambda-target'):
+        cli.add_argument(option, type=float, action=_MethodOption)
     cli.add_argument('--plan', action='store_true')
     cli.add_argument('--trace-batches', action='store_true')
     cli.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'))
@@ -76,8 +90,32 @@ def _path(value):
     return path
 
 
+def _method(args, cfg):
+    options = dict(alpha_max=args.ema_alpha_max, pseudo_threshold=args.pseudo_threshold,
+                   lambda_target=args.lambda_target, target_batch_size=args.target_batch_size)
+    if args.mode == 'source_only':
+        require(args.run_purpose is None and all(v is None for v in options.values()),
+                'EMA options require --mode ema')
+        return
+    purpose = args.run_purpose or 'train'
+    method = _read(EMA_RECIPE, 'alpha_max pseudo_threshold lambda_target target_batch_size buffer_policy')
+    method.update({k: v for k, v in options.items() if v is not None})
+    if method['target_batch_size'] is None:
+        method['target_batch_size'] = cfg['data']['train_batch_size']
+    size = method['target_batch_size']
+    require(type(size) is int and size > 0 and method['buffer_policy'] == 'copy_student',
+            'Expected positive target batch size and copy_student buffers')
+    for key in ('alpha_max', 'pseudo_threshold', 'lambda_target'):
+        v = method[key]
+        require(type(v) in (int, float) and math.isfinite(v) and v >= 0, f'Invalid EMA {key}')
+    require(method['alpha_max'] < 1 and method['pseudo_threshold'] <= 1, 'Invalid EMA decay or threshold')
+    require(method['pseudo_threshold'] > 0 or purpose == 'probe', 'Zero threshold requires --run-purpose probe')
+    method.update(teacher_mode='eval', target_loss='main_ce_sum/batch_n_keep',
+                  alpha_formula='v1:min(alpha_max,1-1/(successful_step+1))')
+    cfg.update(ema=method, run_purpose=purpose, ema_recipe=EMA_RECIPE.relative_to(PROJECT).as_posix())
+
+
 def resolve(args):
-    require(args.mode == 'source_only', '03-D 尚未实现，训练仅支持 source_only')
     task = load_config(args.config)
     cfg = _read(RECIPE, 'seed device precision deterministic cudnn_benchmark ' + ' '.join(SECTIONS))
     for key in ('seed', 'precision'):
@@ -87,6 +125,7 @@ def resolve(args):
         if getattr(args, arg) is not None:
             cfg[section][field] = getattr(args, arg)
     _validate(cfg)
+    _method(args, cfg)
     budget = cfg['runner']['max_iters']
     require(args.stop_after_iters is None or 0 < args.stop_after_iters < budget,
             '--stop-after-iters requires 0 < K < max_iters')
@@ -119,6 +158,7 @@ def check_shared_source(first, second, *overrides):
     plans = []
     for file in (first, second):
         task, cfg = resolve(parser().parse_args([file, *overrides]))
+        require(cfg['mode'] == 'source_only', 'EMA directions cannot share source runs')
         for key in ('task_id', 'name', 'name_dataset', 'config', 'target', 'work_dir'):
             del cfg[key]
         plans.append((cfg, task['normalization']))
