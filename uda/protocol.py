@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from uda import checkpoint as ck
-from uda.config import PROJECT, MODES, list_configs, require
+from uda.config import PROJECT, MODES, list_configs, plan, require
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
 
@@ -125,6 +125,23 @@ def check_source(src, info, task):
             'Invalid source identity or initialization')
 
 
+def check_adaptation(a, info, task):
+    target = a['target']
+    require(a['method'] == 'ema' and a['inference_role'] == 'student'
+            and a['group'] == info['group'] and a['classes'] == info['classes']
+            and a['task_id'] == info['task_id'] and a['direction'] == info['name_dataset']
+            and a['source'] == task['data']['train']['source']
+            and all(target[k] == info['target'][k] for k in ('domain', 'view'))
+            and target['normalization'] == task['normalization'] and target['geometry'] == task['target_geometry']
+            and target['photo'] == task['target_photometric'] and type(a['target_size']) is int and a['target_size'] > 0
+            and target['batch_size'] == a['recipe']['target_batch_size']
+            and re.fullmatch('[0-9a-f]{64}', target['records_sha256'])
+            and a['recipe']['teacher_mode'] == 'eval' and a['recipe']['buffer_policy'] == 'copy_student'
+            and a['recipe']['target_loss'] == 'main_ce_sum/batch_n_keep'
+            and 0 < a['recipe']['pseudo_threshold'] <= 1 and 0 <= a['recipe']['alpha_max'] < 1
+            and a['recipe']['lambda_target'] >= 0, f"{info['task_id']}: incompatible EMA direction or recipe")
+
+
 def check_best(best, info, task, record=None):
     mode = info['mode']
     ck.validate_header(best, 'best', mode)
@@ -135,18 +152,8 @@ def check_best(best, info, task, record=None):
             (step == src['runner']['max_iters'] or step % src['evaluation']['interval'] == 0),
             'Best outside validation schedule')
     if mode == 'ema':
-        a = best['adaptation_identity']
-        target = a['target']
-        require(best['run_purpose'] in (('train',) if record else ('train', 'smoke'))
-                and a['task_id'] == info['task_id'] and a['direction'] == info['name_dataset']
-                and all(target[k] == info['target'][k] for k in ('domain', 'view'))
-                and target['normalization'] == task['normalization'] and target['geometry'] == task['target_geometry']
-                and target['photo'] == task['target_photometric'] and a['target_size'] > 0
-                and re.fullmatch('[0-9a-f]{64}', target['records_sha256'])
-                and a['recipe']['teacher_mode'] == 'eval' and a['recipe']['buffer_policy'] == 'copy_student'
-                and a['recipe']['target_loss'] == 'main_ce_sum/batch_n_keep'
-                and 0 < a['recipe']['pseudo_threshold'] <= 1 and 0 <= a['recipe']['alpha_max'] < 1
-                and a['recipe']['lambda_target'] >= 0, 'Incompatible EMA direction, recipe or purpose')
+        require(best['run_purpose'] in (('train',) if record else ('train', 'smoke')), 'Incompatible EMA purpose')
+        check_adaptation(best['adaptation_identity'], info, task)
     else:
         require(not set(ck.EMA_FIELDS).intersection(best) and 'teacher_state_dict' not in best, 'Unexpected EMA fields')
     if record:
@@ -176,7 +183,51 @@ def metrics(matrix, classes, group, *, allow_empty=False):
     return dict(m, included_classes=included, included_count={k: len(v) for k, v in included.items()})
 
 
+def check_ema_best(name, run):
+    """Require a selected student with a committed target update, without opening parent runs."""
+    d, ref = run['diagnostic'], run['best']
+    why = (f"{name} best={ref.get('run_id')} iter={ref.get('iter')} "
+           f"target_updates(best/final)={d.get('best_target_updates')}/{d.get('target_updates')} "
+           f"reason={d.get('best_ema_reason')}. Check original events and parent chain with diagnose. "
+           "Do not substitute another checkpoint.")
+    proof = run.get('best_evidence') or {}
+    val = proof.get('source_val') or {}
+    step, last = ref.get('iter'), d.get('iter')
+    n, total = val.get('target_updates'), proof.get('final_target_updates')
+    weight = run['adaptation_identity']['recipe']['lambda_target']
+    chain = run['chain']
+    owners = [s['run_id'] for s in chain]
+    require(ref['run_id'] in owners and len(owners) == len(set(owners)) and chain[0]['parent'] is None, why)
+    previous = 0
+    for prior, segment in zip(chain, chain[1:]):
+        parent = segment.get('parent') or {}
+        require(parent.get('run_id') == prior['run_id'] and type(parent.get('iter')) is int
+                and type(last) is int and previous < parent['iter'] < last, why)
+        previous = parent['iter']
+    idx = owners.index(ref['run_id'])
+    owner = chain[idx]
+    require(all(type(v) is int for v in (step, last, n, total, val.get('iter'), d.get('best_iter'),
+                                         d.get('best_target_updates'), d.get('target_updates')))
+            and type(proof.get('checkpoint_target_updates')) is int and proof['checkpoint_target_updates'] == n
+            and 0 < n <= step <= last and 0 <= total-n <= last-step
+            and type(weight) in (int, float) and weight > 0
+            and type(val.get('lambda_target')) in (int, float) and val['lambda_target'] == weight
+            and val.get('event') == 'source_val' and val.get('best') == ref
+            and val.get(ck.METRIC) == ref['score'] == d.get('source_best_mIoU')
+            and val.get('run_id') == ref['run_id'] == d.get('best_run_id')
+            and val['iter'] == step == d['best_iter'] and n == d['best_target_updates']
+            and total == d['target_updates'] and d.get('effective_ema') is True
+            and d.get('best_effective_ema') is True and d.get('best_ema_reason') == 'contributed_by_best'
+            and proof.get('student_sha256') == run['sha256'] and re.fullmatch('[0-9a-f]{64}', run['sha256'])
+            and proof.get('events_sha256') == owner['evidence'].get('logs/events.jsonl')
+            and re.fullmatch('[0-9a-f]{64}', proof.get('events_sha256') or '')
+            and (not idx or step > owner['parent']['iter'])
+            and (idx+1 == len(chain) or step <= chain[idx+1]['parent']['iter']), why)
+
+
 def check_matrix(manifest):
+    from uda.comparison import compare_training, same
+
     matrix, runs = manifest['matrix'], manifest['runs']
     seeds, group = matrix['seeds'], matrix['group']
     require(seeds and len(set(seeds)) == len(seeds) and all(type(s) is int and 0 <= s < 2**32 for s in seeds),
@@ -197,23 +248,36 @@ def check_matrix(manifest):
         tid, mode, seed = name.split('/')
         r = runs[origin]
         require(r['purpose'] == 'train' and r['mode'] == mode and r['train_task_id'] == origin.split('/')[0]
-                and r['seed'] == int(seed[5:]) and r['status'] == 'completed'
-                and r['source_identity'] == runs[f'{tid}/ema/{seed}']['source_identity'],
-                f'{name}: invalid reuse or unequal source protocols')
+                and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid reuse')
+        if mode == 'source_only':
+            paired = f'{tid}/ema/{seed}'
+            same(origin, paired, r['source_identity'], runs[paired]['source_identity'], 'source_identity')
+            for field in ('logging', 'checkpoint'):
+                same(origin, paired, matrix['training'][origin]['settings'][field],
+                     matrix['training'][paired]['settings'][field], field)
+    for name, run in runs.items():
+        if run['mode'] == 'ema':
+            check_ema_best(name, run)
+    return compare_training(matrix, runs)
 
 
-def load_lock(path):
-    path = Path(path)
-    data = read(path)
-    identity = data.pop('protocol_id')
-    require(path.name == 'protocol.lock.json' and data['version'] == 1 and data['status'] == 'locked'
-            and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},
-            f'Not a valid locked protocol: {path}')
-    check_matrix(data)
+def validate_registration(data):
+    missing = check_matrix(data)
+    tasks = {t['task_id']: t for t in list_configs()}
     for name, run in data['runs'].items():
         job = data['matrix']['training'][name]
         cfg = job['settings']
-        require(cfg['task_id'] == run['train_task_id'] and cfg['mode'] == run['mode']
+        task = tasks[run['train_task_id']]
+        info = plan(task, run['mode'], run['seed'])
+        check_source(run['source_identity'], info, task)
+        if run['mode'] == 'ema':
+            check_adaptation(run['adaptation_identity'], info, task)
+        ref = run['best']
+        require(ref == ck.best_record(ref['iter'], ref['score'], ref['run_id'])
+                and type(ref['iter']) is int and 0 < ref['iter'] <= cfg['runner']['max_iters']
+                and (ref['iter'] == cfg['runner']['max_iters'] or ref['iter'] % cfg['evaluation']['interval'] == 0)
+                and cfg['config'] == task['config']
+                and cfg['task_id'] == run['train_task_id'] and cfg['mode'] == run['mode']
                 and cfg['seed'] == run['seed'] and cfg['config'] == job['config']
                 and all(cfg[k] == run['source_identity'][k] for k in SOURCE_FIELDS)
                 and run['source_identity']['initialization_sha256'] == run['initialization']['sha256']
@@ -224,6 +288,18 @@ def load_lock(path):
                 and run['diagnostic']['best_iter'] == run['best']['iter']
                 and (cfg['mode'] != 'ema' or run['adaptation_identity']['recipe'] == cfg['ema']),
                 f'{name}: inconsistent registration')
+    return missing
+
+
+def load_lock(path):
+    path = Path(path)
+    data = read(path)
+    require(data.get('version') == 2, 'Old or unknown lock. Re-lock original runs in a new --protocol-dir with --revision-note.')
+    identity = data.pop('protocol_id')
+    require(path.name == 'protocol.lock.json' and data['status'] == 'locked'
+            and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},
+            f'Not a valid locked protocol: {path}')
+    require(validate_registration(data) == data.get('not_verified'), 'Training comparison status changed')
     require(data['code_sha256'] and all(ck.file_digest(child(PROJECT, k)) == v
             for k, v in data['code_sha256'].items()), 'Locked code/config changed. Use the matching project version.')
     data['protocol_id'] = identity

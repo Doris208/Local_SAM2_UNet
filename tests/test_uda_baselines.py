@@ -8,24 +8,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from test_uda_baselines_admission import matrix, records
 from uda import baselines as b, checkpoint as ck, diagnostics as d, ema, reports
 from uda.config import CLASSES
 from uda.protocol import check_matrix, decode, load_lock
 from utils.logging_utils import write_json
 
 
-def matrix(*opts, seeds=(2026,)):
-    args = b.parser().parse_args(['plan', '--protocol-dir', '/absent', *opts])
-    return b.make_matrix(args, list(seeds))
-
-
 def registry(m):
-    runs = {}
-    for name, job in m['training'].items():
-        cfg = job['settings']
-        runs[name] = dict(seed=cfg['seed'], train_task_id=cfg['task_id'], purpose='train', mode=cfg['mode'],
-                          status='completed', source_identity=cfg['source'])
-    return dict(matrix=m, runs=runs)
+    return dict(matrix=m, runs=records(m))
 
 
 class MatrixTests(unittest.TestCase):
@@ -76,8 +67,6 @@ class MatrixTests(unittest.TestCase):
 
     def test_freeze_requires_every_result(self):
         data = registry(matrix(seeds=(1, 2)))
-        for run in data['runs'].values():
-            run['diagnostic'] = {}
         with patch.object(b, 'check_evidence'), patch.object(reports, 'collect', return_value=({}, ['missing'], {}, {})), \
                 patch.object(Path, 'mkdir', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'Cannot freeze'):
             reports.summarize(Path('.'), data, freeze=True)

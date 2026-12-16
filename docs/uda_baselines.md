@@ -2,7 +2,50 @@
 
 入口为 `tools/run_uda_baselines.py`。参考 [PSSAL-DA 分组脚本](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/scripts/train_comparison_20k.sh) 和[清单式开销分析](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/tools/analysis/benchmark_external_methods.py)，使用本项目现有原生训练配方和源 Val 最佳学生。训练、锁定、目标测试分别显式执行。
 
-## 最短流程
+## 从旧实验重新核验
+
+本轮正式协议锁版本为 **2**。既有 v1 锁、归档、训练日志、best/latest 和数据全部只读。新入口拒绝把 v1 锁用于目标测试、汇总或冻结。旧版学生权重和续训格式保持原样。先保留对应源码版本及原始证据，再在 Linux GPU 工程根使用**新协议目录**。原训练采用非默认预算、精度、批量、种子、分组或 `--all-directions` 时，在计划、诊断和锁定时沿用原设置。
+
+```bash
+conda activate doris
+cd /root/projects/Local_SAM2_UNet
+ROOT=/root/shared-nvme/experiments/sam2_unet/uda
+P="$ROOT/baselines/seed_2026_best_audit"
+COMMON=(--group all --seed 2026 --protocol-dir "$P")
+python tools/run_uda_baselines.py plan "${COMMON[@]}"
+python tools/run_uda_baselines.py diagnose "${COMMON[@]}"
+```
+
+若使用自定义运行或续训目录，给 diagnose 和 lock 都加 `--run-map /实际路径/run_map.json`，指向真实最终运行。没有映射时按计划中的精确路径查找。先检查 `$P/diagnostics/<唯一ID>/diagnostics.json`、`training_diagnostics.csv`，再核对[源 Val 回放](uda_evaluation.md)。满足条件后单独执行以下命令。
+
+```bash
+python tools/run_uda_baselines.py lock "${COMMON[@]}" \
+    --revision-note "复核最佳步目标贡献、跨种子初始化和光谱训练空间，保留原实验"
+```
+
+此处停止即可，以上命令不会启动训练或目标 Test。若此前看过目标成绩，在 revision-note 中如实写明使用情况。已用于后续设计时，锁定时加 `--test-informed-design`，汇总和冻结会继承该披露。单独在汇总时披露的，冻结时也须传入。重新锁定不能恢复盲测资格。新旧协议 ID 不同，旧成绩原处保存，禁止复制为新协议结果。无需因代码升级默认重训或重测。
+
+### EMA 最佳学生准入
+
+- `target_updates`、`effective_ema` 仍为全程窗口诊断。另查 `best_run_id`、`best_iter`、`best_target_updates`、`best_effective_ema`、`best_ema_reason`。仅源的 EMA 资格为 null，原因是 not_applicable。
+- 严格按源 Val 原图 mIoU 选权，平分取最早。继承 best 使用父段原 source_val 事件，只保留父运行至恢复点。每步累计数与窗口、断点和最终进度交叉核验。资格要求目标损失系数大于零，且截至最佳步（含本步）至少一次成功更新包含目标反传。最佳步为 0、全程为 3 仍不合格。无 best、缺字段或计数冲突时资格未知，按原因核对原始日志。
+- 锁定和重读都检查完整矩阵，绑定最佳来源、选权分数、累计数、学生摘要和来源日志摘要。任一 EMA 不合格，整份清单不能进入单项或批量目标测试、正式增益汇总或冻结。仍可诊断和回放。不得改取次高、教师或 latest。若原始最佳学生确无贡献，补元数据不能改变结论。保留失败证据，另行决定是否预注册新实验。
+- 有贡献仅说明目标损失参加过更新。梯度非零另看 `hook_confirmed_steps`，未开 trace 不影响准入。伪标签正确性和性能提升需独立证据，负迁移可正常报告。
+
+### 训练条件与光谱补证
+
+所有训练的 Hiera 原始文件 SHA-256 必须一致。每方向跨 seed 比较源配方、Train/Val 空间摘要、数量、策略和标签语义，另比较 EMA 的目标训练清单与策略。源空间摘要按 Train、Val 顺序绑定各自的 patch_metadata，包含文件基名与窗口，不含视图目录。A4−A2 和 C4−C3 只允许源光谱及其通道顺序和派生模型标识改变，目标训练记录须一致。
+
+新 EMA 运行从内存中的无标签清单写入 `configs/comparison_identity.json`，随日志纳入证据校验。A3−A1 和 C3−C2 改变目标视图。原始 records_sha256 含 view 和 image，因此另按固定顺序对数据集、域、Train、规范化样本 ID、tile、source_window、宽高计算 `target_train_space_v1` 摘要。它验证清单和空间关系，不能证明逐像元内容相同。
+
+旧运行缺旁路文件时，lock 仅按需读取以下文件，先按训练时的排序规则匹配原 records_sha256 和样本数。可用 `--datasets-root` 重定位挂载。无需打开训练影像、标签或目标 Test。
+
+- `potsdam/processed/metadata/train_images_{irrg,rgb}.jsonl`
+- `mydataset/processed/30/metadata/train_images_{irrg,rgb}.jsonl`
+
+原始摘要、空间、标签或策略存在实质冲突时拒绝锁定。若仅缺跨视图证据，锁中 `not_verified` 标明受影响对照。已核验的方法配对仍可汇总，相应光谱差值留空，汇总状态为 incomplete，禁止完整冻结。恢复原始匹配索引后换新目录重新锁定，不修改历史日志或 processed。建议在正式目标测试前解决缺证。
+
+## 新实验最短流程
 
 ```bash
 conda activate doris
@@ -62,6 +105,11 @@ bash scripts/test_comparison_goji.sh --plan
 bash scripts/train_comparison_isprs.sh
 python tools/run_uda_baselines.py diagnose --group isprs
 python tools/run_uda_baselines.py lock --group isprs
+```
+
+以下是可推迟的独立报告阶段。仅在方法和协议确定、明确需要访问目标 Test 后单独执行。
+
+```bash
 bash scripts/test_comparison_isprs.sh
 python tools/run_uda_baselines.py summarize --group isprs
 python tools/run_uda_baselines.py freeze --group isprs

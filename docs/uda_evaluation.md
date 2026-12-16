@@ -21,6 +21,8 @@ python tools/test.py "$CFG" --mode source_only --split source_val --plan
 
 ## 2. 只回放完整源 Val
 
+回放不需要协议锁，也不受正式 EMA 准入限制。已知普通 smoke 可以回放，probe 禁止。即使最终训练有目标贡献，若源 Val 最佳步及以前没有目标贡献，该 best 仍只可用于工程核查。不要改选其他迭代。
+
 已有正式运行时使用真实目录。以下三条互相独立。
 
 ```bash
@@ -57,6 +59,10 @@ python tools/test.py "$CFG" "$RUN/$BEST" --mode ema --split source_val --eval mI
 ```
 
 ## 3. 锁定后显式读取目标 Test
+
+此阶段可暂缓。手动指定 `--manifest` 时必须指向通过核验的新 v2 锁。使用补证目录时先设置 `P="$ROOT/baselines/seed_2026_best_audit"`。旧锁保留原处，按[旧实验重新核验流程](uda_baselines.md#从旧实验重新核验)另立版本。
+
+单项与批量在首项派发或构造目标数据前核验整份清单。即使只要求 A1 仅源，也不能绕过其他 EMA 学生的最佳步资格或训练条件冲突。若报错，按方向、方法、seed、best 来源和最佳步/全程计数检查 `logs/events.jsonl`、`run_state.json`、`configs/` 和父段 checkpoint 记录。缺失跨视图清单时仅允许已核验的单项及方法对照，不能据此发布对应光谱差值。正式输入、映射后 GT、空间及产物摘要仍须核对。
 
 先按[基线手册](uda_baselines.md)生成锁。下面两种写法选择一种，同一个目标项只发布一次。第二种使用正式 A1 运行路径，也可显式传 `--run-dir` 替代文件。传入文件需与锁中 SHA-256 相符。支持续训继承的 best，来源 run_id 可与最终运行不同。
 

@@ -8,9 +8,10 @@ import sys
 from uuid import uuid4
 
 from uda import checkpoint as ck, diagnostics, evaluation, train_config
+from uda.comparison import recover_space
 from uda.config import EXPERIMENTS, MODES, PROJECT, list_configs, require
 from uda.protocol import (GROUPS, REUSE, SOURCE_FIELDS, best_path, check_matrix, child, digest, key,
-                          load_lock, read, result_dir, safe_output, table, write_text)
+                          load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
 
 
@@ -154,6 +155,10 @@ def diagnose(root, matrix):
             row.update(status='incomplete', error=str(error))
         reports.append(row)
         print(name, row['status'], row.get('error', ''))
+        if job['settings']['mode'] == 'ema' and row.get('best_effective_ema') is not True:
+            print(f"  best={row.get('best_run_id')} iter={row.get('best_iter')} "
+                  f"target_updates(best/final)={row.get('best_target_updates')}/{row.get('target_updates')} "
+                  f"{row.get('best_ema_reason', 'unknown')}. Check original events and parent chain before lock.")
     write_json(out/'diagnostics.json', dict(runs=reports, curves=curves, sources=matrix['evaluations'],
                unknown_reason='Unavailable in original log, no valid denominator, or not applicable to this method'))
     table(out/'training_diagnostics.csv', reports)
@@ -177,15 +182,19 @@ def lock_runs(root, matrix, args):
         registration = child(root, 'registered/'+name+'.json')
         if registration.exists():
             require(record == read(registration), f'{name}: registration mismatch')
+        recover_space(record, job['settings'])
         records[name] = record
         print('Checked', name, record['best']['path'], record['sha256'], flush=True)
     require(len({r['final_run_id'] for r in records.values()}) == len(records), 'Duplicate training run')
     rule = dict(split='target_test', labels='independent only', ignore=255, undefined='null, omit in mean',
                 merge='whole / FP32 main logits / coverage mean / argmax', selection='strict source_val tile mIoU',
                 relocation='Only dataset mount prefix may change. Preserve relative paths and byte identity.')
-    data = dict(version=1, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
-                revision_note=args.revision_note, code_sha256=hashes())
-    check_matrix(data)
+    rule['ema'] = 'lambda_target > 0 and committed target_updates > 0 at strict source Val best'
+    data = dict(version=2, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
+                test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
+    data['not_verified'] = validate_registration(data)
+    if data['not_verified']:
+        print('Incomplete spectral evidence. Freeze blocked:', data['not_verified'])
     data['protocol_id'] = digest(data)
     lock = child(root, 'protocol.lock.json')
     require(not any((root/p).exists() for p in ('protocol.lock.json', 'protocol.sha256.json', 'protocol.md')),
@@ -202,14 +211,21 @@ def describe(lock):
              f"登记 {len(lock['runs'])} 次训练，{len(m['evaluations'])} 项目标 Test。", '',
              '只按源 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
              '只允许重定位数据挂载前缀。实际配置、类别和摘要见 protocol.lock.json。',
-             lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|源 mIoU|SHA-256|', '|---|---|---:|---:|---|']
+             'EMA 要求最佳步及以前已提交目标反传且目标系数为正。计数依次为最佳步和全程。',
+             f"尚未核实的光谱对照 {lock['not_verified']}。",
+             '已披露目标测试参与设计。' if lock.get('test_informed_design') else '',
+             lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|最佳来源|目标贡献步|源 mIoU|SHA-256|',
+             '|---|---|---:|---|---|---:|---|']
     for name, origin in m['evaluations'].items():
         r = lock['runs'][origin]
-        lines.append(f"|{name}|{origin}|{r['best']['iter']}|{r['best']['score']}|{r['sha256']}|")
+        d = r['diagnostic']
+        counts = f"{d['best_target_updates']}/{d['target_updates']}" if r['mode'] == 'ema' else '—'
+        lines.append(f"|{name}|{origin}|{r['best']['iter']}|{r['best']['run_id']}|{counts}|{r['best']['score']}|{r['sha256']}|")
     return '\n'.join(lines)+'\n'
 
 
 def evaluate_all(path, lock, args):
+    check_matrix(lock)
     for name in lock['matrix']['evaluations']:
         tid, mode, seed = name.split('/')
         config = lock['matrix']['training'][f'{tid}/ema/{seed}']['config']

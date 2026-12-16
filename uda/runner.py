@@ -275,8 +275,11 @@ class Session:
         for path in (PROJECT / task['config'], base, RECIPE):
             (root / path.name).write_bytes(path.read_bytes())
         if self.cfg['mode'] == 'ema':
+            from uda.comparison import spatial_evidence
             (root / EMA_RECIPE.name).write_bytes(EMA_RECIPE.read_bytes())
             write_json(root / 'adaptation_identity.json', self.resume_id['adaptation'])
+            write_json(root / 'comparison_identity.json',
+                       spatial_evidence(self.stream.target_records, self.resume_id['adaptation'], self.run_id))
         env = environment_info(self.torch, self.device)
         env.update(trainable_parameters=sum(p.numel() for p in params),
                    total_parameters=sum(p.numel() for p in self.model.parameters()),

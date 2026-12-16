@@ -67,6 +67,7 @@ class CliTests(unittest.TestCase):
                             ev.main([filename(tid), '--split', split, '--mode', mode, '--plan', '--datasets-root', '/absent'])
                         p = decode(out.getvalue())
                         self.assertFalse(p['runtime_checked'])
+                        self.assertEqual((p['mode'], p['split']), (mode, split))
                         self.assertEqual((p['selected']['domain'], p['selected']['view']),
                                          (src, sv) if split == 'source_val' else (dst, tv))
                         self.assertIn(direction, p['output'])

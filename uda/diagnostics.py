@@ -48,6 +48,8 @@ def history(root, seen=()):
              'configs/source_identity.json', 'configs/initialization.json', 'configs/resume_identity.json']
     if cfg['mode'] == 'ema':
         files.append('configs/adaptation_identity.json')
+        if (root/'configs/comparison_identity.json').is_file():
+            files.append('configs/comparison_identity.json')
     if (root/'configs/environment.json').exists():
         files.append('configs/environment.json')
     chain = [dict(run_id=owner, root=str(root), parent=state['parent'],
@@ -102,6 +104,57 @@ def aggregate(windows, weight):
     return report
 
 
+def contribution_at_best(rows, state, cfg):
+    """Check the committed cumulative counter, including steps between log windows."""
+    weight = cfg['ema']['lambda_target']
+    require(type(weight) in (int, float) and math.isfinite(weight) and weight >= 0, 'Invalid lambda_target')
+    step = total = window_step = window_total = 0
+    for row in rows:
+        i, n = row.get('iter'), row.get('target_updates')
+        where = f"{row.get('run_id')} {row['event']} iter={i}"
+        require(type(i) is int and type(n) is int and 0 <= n-total <= i-step and (weight or not n),
+                f'{where}: missing or inconsistent target_updates={n}, previous={step}/{total}')
+        require(type(row.get('ema_updates')) is int and row['ema_updates'] == i,
+                f'{where}: inconsistent ema_updates')
+        require(type(row.get('lambda_target')) in (int, float) and row['lambda_target'] == weight,
+                f'{where}: inconsistent lambda_target')
+        if row['event'] == 'target_unlabeled':
+            w = row['window']
+            require(isinstance(w, dict) and type(w.get('updates')) is int and type(w.get('target_updates')) is int
+                    and w['updates'] == i-window_step > 0 and w['target_updates'] == n-window_total,
+                    f'{where}: target_updates disagree with window')
+            window_step, window_total = i, n
+        step, total = i, n
+    if state['status'] == 'completed':
+        p = state['progress']
+        require(type(p.get('target_updates')) is int and type(p.get('iter')) is int
+                and total == p['target_updates'] == window_total and step == p['iter'] == window_step,
+                'Final progress disagrees with target_updates')
+    ref = state.get('best')
+    require(ref, 'No committed source Val best')
+    chosen = selection(rows, ref)
+    if state['status'] == 'completed':
+        best_checkpoint(rows, chosen)
+    return chosen
+
+
+def best_checkpoint(rows, chosen):
+    # The runner commits a checkpoint after every validation, including off-window best steps.
+    commits = [r for r in rows if r['event'] == 'checkpoint' and r['iter'] == chosen['iter']]
+    require(len(commits) == 1 and all(commits[0].get(k) == chosen[k] for k in ('run_id', 'best', 'target_updates')),
+            f"Missing or inconsistent best checkpoint at {chosen['run_id']}/{chosen['iter']}")
+    return commits[0]
+
+
+def best_evidence(rows, record):
+    val = selection(rows, record['best'])
+    owner = next(s for s in record['chain'] if s['run_id'] == val['run_id'])
+    event = {k: val[k] for k in ('event', 'run_id', 'iter', 'best', ck.METRIC, 'target_updates', 'lambda_target')}
+    return dict(source_val=event, checkpoint_target_updates=best_checkpoint(rows, val)['target_updates'],
+                events_sha256=owner['evidence']['logs/events.jsonl'],
+                student_sha256=record['sha256'], final_target_updates=rows[-1]['target_updates'])
+
+
 def check_events(rows, state, cfg, src, adaptation):
     p = state['progress']
     limit = cfg['runner']['max_iters']
@@ -115,13 +168,14 @@ def check_events(rows, state, cfg, src, adaptation):
     for kind, step in [('source_val', cfg['evaluation']['interval']), ('source_train', cfg['logging']['interval'])]:
         require([r['iter'] for r in rows if r['event'] == kind] == schedule(step), f'Missing or repeated {kind}')
     if adaptation:
+        contribution_at_best(rows, state, cfg)
         require([r['iter'] for r in rows if r['event'] == 'target_unlabeled'] == schedule(cfg['logging']['interval']),
                 'Incomplete EMA windows')
     positions = dict(source=(src['train_samples'], cfg['data']['train_batch_size']))
     if adaptation:
         positions['target'] = (adaptation['target_size'], cfg['ema']['target_batch_size'])
     skips = dict(all_ignore=0, fp16_overflow=0)
-    prev = delivered = contributions = window_updates = 0
+    prev = delivered = window_updates = 0
     for r in rows:
         event, step = r['event'], r['iter']
         ck.check_counts(r, r['attempted_batches'])
@@ -133,7 +187,7 @@ def check_events(rows, state, cfg, src, adaptation):
         for role, (size, batch) in positions.items():
             require(ck.position(size, batch, delivered)[1] == r[role+'_samples'], f'{role} tail count mismatch')
         if adaptation:
-            require(r['ema_updates'] == step and r['run_purpose'] == 'train', 'Wrong EMA step or purpose')
+            require(r['run_purpose'] == 'train', 'Wrong EMA purpose')
         if event == 'source_train':
             require(r['window_updates'] == step-prev and r['valid_pixels'] > 0 and
                     all(math.isfinite(r[k]) and r[k] >= 0 for k in ('loss', 'loss_main', 'loss_aux1', 'loss_aux2',
@@ -141,14 +195,13 @@ def check_events(rows, state, cfg, src, adaptation):
             prev, window_updates = step, r['window_updates']
         elif event == 'target_unlabeled':
             w = r['window']
-            contributions += w['target_updates']
-            require(r['target_updates'] == contributions and w['updates'] == window_updates and step == prev,
-                'Bad target update totals')
+            require(w['updates'] == window_updates and step == prev, 'Bad target window position')
         elif event == 'source_val':
             m = metrics(r['metrics']['confusion_matrix'], cfg['classes'], cfg['group'])
             require(m['mIoU'] == r[ck.METRIC] and m['valid_pixels'] == r['val_tile_valid_pixels']
                     and r['val_samples'] == src['val_samples'] and r['val_tiles'] > 0, 'Invalid source Val evidence')
-    selection(rows, state['best'])
+    if not adaptation:
+        selection(rows, state['best'])
 
 
 def summarize_log(rows, cfg, state, env):
@@ -176,26 +229,46 @@ def summarize_log(rows, cfg, state, env):
                   peak_allocated_mib=peak(train, 'peak_allocated_mib'), peak_reserved_mib=peak(train, 'peak_reserved_mib'),
                   val_peak_allocated_mib=peak(val, 'val_peak_allocated_mib'),
                   val_peak_reserved_mib=peak(val, 'val_peak_reserved_mib'),
-                  best_iter=(state['best'] or {}).get('iter'), source_best_mIoU=(state['best'] or {}).get('score'))
+                  best_iter=(state['best'] or {}).get('iter'), source_best_mIoU=(state['best'] or {}).get('score'),
+                  best_run_id=(state['best'] or {}).get('run_id'), best_target_updates=None,
+                  best_effective_ema=None, best_ema_reason='not_applicable')
     for k in ('total_parameters', 'trainable_parameters', 'gpu_name'):
         report[k] = env.get(k)
     report['wall_span_s'] = (datetime.fromisoformat(rows[-1]['timestamp']) -
                              datetime.fromisoformat(rows[0]['timestamp'])).total_seconds()
     if cfg['mode'] == 'ema':
         weight = cfg['ema']['lambda_target']
-        t = aggregate([r['window'] for r in target], weight)
+        error = None
+        try:
+            t = aggregate([r['window'] for r in target], weight)
+        except (KeyError, TypeError, ValueError) as exc:
+            error = f'Invalid EMA window: {exc}'
+            t = dict.fromkeys(aggregate([], weight))
         report.update({k: t[k] for k in ('n_keep', 'n_valid', 'coverage', 'zero_rate', 'class_counts', 'class_ratios',
                       'zero_accept_batches', 'confidence_valid', 'confidence_keep', 'target_updates',
                       'contribution_rate', 'loss_target', 'loss_target_weighted', 'loss_total')})
         report['hook_confirmed_steps'] = sum(1 for r in rows if r['event'] == 'batch' and r['status'] == 'updated'
                                              and r.get('target_contributed') and r.get('target_grad_finite_nonzero'))
-        report['effective_ema'] = bool(weight and t['target_updates'])
+        report['effective_ema'] = None if error else bool(weight and t['target_updates'])
         if not report['effective_ema']:
             warnings.add('ineffective_ema')
+        try:
+            require(not error, error)
+            chosen = contribution_at_best(rows, state, cfg)
+            n = chosen['target_updates']
+            report.update(best_target_updates=n, best_effective_ema=weight > 0 and n > 0,
+                          best_ema_reason='lambda_target=0' if not weight else
+                          ('contributed_by_best' if n else 'no_target_update_by_best'))
+        except (KeyError, TypeError, ValueError) as exc:
+            report['best_ema_reason'] = str(exc)
+        if report['best_effective_ema'] is not True:
+            warnings.add('best_ema_ineligible')
     report.update(warnings=sorted(warnings), unknown=[k for k, v in report.items() if v is None])
     curves = {kind: [{k: r.get(k) for k in fields} for r in rows if r['event'] == kind]
               for kind, fields in [('source_train', ('iter', 'loss', 'loss_main', 'loss_aux1', 'loss_aux2', 'lr')),
                                    ('source_val', ('iter', ck.METRIC)), ('target_unlabeled', ('iter', 'window'))]}
+    if cfg['mode'] == 'ema' and error:
+        curves['target_unlabeled'] = []
     return report, curves
 
 
@@ -228,7 +301,12 @@ def inspect(root, expected, *, formal=False):
         return report, curves, state['status']
     require(cfg['runner']['max_iters'] > 4 and cfg.get('run_purpose', 'train') == 'train'
             and 'smoke' not in root.parts and 'probe' not in root.parts, f'{root}: short run or diagnostic')
-    check_events(rows, state, cfg, src, adaptation)
+    try:
+        check_events(rows, state, cfg, src, adaptation)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"{cfg['task_id']}/{mode}/seed_{cfg['seed']} best={state.get('best')} "
+                         f"target_updates={report['best_target_updates']}/{report.get('target_updates')}. "
+                         f"Check original logs and resume chain: {exc}") from exc
     path = best_path(root, state['best'])
     record = dict(mode=mode, train_task_id=cfg['task_id'], run_dir=str(root), status='completed', purpose='train',
                   purpose_evidence='registered schedule and complete event chain', seed=cfg['seed'],
@@ -236,4 +314,8 @@ def inspect(root, expected, *, formal=False):
                   source_identity=src, adaptation_identity=adaptation, initialization=init, environment=env,
                   diagnostic=report)
     check_best(ck.load_file(path, 'best', mode), expected, task, record)
+    if adaptation:
+        record['best_evidence'] = best_evidence(rows, record)
+        if 'configs/comparison_identity.json' in chain[-1]['evidence']:
+            record['comparison_identity'] = read(root/'configs/comparison_identity.json')
     return record

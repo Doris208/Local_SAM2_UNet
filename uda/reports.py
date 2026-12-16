@@ -5,13 +5,11 @@ from statistics import stdev
 from uuid import uuid4
 
 from uda import checkpoint as ck
+from uda.comparison import SPECTRAL
 from uda.config import CLASSES, MODES, load_config, plan, require
 from uda.evaluation import verify_result
-from uda.protocol import (SCORES, child, key, load_lock, mean, read, result_dir, table, write_text)
+from uda.protocol import (SCORES, check_matrix, child, key, load_lock, mean, read, result_dir, table, write_text)
 from utils.logging_utils import atomic_file, timestamp, write_json
-
-
-SPECTRAL = (('A3', 'A1', 'target'), ('A4', 'A2', 'source'), ('C3', 'C2', 'target'), ('C4', 'C3', 'source'))
 
 
 def figure(width=10, height=6):
@@ -66,7 +64,7 @@ def stats(values):
     return dict(n=len(values), mean=mean(values), sample_std=stdev(values) if len(values) > 1 else None)
 
 
-def differences(new, old, *, spectral=None):
+def differences(new, old, *, spectral=None, pending=None):
     require(new['group'] == old['group'] and new['seed'] == old['seed'] and
             new['protocol_id'] == old['protocol_id'], 'Mixed group, seed or protocol')
     a, b = new['data_identity'], old['data_identity']
@@ -81,10 +79,14 @@ def differences(new, old, *, spectral=None):
     else:
         require(new['eval_task_id'] == old['eval_task_id'] and (new['mode'], old['mode']) == ('ema', 'source_only'),
                 'Wrong adaptation pair')
-    x, y = new['metrics'], old['metrics']
     row = dict(group=new['group'], task=new['eval_task_id'], seed=new['seed'], reference=old['eval_task_id'],
                mode=new['mode'] if spectral else 'ema-source_only', changed=spectral or 'method',
                protocol_id=new['protocol_id'], spatial_sha256=a['spatial_sha256'])
+    if spectral:
+        if pending:
+            return dict(row, status='not_verified', reason=pending['reason'])
+        row['status'] = 'verified'
+    x, y = new['metrics'], old['metrics']
     row.update({k+'_pp': delta(x[k], y[k]) for k in (*SCORES, 'Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU') if k in x})
     row.update({c+'_IoU_pp': delta(v['iou'], w['iou']) for c, v, w in zip(a['classes'], x['per_class'], y['per_class'])})
     if not spectral:
@@ -111,7 +113,7 @@ def collect(root, lock):
     return records, missing, paths, evidence
 
 
-def pair_all(records, seeds):
+def pair_all(records, seeds, not_verified=()):
     gains, spectra = [], []
     inputs = {}
     for name, r in records.items():
@@ -128,7 +130,8 @@ def pair_all(records, seeds):
             for mode in MODES:
                 a, b = key(new, mode, seed), key(old, mode, seed)
                 if a in records and b in records:
-                    spectra.append(differences(records[a], records[b], spectral=role))
+                    pending = next((r for r in not_verified if r['task'] == new and r['seed'] == seed), None)
+                    spectra.append(differences(records[a], records[b], spectral=role, pending=pending))
     return gains, spectra
 
 
@@ -208,7 +211,7 @@ def gain_plot(path, group, rows):
 def group_summary(out, group, overall, gains, spectra, status):
     base = [r for r in overall if r['group'] == group]
     pairs = [r for r in gains if r['group'] == group]
-    spect = [r for r in spectra if r['group'] == group]
+    spect = [r for r in spectra if r['group'] == group and r['status'] == 'verified']
     if pairs:
         gain_plot(out/(group+'_gains.png'), group, pairs)
     fields = list(SCORES) + (['Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU'] if group == 'ngmseg' else [])
@@ -254,13 +257,14 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
     from uda.baselines import check_evidence, describe, resources
 
     matrix = lock['matrix']
+    unverified = check_matrix(lock)
+    disclosed = disclosed or lock.get('test_informed_design', False)
     if freeze:
         check_evidence(lock)
     records, missing, paths, evidence = collect(root, lock)
-    gains, spectra = pair_all(records, matrix['seeds'])
-    ineffective = [name for name, run in lock['runs'].items() if not run['diagnostic'].get('effective_ema', True)]
-    complete = not missing and not ineffective and len(gains) == matrix['pairs']
-    require(not freeze or complete, f'Cannot freeze. Missing={missing}, ineffective EMA={ineffective}')
+    gains, spectra = pair_all(records, matrix['seeds'], unverified)
+    complete = not missing and not unverified and len(gains) == matrix['pairs']
+    require(not freeze or complete, f'Cannot freeze. Missing={missing}, not_verified={unverified}')
     status = ('frozen' if freeze else 'evaluated') if complete else 'incomplete'
     target = child(root, 'frozen' if freeze else 'summaries/'+uuid4().hex)
     require(not target.exists(), 'Refusing to replace archive')
@@ -279,11 +283,11 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
     scenes = {r['target']['domain']: sorted({t['tile_id'] for t in r['tiles']})
               for r in records.values() if r['group'] == 'ngmseg'}
     summary = dict(status=status, protocol_id=lock['protocol_id'], scope=matrix['group'], groups=summaries,
-                   missing=missing, ineffective_ema=ineffective, ngmseg_test_tiles=scenes, pairs=len(gains),
+                   missing=missing, ineffective_ema=[], not_verified=unverified, ngmseg_test_tiles=scenes, pairs=len(gains),
                    test_informed_design=disclosed, unique_runs=len(train), results=len(records), evidence=evidence)
     write_json(out/'summary.json', summary)
     notes = [f"# 基线汇总 · {matrix['group']} · {status}", '', f"完成 {len(gains)}/{matrix['pairs']} 个配对。",
-             f"缺项 {missing}。无有效目标贡献的 EMA {ineffective}。", '']
+             f"缺项 {missing}。光谱证据不足（not_verified）{unverified}。", '']
     for g, data in summaries.items():
         value = data['macro_gain_pp'].get('mIoU_pp')
         gain = '—' if value is None else f'{value:.3f}'

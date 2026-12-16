@@ -168,6 +168,10 @@ class TrainStream:
     def target_size(self):
         return len(self._streams['target'].dataset)
 
+    @property
+    def target_records(self):
+        return self._streams['target'].dataset.records
+
     def _state(self, delivered):
         positions = {role: stream.position(delivered) for role, stream in self._streams.items()}
         return dict(identity=deepcopy(self._identity), delivered=delivered, positions=positions)
