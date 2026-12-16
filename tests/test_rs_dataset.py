@@ -54,6 +54,18 @@ class RemoteSensingDatasetTests(unittest.TestCase):
         norm = self.config['loader']['normalization']
         return ((pixels.astype(np.float64) / norm['pixel_scale'] - norm['mean']) / norm['std']).transpose(2, 0, 1)
 
+    def test_merged_loader_verification(self):
+        from tools.rs_preparation import verify_batch, verify_sample
+
+        self.write_pair('val')
+        self.config['export_rgb_gt'] = False
+        dataset = RemoteSensingDataset(self.config, 'val')
+        stats, _ = verify_sample(dataset[0], self.config, self.root)
+        self.assertEqual(stats['ignore_pixels'], 6)
+        self.assertEqual(verify_batch(dataset, 1, 0, 2026)['label_shape'], [1, 3, 7])
+        images = RemoteSensingDataset(self.config, 'val', with_labels=False)
+        self.assertNotIn('label_shape', verify_batch(images, 1, 0, 2026))
+
     def test_tiff_preserves_channel_order_normalization_and_integer_ids(self):
         self.write_pair('val')
         sample = RemoteSensingDataset(self.config, 'val')[0]

@@ -7,7 +7,7 @@ import random
 from time import perf_counter
 from uuid import uuid4
 
-from uda import checkpoint as ck, ema
+from uda import checkpoint as ck, ema, run_io
 from uda.config import PROJECT, BASES, require
 from uda.train_config import EMA_RECIPE, RECIPE
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
@@ -152,6 +152,10 @@ class Session:
         self.work, self.state, self.logger, self.events = work, state, logger, events
         self.run_id, self.p = state['run_id'], state['progress']
         self.managed_best = None
+        self.validations = []
+        self.pending_val = None
+        self.source_sum = 0.
+        self.audit_model = cfg['trace_batches'] and cfg['runner']['max_iters'] <= 4
         self.generators = {'source_val': stream.source_val_loader.generator}
         dataset = stream.source_train
         self.criterion = DeepSupervisionCE(dataset.num_classes, dataset.ignore_index, cfg['loss']['head_weights'])
@@ -180,8 +184,63 @@ class Session:
         line = json.dumps(record, ensure_ascii=False, allow_nan=False)
         self.events.write(line + '\n')
         self.events.flush()
-        if event != 'batch':
-            self.logger.info('%s', line)
+        if event == 'source_train':
+            if self.cfg['mode'] == 'ema':
+                self.source_record = record
+            else:
+                self.logger.info(run_io.window_line(record))
+        elif event == 'target_unlabeled':
+            self.logger.info(run_io.window_line(self.source_record, record['window']))
+            if 'no_gradient' in record['warnings']:
+                self.logger.warning('No target updates for multiple windows. Check keep, threshold and lambda_target.')
+            if 'concentrated' in record['warnings']:
+                self.logger.warning('One class has >=95% of accepted pixels. Check target views and class counts.')
+        elif event == 'skip':
+            self.logger.warning('Skipped batch %d (%s)', record['attempted_batches'], record['status'])
+        elif event == 'source_val':
+            self.pending_val = record
+        elif event == 'checkpoint' and self.pending_val:
+            val = run_io.committed_vals([self.pending_val, record])[0]
+            self.pending_val = None
+            self.validations.append(val)
+            best = val['best']
+            self.logger.info('Iter(val) [%d]  source  %s  best %.2f%% @ %d', val['iter'],
+                             run_io.score_line(val['metrics']), 100*best['score'], best['iter'])
+            if val['improved']:
+                self.logger.info('Saved %s', best['path'])
+            self.export_history()
+        elif event in ('completed', 'paused'):
+            best = record['best']
+            self.logger.info('%s at %d  best %s  from %s', event, record['iter'],
+                             self.work / best['path'] if best else 'pending', best['run_id'] if best else '-')
+            if self.cfg['mode'] == 'ema':
+                chosen = next((v for v in self.validations if v['improved'] and v['best'] == best), {})
+                count = chosen.get('target_updates')
+                effective = 'unknown' if count is None else bool(count and self.cfg['ema']['lambda_target'] > 0)
+                self.logger.info('target_updates %d  at_best %s  best_effective_ema %s (formal admission at lock)',
+                                 record['target_updates'], count if count is not None else 'unknown', effective)
+
+    def export_history(self):
+        try:
+            run_io.write_history(self.work / 'val_history.csv', self.validations, self.cfg)
+        except OSError as error:
+            self.logger.warning('Cannot update val_history.csv (%s). Close Excel. Retry at next Val or export via diagnose.',
+                                error)
+
+    def inherit_history(self):
+        from uda.diagnostics import committed, history
+
+        parent = self.state['parent']
+        try:
+            rows, _, _, identity, _ = history(Path(parent['path']).parent, until=parent['iter'])
+            require(identity == self.resume_id, 'Parent identity differs')
+            rows = committed(rows, parent)
+            require(rows[-1]['best'] == self.p['best'], 'Parent best differs')
+            self.validations = run_io.committed_vals(rows)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            self.logger.warning('Cannot rebuild parent validation history (%s). Preserve parent evidence for lock.', exc)
+            return
+        self.export_history()
 
     def prepare(self, task):
         from SAM2UNet import SAM2UNet
@@ -222,6 +281,19 @@ class Session:
             self.restore(resume)
         self.baseline.set_train_mode(self.model, self.pretrained_eval)
         self.snapshot(task, params)
+        self.logger.info('%s  %s  seed %d  batch %d  updates %d  source Val every %d  %s %s',
+                         cfg['name_dataset'], cfg['mode'], cfg['seed'], cfg['data']['train_batch_size'],
+                         cfg['runner']['max_iters'], cfg['evaluation']['interval'], self.device, cfg['precision'])
+        if cfg['mode'] == 'ema':
+            recipe = cfg['ema']
+            self.logger.info('target batch %d  alpha_max %g  threshold %g  lambda_target %g',
+                             recipe['target_batch_size'], recipe['alpha_max'], recipe['pseudo_threshold'],
+                             recipe['lambda_target'])
+        self.logger.info('Init %s  output %s  validation %s', self.initialization['path'], self.work,
+                         self.work / 'val_history.csv')
+        if resume is not None:
+            self.logger.info('Resume %s at %d', cfg['resume_from'], self.p['iter'])
+            self.inherit_history()
         torch.cuda.reset_peak_memory_stats(self.device)
         if resume is not None:
             restore_rng(resume['rng'], self.generators, self.device)
@@ -262,6 +334,7 @@ class Session:
         self.totals.valid_pixels = window['valid_pixels']
         self.confusion.matrix.copy_(self.torch.tensor(window['matrix'], dtype=self.torch.int64))
         self.updates, self.seconds = window['updates'], window['seconds']
+        self.source_sum = window.get('source_sum', None if self.updates else 0.)
         self.data_wait_s = window.get('data_wait_s', None if self.updates else 0.)
         best = ck.referenced_best(resume, Path(self.cfg['resume_from']).parent)
         if best is not None:
@@ -270,24 +343,22 @@ class Session:
             self.state['best'] = best['best']
 
     def snapshot(self, task, params):
-        root = self.work / 'configs'
         base = BASES / ('uda_isprs.py' if task['group'] == 'isprs' else 'uda_goji.py')
-        for path in (PROJECT / task['config'], base, RECIPE):
-            (root / path.name).write_bytes(path.read_bytes())
+        paths = [PROJECT / task['config'], base, RECIPE]
+        details = {}
         if self.cfg['mode'] == 'ema':
             from uda.comparison import spatial_evidence
-            (root / EMA_RECIPE.name).write_bytes(EMA_RECIPE.read_bytes())
-            write_json(root / 'adaptation_identity.json', self.resume_id['adaptation'])
-            write_json(root / 'comparison_identity.json',
-                       spatial_evidence(self.stream.target_records, self.resume_id['adaptation'], self.run_id))
+            paths.append(EMA_RECIPE)
+            details['comparison_identity'] = spatial_evidence(
+                self.stream.target_records, self.resume_id['adaptation'], self.run_id)
         env = environment_info(self.torch, self.device)
         env.update(trainable_parameters=sum(p.numel() for p in params),
                    total_parameters=sum(p.numel() for p in self.model.parameters()),
                    pretrained_eval_modules=len(self.pretrained_eval))
-        for name, data in [('environment', env), ('effective_config', self.cfg), ('source', self.stream.source_config),
-                           ('initialization', self.initialization), ('source_identity', self.source_id),
-                           ('resume_identity', self.resume_id)]:
-            write_json(root / (name + '.json'), data)
+        files = {p.relative_to(PROJECT).as_posix(): p.read_text(encoding='utf-8') for p in paths}
+        write_json(self.work / 'config.json', run_io.snapshot(
+            self.cfg, self.resume_id, source=self.stream.source_config, recipes=files, environment=env,
+            initialization=self.initialization, **details))
 
     def update(self, source, target=None):
         if target is not None:
@@ -302,12 +373,14 @@ class Session:
         self.optimizer.zero_grad(set_to_none=True)
         supervised, sums, prediction, labels = source_loss(
             self.model, source, valid, self.criterion, self.device, self.cfg)
-        if not self.torch.isfinite(supervised).item():
+        source_value = supervised.detach().item()
+        if not math.isfinite(source_value):
             raise FloatingPointError(f'Non-finite source loss at delivered batch {self.stream.delivered}')
         if target is None:
             skipped = optimize(supervised, self.optimizer, self.scaler)
+            if not skipped and self.source_sum is not None:
+                self.source_sum += source_value
         else:
-            source_value = supervised.detach().item()
             ema.backward(supervised, self.scaler)
             del supervised
             if self.audit and self.first_prediction:
@@ -342,6 +415,12 @@ class Session:
         if self.cfg['mode'] == 'ema':
             require(self.scheduler.last_epoch == self.p['ema_updates'] == self.p['iter'], 'EMA scheduling mismatch')
         self.updates += 1
+        if getattr(self, 'audit_model', False):
+            from uda.smoke import check_gradients
+            if self.cfg['mode'] == 'ema':
+                ema.check_teacher(self.teacher)
+            self.event('model_check', gradients=check_gradients(self.model))
+            self.audit_model = False
 
     def record_batch(self, source, size, valid, skipped, losses, lr, elapsed):
         self.seconds += elapsed
@@ -366,6 +445,9 @@ class Session:
     def log_window(self):
         self.torch.cuda.synchronize(self.device)
         source = self.totals.compute()
+        if self.cfg['mode'] == 'source_only':
+            source['mean_step_source'] = self.source_sum/self.updates if self.source_sum is not None else None
+            self.source_sum = 0.
         self.event('source_train', **source, valid_pixels=self.totals.valid_pixels,
                    train_crop=self.confusion.compute(), window_updates=self.updates, seconds=self.seconds,
                    max_iters=self.cfg['runner']['max_iters'], data_wait_s=getattr(self, 'data_wait_s', None),
@@ -408,6 +490,8 @@ class Session:
         window = dict(sums=self.totals.sums.tolist(), valid_pixels=self.totals.valid_pixels,
                       matrix=self.confusion.matrix.tolist(), updates=self.updates, seconds=self.seconds,
                       data_wait_s=self.data_wait_s)
+        if self.cfg['mode'] == 'source_only':
+            window['source_sum'] = self.source_sum
         payload = dict(format=ck.FORMATS[self.cfg['mode']], version=ck.VERSION, kind='latest', run_id=self.run_id,
                        parent=self.state['parent'], effective_config=self.cfg, initialization=self.initialization,
                        source_identity=self.source_id, resume_identity=self.resume_id, progress=self.p,
@@ -442,12 +526,12 @@ def run(task, cfg):
     work = claim_work(cfg)
     state = dict(run_id=uuid4().hex, parent=None, resume_from=cfg['resume_from'], status='running',
                  mode=cfg['mode'], task_id=cfg['task_id'], progress=ck.initial_progress(cfg['mode']),
-                 latest=None, best=None, failure=None)
+                 latest=None, best=None, failure=None, **run_io.new_logs())
     if cfg['mode'] == 'ema':
         state.update(run_purpose=cfg['run_purpose'], direction=cfg['name_dataset'])
     state_path = work / 'run_state.json'
     write_json(state_path, state)
-    with run_logger(work / 'logs/train.log') as logger:
+    with run_logger(work / state['log']) as logger:
         try:
             import numpy as np
             import torch
@@ -465,10 +549,9 @@ def run(task, cfg):
             torch.use_deterministic_algorithms(cfg['deterministic'])
             torch.backends.cudnn.deterministic = cfg['deterministic']
             torch.backends.cudnn.benchmark = cfg['cudnn_benchmark']
-            (work / 'configs').mkdir()
             (work / 'vis').mkdir()
             stream = source_stream(task, cfg)
-            with (work / 'logs/events.jsonl').open('x', encoding='utf-8') as events:
+            with (work / state['events']).open('x', encoding='utf-8') as events:
                 session = Session(cfg, stream, device, work, state, logger, events)
                 session.prepare(task)
                 status = run_updates(cfg, stream, state['progress'], session)
@@ -476,6 +559,8 @@ def run(task, cfg):
                 session.event(status)
         except BaseException as error:
             state.update(status='failed', failure=f'{type(error).__name__}: {error}')
+            if 'out of memory' in str(error).lower():
+                logger.warning('Out of memory. Check GPU usage and batch sizes before restarting.')
             logger.exception('%s failed', cfg['mode'])
             raise
         finally:

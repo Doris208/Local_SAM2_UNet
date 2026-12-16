@@ -5,12 +5,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from uuid import uuid4
 
 from uda import checkpoint as ck, diagnostics, evaluation, train_config
 from uda.comparison import recover_space
-from uda.config import EXPERIMENTS, MODES, PROJECT, list_configs, require
-from uda.protocol import (GROUPS, REUSE, SOURCE_FIELDS, best_path, check_matrix, child, digest, key,
+from uda.config import MODES, PROJECT, list_configs, require
+from uda.protocol import (batch_dir, fresh_dir, GROUPS, REUSE, SOURCE_FIELDS, best_path, check_matrix, child, digest, key,
                           load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
 
@@ -29,7 +28,7 @@ def parser():
         cli.add_argument('--'+opt)
     for opt in (*COMMON, *METHOD):
         cli.add_argument('--'+opt.replace('_', '-'))
-    for flag in ('plan', 'all-directions', 'export-patches', 'test-informed-design'):
+    for flag in ('plan', 'all-directions', 'export-patches', 'plots', 'export-val-history', 'test-informed-design'):
         cli.add_argument('--'+flag, action='store_true')
     return cli
 
@@ -65,7 +64,7 @@ def make_matrix(args, seeds):
                     other = training[source]['settings']
                     require(cfg['source'] == other['source'] and all(cfg[k] == other[k] for k in SOURCE_FIELDS),
                             f'{name}: invalid source reuse, use --all-directions')
-    return dict(group=args.group, seeds=seeds, all_directions=args.all_directions, training=training,
+    return dict(group=args.group, seeds=seeds, result_layout="flat", all_directions=args.all_directions, training=training,
                 datasets_root=cfg['datasets_root'], evaluations=evaluations, result_paths=paths,
                 train_count=len(training), evaluation_count=len(evaluations), pairs=len(evaluations)//2)
 
@@ -124,7 +123,7 @@ def training(root, matrix):
         else:
             safe_output(run, matrix['datasets_root'], root)
             cmd = [sys.executable, 'tools/train.py', *job['command'], '--work-dir', str(run)]
-            print('Training', name, cmd, flush=True)
+            print('Training', name, run, flush=True)
             subprocess.run(cmd, cwd=PROJECT, check=True)
         evidence = diagnostics.inspect(run, job['settings'], formal=True)
         location.parent.mkdir(parents=True, exist_ok=True)
@@ -135,10 +134,10 @@ def training(root, matrix):
         print('Registered', name, run)
 
 
-def diagnose(root, matrix):
+def diagnose(root, matrix, *, plots=False, export_val_history=False):
     from uda.reports import diagnostic_plots
 
-    out = child(root, 'diagnostics/'+uuid4().hex)
+    out = fresh_dir(root, 'diagnostics')
     out.mkdir(parents=True)
     reports, curves = [], {}
     for name, job in matrix['training'].items():
@@ -148,7 +147,8 @@ def diagnose(root, matrix):
             if not run.exists():
                 row.update(status='missing')
             else:
-                data, lines, status = diagnostics.inspect(run, job['settings'])
+                csv = out/(name.replace('/', '_')+'_val_history.csv') if export_val_history else None
+                data, lines, status = diagnostics.inspect(run, job['settings'], export_csv=csv)
                 row.update(data, status=status)
                 curves[name] = lines
         except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
@@ -163,7 +163,8 @@ def diagnose(root, matrix):
                unknown_reason='Unavailable in original log, no valid denominator, or not applicable to this method'))
     table(out/'training_diagnostics.csv', reports)
     resources(out, reports)
-    diagnostic_plots(out, curves, matrix)
+    if plots:
+        diagnostic_plots(out, curves, matrix)
     print('Diagnostics:', out)
 
 
@@ -184,7 +185,7 @@ def lock_runs(root, matrix, args):
             require(record == read(registration), f'{name}: registration mismatch')
         recover_space(record, job['settings'])
         records[name] = record
-        print('Checked', name, record['best']['path'], record['sha256'], flush=True)
+        print('Checked', name, record['best']['path'], flush=True)
     require(len({r['final_run_id'] for r in records.values()}) == len(records), 'Duplicate training run')
     rule = dict(split='target_test', labels='independent only', ignore=255, undefined='null, omit in mean',
                 merge='whole / FP32 main logits / coverage mean / argmax', selection='strict source_val tile mIoU',
@@ -202,7 +203,7 @@ def lock_runs(root, matrix, args):
     write_text(root/'protocol.md', describe(data))
     write_json(lock, data)
     write_json(root/'protocol.sha256.json', dict(sha256=ck.file_digest(lock)))
-    print('Locked', lock, data['protocol_id'])
+    print('Locked', lock)
 
 
 def describe(lock):
@@ -242,9 +243,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     seeds = [s for group in args.seed for s in group] if args.seed else [2026]
     require(len(set(seeds)) == len(seeds), 'Duplicate seed')
-    scope = '' if args.group == 'all' else args.group+'/'
-    args.protocol_dir = args.protocol_dir or EXPERIMENTS+'/baselines/'+scope+'seed_'+'_'.join(map(str, seeds))
+    args.protocol_dir = args.protocol_dir or batch_dir(args.group, seeds).as_posix()
     action = 'plan' if args.plan else args.action
+    require(not (args.plots or args.export_val_history) or action in ('diagnose', 'plan'), 'Diagnostic options only')
     require(not args.write_run_map or action == 'plan' and not args.plan and not args.run_map,
             'Use plan --write-run-map FILE explicitly, without --plan or --run-map')
     require(not args.export_patches or action in ('test', 'plan'), 'Patch export is a test option')
@@ -282,7 +283,7 @@ def main(argv=None):
             require(not mounts.intersection((run, *run.parents)), f'Run overlaps data: {run}')
         root.mkdir(parents=True, exist_ok=True)
         if action == 'diagnose':
-            return diagnose(root, matrix)
+            return diagnose(root, matrix, plots=args.plots, export_val_history=args.export_val_history)
         require(not (root/'protocol.lock.json').exists(), 'Protocol already locked')
         if action == 'train':
             return training(root, matrix)

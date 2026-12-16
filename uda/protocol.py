@@ -1,13 +1,14 @@
 """Shared, standard-library UDA identity, manifest and result contracts."""
 
 import csv
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 
 from uda import checkpoint as ck
-from uda.config import PROJECT, MODES, list_configs, plan, require
+from uda.config import EXPERIMENTS, PROJECT, MODES, list_configs, plan, require
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
 
@@ -82,9 +83,24 @@ def key(task, mode, seed):
     return f'{task}/{mode}/seed_{seed}'
 
 
-def result_dir(root, info, split='target_test'):
-    rel = f"evaluations/{info['group']}/{info['name_dataset']}/{info['mode']}/seed_{info['seed']}/{split}"
-    return Path(root) / rel
+def batch_dir(group, seeds):
+    return Path(EXPERIMENTS)/'results'/group/('seed_'+'_'.join(map(str, seeds)))
+
+
+def fresh_dir(root, name):
+    path = child(root, name)
+    if path.exists():
+        path = child(root, name+'_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+    return path
+
+
+def result_dir(root, info, split='target_test', matrix=None, replay_id=None):
+    direction, mode, seed = info['name_dataset'], info['mode'], info['seed']
+    if split == 'source_val':
+        return Path(root)/direction/(mode+'_'+(replay_id or '<run_id>'))
+    if matrix is not None and 'result_layout' not in matrix:
+        return Path(root)/'evaluations'/info['group']/direction/mode/f'seed_{seed}'/split
+    return Path(root)/direction/f'{mode}_seed_{seed}'
 
 
 def best_path(root, ref):
@@ -219,7 +235,7 @@ def check_ema_best(name, run):
             and total == d['target_updates'] and d.get('effective_ema') is True
             and d.get('best_effective_ema') is True and d.get('best_ema_reason') == 'contributed_by_best'
             and proof.get('student_sha256') == run['sha256'] and re.fullmatch('[0-9a-f]{64}', run['sha256'])
-            and proof.get('events_sha256') == owner['evidence'].get('logs/events.jsonl')
+            and proof.get('events_sha256') == owner['evidence'].get(owner.get('events_path', 'logs/events.jsonl'))
             and re.fullmatch('[0-9a-f]{64}', proof.get('events_sha256') or '')
             and (not idx or step > owner['parent']['iter'])
             and (idx+1 == len(chain) or step <= chain[idx+1]['parent']['iter']), why)

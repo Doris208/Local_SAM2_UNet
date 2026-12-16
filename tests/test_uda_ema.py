@@ -12,10 +12,17 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_uda_config import EXPECTED, filename
+from uda.extensions import feature_levels, filter_pixels
 from uda import checkpoint as ck, ema
 from uda.config import PROJECT
 from uda.runner import Session, run_updates, source_stream
 from uda.train_config import parser, resolve, check_shared_source, EMA_RECIPE
+
+
+try:
+    import torch
+except ImportError:
+    torch = None
 
 
 def config(*extra):
@@ -45,7 +52,7 @@ class Plans(unittest.TestCase):
                 self.assertEqual((cfg['task_id'], cfg['name_dataset'], cfg['source']['domain'], cfg['source']['view'],
                                   cfg['target']['domain'], cfg['target']['view'], cfg['target']['active']),
                                  (key, direction, source, sv, dest, tv, mode == 'ema'))
-                self.assertTrue(cfg['work_dir'].endswith(f'/{direction}/{direction}_sam2_unet_{mode}/seed_2026'))
+                self.assertTrue(cfg['work_dir'].endswith(f'/work_dirs/{direction}/{direction}_sam2_unet_{mode}'))
                 paths.add(cfg['work_dir'])
                 task = resolve(parser().parse_args(args))[0]
                 factory = Mock()
@@ -375,3 +382,37 @@ class ObjectiveTests(unittest.TestCase):
         self.assertEqual(event['warnings'], ['concentrated'])
         self.assertEqual((event['window']['coverage'], event['window']['loss_total']), (.2, 2.25))
         self.assertEqual(session.target_window, ema.empty_stats())
+
+
+class CallbackTests(unittest.TestCase):
+    def test_disabled(self):
+        levels = tuple(object() for _ in range(4))
+        self.assertIs(feature_levels(levels), levels)
+        self.assertIs(filter_pixels(None, None, None, levels), levels)
+
+    @unittest.skipIf(torch is None, 'Tensor-only extension contract')
+    def test_levels(self):
+        levels = tuple(torch.ones(1, 1, 1, 1, requires_grad=True) for _ in range(4))
+        self.assertIs(feature_levels(levels, lambda x, ctx: x, training=True), levels)
+        with self.assertRaises(ValueError):
+            feature_levels(levels, lambda x, ctx: tuple(v.detach() for v in x))
+        with self.assertRaises(ValueError):
+            feature_levels(levels, lambda x, ctx: x[:-1])
+
+    @unittest.skipIf(torch is None, 'Tensor-only extension contract')
+    def test_keep_before_ignore(self):
+        confidence = torch.tensor([[[.75, .74, .99, .90]]])
+        classes = torch.tensor([[[0, 1, 2, 4]]])
+        valid = torch.tensor([[[True, True, False, True]]])
+        kwargs = (confidence, classes, valid, .75)
+        initial = ema.select_pixels(*kwargs)
+        self.assertEqual(initial[1].flatten().tolist(), [0, 255, 255, 4])
+        def observe(c, y, mask, keep, counts):
+            self.assertEqual(y.flatten().tolist(), [0, 1, 2, 4])
+            self.assertEqual(counts, dict(n_valid=3, n_keep=2))
+            return keep
+        self.assertTrue(torch.equal(initial[1], ema.select_pixels(*kwargs, mask_hook=observe)[1]))
+        _, ids = ema.select_pixels(*kwargs, mask_hook=lambda *args: torch.ones_like(valid))
+        self.assertEqual(ids.flatten().tolist(), [0, 1, 255, 4])
+        with self.assertRaises(ValueError):
+            ema.select_pixels(*kwargs, mask_hook=lambda *args: classes)

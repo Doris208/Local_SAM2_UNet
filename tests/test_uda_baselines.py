@@ -11,7 +11,7 @@ from unittest.mock import patch
 from test_uda_baselines_admission import matrix, records
 from uda import baselines as b, checkpoint as ck, diagnostics as d, ema, reports
 from uda.config import CLASSES
-from uda.protocol import check_matrix, decode, load_lock
+from uda.protocol import check_matrix, decode, fresh_dir, load_lock, result_dir
 from utils.logging_utils import write_json
 
 
@@ -28,6 +28,20 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual((m['train_count'], m['evaluation_count'], m['pairs']), counts)
             self.assertEqual(len(set(m['result_paths'].values())), counts[1])
             check_matrix(registry(m))
+
+    def test_layout_is_explicit_and_existing_results_are_preserved(self):
+        m = matrix()
+        cfg = m['training']['A3/ema/seed_2026']['settings']
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            old = result_dir(root, cfg, matrix={})
+            self.assertEqual(old.relative_to(root).parts, ('evaluations', 'isprs', cfg['name_dataset'],
+                                                          'ema', 'seed_2026', 'target_test'))
+            self.assertEqual(result_dir(root, cfg, matrix=m), root/cfg['name_dataset']/'ema_seed_2026')
+            for folder in ('summary', 'diagnostics'):
+                first = fresh_dir(root, folder)
+                first.mkdir()
+                self.assertTrue(fresh_dir(root, folder).name.startswith(folder+'_'))
 
     def test_reuse_only_as_registered(self):
         data = registry(matrix())
@@ -116,7 +130,7 @@ class LogTests(unittest.TestCase):
                     dict(event='source_train', run_id='p', iter=4)],
                     second/'logs/events.jsonl': [dict(p, event='resume', parent=parent, run_id='child',
                                                        inherited_best=p['best'])]}
-            with patch.object(d, 'read', side_effect=files.__getitem__), patch.object(d, 'log_rows', side_effect=logs.__getitem__), \
+            with patch.object(d, 'read', side_effect=files.__getitem__), patch.object(d, 'log_rows', side_effect=lambda path, until: logs[path]), \
                     patch.object(ck, 'file_digest', return_value='text'):
                 self.assertEqual([r['event'] for r in d.history(second)[0]], ['start', 'checkpoint', 'resume'])
                 parent['run_id'] = 'different'

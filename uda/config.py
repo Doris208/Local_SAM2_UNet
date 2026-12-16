@@ -125,7 +125,8 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None):
     require(bool(root), 'Empty datasets root')
     mount = PureWindowsPath(root) if PureWindowsPath(root).drive else PurePosixPath(root)
     result = {k: task[k] for k in ('task_id', 'config', 'name_dataset', 'name', 'group')}
-    work = PurePosixPath(EXPERIMENTS) / task['name_dataset'] / (task['name'] + '_' + mode) / f'seed_{seed}'
+    suffix = '' if seed == 2026 else f'_seed_{seed}'
+    work = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset'] / (task['name'] + '_' + mode + suffix)
     result.update(mode=mode, seed=seed, datasets_root=mount.as_posix(), work_dir=work.as_posix(),
                   classes=CLASSES[task['group']])
     for role, selected in task['data']['train'].items():

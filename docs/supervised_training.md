@@ -1,6 +1,29 @@
 # SAM2-UNet 全监督多类别训练
 
-`train.py` 读取实验、模型和数据集 JSON，构建 Train、Val Dataset 与 PyTorch DataLoader，再以有效数据配置中的 `num_classes` 构建 SAM2-UNet。Vaihingen 默认使用五类监督，Train、Val、Test 在加载原始索引 GT 时将 Clutter 从 `5` 映射为 `255`。三个预测头各输出五个通道。[数据加载接口](rs_dataset_loader.md) · [模型接口](sam2unet_multiclass_model.md)
+`train.py` 读取实验、模型和数据集 JSON，构建 Train、Val Dataset 与 PyTorch DataLoader，再以有效数据配置中的 `num_classes` 构建 SAM2-UNet。Vaihingen 默认使用五类监督，Train、Val、Test 在加载原始索引 GT 时将 Clutter 从 `5` 映射为 `255`。三个预测头各输出五个通道。[数据加载接口](rs_domain_protocol.md) · [模型接口](#模型接口)
+
+## 模型接口
+
+SAM2-UNet 使用 SAM2 Hiera Large 提取四级特征。每个 Hiera Block 前的 Adapter 由 `prompt_learn` 学习特征残差，四个 RFB 统一解码侧的通道数，U-shaped Decoder 通过 `up1`、`up2` 和 `up3` 逐级融合跳跃连接。`up4` 保留注册、权重键和优化器顺序，forward 不调用。模型输入为影像张量，可直接用于无人工提示的分割。[原版 SAM2-UNet](https://github.com/WZH0120/SAM2-UNet)
+
+### 权重和参数
+
+`SAM2UNet(checkpoint_path=None, num_classes=1)` 保留旧的第一个位置参数。指定的 `checkpoint_path` 由 `build_sam2` 按原有流程严格加载，使用 `sam2_hiera_l.yaml` 和原版 SAM2 Hiera Large 预训练文件 `sam2_hiera_large.pt`。构建后保留 Hiera trunk 并先冻结其原始参数，再包装 Adapter，使新增的 `prompt_learn` 可训练。RFB、Decoder 和三个预测头按各自模块定义初始化并参与微调。反向梯度可以穿过原始冻结 Block 传给 Adapter。
+
+原始 SAM2 预训练权重用于初始化 Hiera。默认 Vaihingen 模型的 `head`、`side1` 和 `side2` 各输出五个通道。加载项目多类别 Checkpoint 时，用历史有效配置中的 `num_classes` 构建对应模型并使用 `strict=True`。
+
+### 输入、输出与下游接口
+
+| 接口 | 约定 |
+| --- | --- |
+| 输入 | 浮点 `[B, 3, H, W]`。Vaihingen 通道依次为 NIR、Red、Green，由调用方完成预处理 |
+| 类别数 | 正整数 `num_classes`。旧调用默认 `1`，多类别调用显式传入数据集配置中的类别数 |
+| 输出顺序 | `(out, out1, out2)` 对应主头、`side1`、`side2` |
+| 输出张量 | 三个 `[B, C, H, W]` 原始浮点 logits，双线性插值到输入尺寸，`align_corners=False` |
+
+现有 Hiera Large 的位置编码要求 `ceil(H/4)` 和 `ceil(W/4)` 都是 8 的倍数。352、512 和 1024 均满足，两轴可分别选取有效尺寸。
+
+监督目标为 `torch.long [B,H,W]`，三头 CE 忽略 255。远端可选 [UDA 短跑](uda_training.md#远端短跑) 在首个成功步检查原 Hiera 冻结与 eval、Adapter 训练状态、三个预测头和解码路径的梯度。
 
 ## 配置与训练
 
@@ -21,7 +44,7 @@
 
 203 张训练 Patch 每轮组成 51 个 Batch，200 轮共计划 10,200 个 Batch。启动日志与 `run_config.json` 记录 `runner.max_epochs`、`steps_per_epoch` 及按两者乘积计算的 `planned_train_batches`。实际进度与更新次数分别由 `global_iter`、`optimizer_updates` 及跳步字段记录。对比组与消融组按各自数据集的实际 Batch 数统一预算。
 
-Train 按配置执行标签映射、随机缩放、必要补边、SmartCrop、翻转、整数倍旋转、影像亮度与对比度扰动、归一化，输出固定 512×512 张量。正式新 Baseline 从原始 Hiera Large 预训练权重初始化，以 Val mIoU 选 Best，再做独立 Test。[在线增强及坐标说明](rs_dataset_loader.md)
+Train 按配置执行标签映射、随机缩放、必要补边、SmartCrop、翻转、整数倍旋转、影像亮度与对比度扰动、归一化，输出固定 512×512 张量。正式新 Baseline 从原始 Hiera Large 预训练权重初始化，以 Val mIoU 选 Best，再做独立 Test。[在线增强及坐标说明](rs_domain_protocol.md)
 
 每个分支以 FP32 对有效像元的 CE 求和，使用有效像元数做分母，整轮沿用同一归约。全 ignore Batch 跳过前向和优化器更新。有限 Loss 的 FP16 溢出 Batch 计入像元 Loss 和 crop 指标，并单独计入跳步。整轮无更新时退出。余弦调度在每次成功训练的 Epoch 后更新一次。硬件和 PyTorch 版本的变化可能改变浮点结果。
 

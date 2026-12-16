@@ -1,37 +1,115 @@
-# 03-A　Potsdam、NGMSeg 数据准备与域协议
+# 遥感数据与八方向协议
 
-Vaihingen 使用已验收的 IRRG 成品，只读。新数据仅在远端处理。工具不下载数据，不准备第三个数据集，也不启动训练。每个域每次只选择一种三通道 uint8 影像，IRRG 为 NIR、Red、Green，RGB 为 Red、Green、Blue。TIFF 的 RGB 存储模式不指定光谱含义。基础实验不拼接视图，不使用 DSM 和植被指数作为输入。
+默认复用已验收成品。训练和评价在 Linux GPU 环境运行，数据根为 `/root/shared-nvme/datasets`。数据视图和方向由配置选择，禁止根据文件夹名改变标签语义。
 
-## 远端顺序
+## 方向配置和命令
+
+遵循 [PSSAL-DA 的配置布局](https://github.com/Doris208/PSSAL-DA/tree/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda)。文件名为 `<源域><大写光谱>2<目标域><大写光谱>_sam2_unet.py`。数字 2 表示从左向右迁移。`goji26` 对应 ZN_26，`goji30` 对应 HN_30。编号只用于论文和日志。每个文件单独定义 `task_id`、`name`、`name_dataset` 和 `data.train.source/target`。
+
+| 编号 | 源域 | 目标域 | 方向文件 |
+|---|---|---|---|
+| A1 | vaihingen IRRG | potsdam IRRG | [vaihingenIRRG2potsdamIRRG_sam2_unet.py](../configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py) |
+| A2 | potsdam IRRG | vaihingen IRRG | [potsdamIRRG2vaihingenIRRG_sam2_unet.py](../configs/sam2_unet/potsdamIRRG2vaihingenIRRG_sam2_unet.py) |
+| A3 | vaihingen IRRG | potsdam RGB | [vaihingenIRRG2potsdamRGB_sam2_unet.py](../configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py) |
+| A4 | potsdam RGB | vaihingen IRRG | [potsdamRGB2vaihingenIRRG_sam2_unet.py](../configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py) |
+| C1 | HN_30 IRRG | ZN_26 IRRG | [goji30IRRG2goji26IRRG_sam2_unet.py](../configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py) |
+| C2 | ZN_26 IRRG | HN_30 IRRG | [goji26IRRG2goji30IRRG_sam2_unet.py](../configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py) |
+| C3 | ZN_26 IRRG | HN_30 RGB | [goji26IRRG2goji30RGB_sam2_unet.py](../configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py) |
+| C4 | ZN_26 RGB | HN_30 RGB | [goji26RGB2goji30RGB_sam2_unet.py](../configs/sam2_unet/goji26RGB2goji30RGB_sam2_unet.py) |
+
+`_base_` 只引用同组的 [uda_isprs.py](../configs/_base_/datasets/uda_isprs.py) 或 [uda_goji.py](../configs/_base_/datasets/uda_goji.py)。支持一层 Python 字面量赋值，禁止执行自定义代码。相对配置路径按工程根定位，基文件相对方向文件解析。单项检查只解析指定方向。分组计划见[跨域训练](uda_training.md)。
 
 ```bash
-conda activate doris
-cd /root/projects/Local_SAM2_UNet
-ROOT=/root/shared-nvme/datasets
-# 如果实际挂载在另一处，只把上一行改为 ROOT=/shared-nvme/datasets
-python tools/prepare_rs_datasets.py --datasets-root "$ROOT" --dataset all --inspect-only
+python tools/inspect_uda.py --list
+python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
+# 远端需要检查真实取批时，把 --plan 换为 --batches 2 --num-workers 0 --device cuda
 ```
 
-预检默认只读，打印解析后的绝对路径、磁盘余量和估算。它完整读取三个 ZIP 并检查 CRC、图幅、共用波段和原色分布。NGMSeg 遍历原 Train、Val 全部受控模态，校验源清单、窗口覆盖、标签与已有彩色 GT。原 Test 仅盘点。预检不写成品，不做落盘解压，耗时取决于数据量。检查所有 FAILED 和 REVIEW 信息后再逐条执行。
+## 访问范围
 
-```bash
-python tools/prepare_rs_datasets.py --datasets-root "$ROOT" --dataset potsdam --prepare
-python tools/prepare_rs_datasets.py --datasets-root "$ROOT" --dataset ngmseg --prepare
-python tools/prepare_rs_datasets.py --datasets-root "$ROOT" --dataset all --verify-only
-python tools/verify_rs_dataloader.py --dataset-config configs/datasets/vaihingen.json --data-root "$ROOT/vaihingen/processed" --split all --check-train-images
-```
+数据挂载默认为 `/root/shared-nvme/datasets`。显式 `--datasets-root` 或 Python 参数 `datasets_root` 同时覆盖两侧，优先于基文件和成品 JSON 的部署根。可改为 `/shared-nvme/datasets`，不混用挂载。相对成品路径如下。
 
-所有步骤均使用同一个 ROOT 和相同的来源参数。默认 GT 为 `potsdam/5_Labels_all_noBoundary.zip`，可用 `--potsdam-label-zip` 指定绝对路径或相对 `$ROOT/potsdam` 的路径。默认文件缺失时列候选，不自动改选。NGMSeg 默认逐区域判断。证据不足时人工确认后在相关命令加 `--ngmseg-label-encoding raw` 或 `--ngmseg-label-encoding reduced`。区域编码不同时可用 `26=raw,30=reduced` 或 `26=reduced,30=raw`。显式选项仍须通过 ID 范围与彩色 GT 检查。缺失模态、坐标不可恢复、空洞、重叠不一致或未知编码时保留现场，依据报错核对输入。
+| 域 | 成品根 | 源配置 | 作为目标时的唯一索引来源 |
+|---|---|---|---|
+| vaihingen | `vaihingen/processed` | 工程内 `configs/datasets/vaihingen.json` | 从 `img_dir/train` 文件名和影像头在内存派生 |
+| potsdam | `potsdam/processed` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
+| ZN_26 | `mydataset/processed/26` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
+| HN_30 | `mydataset/processed/30` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
 
-一个数据集一处同文件系统暂存，全部检查成功才发布。Potsdam 和 NGMSeg 互相独立，26 与 30 作为一个整体发布。已有 processed（包括空目录）一律拒绝替换。只读复验需要保留源数据，逐文件重新对照原窗或源文件哈希，并重建预期清单与统计进行比较。只有完全相同的影像像元才报告 SHA-256 重复线索，常量标签相同不作为泄漏证据。REVIEW 需要人工判断，工具不据此删样本。
+- IRRG 为 NIR、Red、Green，目录为 `img_dir`。RGB 为 Red、Green、Blue，目录为 `rgb_dir`。保持原始存储顺序。Vaihingen 仅 IRRG。
+- ISPRS 五类依次为 impervious_surface、building、low_vegetation、tree、car。NGMSeg 五类依次为 goji、vegetation、building、water、road。各组独立，源监督 ID 为 0–4 或 255。源标签映射和尺寸来自选定配置。NGMSeg 使用成品确认的 raw 或 reduced 编码。
+- 源端只构建 Train 和 Val。读取所选影像目录与 `ann_dir` 下的 train、val，使用 `metadata/patch_metadata.csv` 和 `metadata/split_manifest.json`。沿用 02H 监督变换。源 Val 原生大小，按 Tile 和 stem 排序，batch 为 1。
+- `source_only` 只保留目标名称和静态路径信息，不访问目标目录。`ema` 的目标只读上表中的清单来源及选中 Train 影像。不会访问标签、统计、监督配置、其他视图、指数、Val、Test 或原始资料。目标缺清单就报错。旧监督 Dataset 的 Train 标签要求保留。
+- 每次目标取样解码一次。ISPRS 共享均匀随机 512×512 裁剪，NGMSeg 使用清单原生尺寸。尺寸须满足 Hiera 的 `ceil(H/4)` 和 `ceil(W/4)` 均可被 8 整除。裁剪超过影像范围时只在右下填充，归一化后的填充值为零。真实像元包括黑色均有效，只有填充区为 False。
+- `weak` 保持几何结果，`strong` 在归一化前以 0.25 概率对三通道共用一个对比度和亮度。两者幅度均为 0.1。未触发时 strong 复制 weak。两路各除以 255，再以均值 [0.485, 0.456, 0.406] 和标准差 [0.229, 0.224, 0.225] 归一化一次。EMA 教师使用 weak，学生使用 strong。几何掩膜与教师置信度共同筛选像元，类别 0 有效。
 
-## 物理成品与数据视图
+### 批次与恢复
 
-| 成品根目录（相对 ROOT） | 域 | 影像配置（相对成品根） |
+`uda.data.build_train_stream` 返回独立采样的训练流和 `source_val_loader`。由训练器负责恢复学生、教师、优化器和随机状态。
+
+| 字段 | 批次内容 |
+|---|---|
+| `source.image` 和 `source.label` | float32 [Bs,3,Hs,Ws] 和 int64 [Bs,Hs,Ws] |
+| `source.meta` | 监督 Dataset 原字段，包括 stem、ignore_pixels、tile_id、tile_shape、window |
+| `target` | 仅源模式为 None，双域模式为以下三个张量及 meta |
+| `target.weak` 和 `target.strong` | 两个 float32 [Bt,3,Ht,Wt] |
+| `target.valid_mask` | bool [Bt,Ht,Wt] |
+| `target.meta` | dataset、domain、view、sample_id、tile_id、source_window、crop_bbox、pad_bottom_right 和光度参数 |
+
+两侧分别组批，保留尾批。每次调用各取一批，用尽的一侧独立换轮。排列由角色、种子、轮次决定，按排列位置派生样本随机种子。源 Val 使用独立生成器。worker 返回 CPU 张量，调用端可启用 `pin_memory=True` 并在主进程执行 `.to(device, non_blocking=True)`。
+
+`state_dict()` 返回 identity、delivered 和各角色下一批的 epoch、batch。只记录已交付批数，预取不会提前推进。源身份保留标签映射、输入策略、空间记录哈希、种子、批量和 worker 数。A1/A3、C2/C3 在其余参数相同时分别共享源身份。双域另含排序后的目标纯影像记录哈希与增强策略。完整状态还校验方向与模式，不能把仅源状态直接恢复成双域状态。迁移挂载目录不改变数据身份。
+
+## Vaihingen
+
+本实验使用 33 幅分辨率为 9 cm 的 TOP 正射影像及同一 area 的 33 份 COMPLETE GT。影像 ZIP 的 `top/` 包含 33 幅 IRRG TIFF，`dsm/` 包含 33 幅高程 TIFF，`gts_for_participants/` 包含 16 份参赛标签。COMPLETE GT ZIP 的 33 份 TIFF 位于根目录，覆盖全部 TOP 影像。两份 ZIP 中重合的 16 份标签逐像元一致，统一使用 COMPLETE ZIP 作为标签来源。转换保留原始边界，不做腐蚀。
+
+原始影像的三个 uint8 通道依次为 NIR、Red、Green。影像 TIFF 沿用此顺序及原像元值。`ann_dir/` 的单通道 uint8 TIFF 保存类别索引，供训练、验证与定量评价使用。Dataset 直接读取这些整数值，保持 `reduce_zero_label=false`。`ann_dir_rgb/` 的三通道 uint8 TIFF 用于 Input / GT / Prediction 对比和论文展示，与索引 GT 保持相同尺寸、文件名、裁剪坐标和类别语义。
+
+| ID | 类别 | 官方 RGB |
 | --- | --- | --- |
-| `potsdam/processed` | Potsdam | `metadata/irrg.json`、`metadata/rgb.json` |
-| `mydataset/processed/26` | ZN_26 | `metadata/irrg.json`、`metadata/rgb.json` |
-| `mydataset/processed/30` | HN_30 | `metadata/irrg.json`、`metadata/rgb.json` |
+| 0 | impervious_surface | (255, 255, 255) |
+| 1 | building | (0, 0, 255) |
+| 2 | low_vegetation | (0, 255, 255) |
+| 3 | tree | (0, 255, 0) |
+| 4 | car | (255, 255, 0) |
+| 5 | clutter | (255, 0, 0) |
+| 255 | ignore | (0, 0, 0) |
+
+RGB 转换逐色精确匹配，遇到未知颜色会报告 area、RGB 和像元数并终止。离线准备使用 `source_labels` 的官方六类编码，保留 Clutter、原有 ignore 和离线统计。默认五类实验由 Dataset 在线把 Clutter 映射到 `255`，所有输入像元仍参与图像特征提取。[PSSAL-DA 转换脚本](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_datasets/vaihingen.py) · [PSSAL-DA ISPRS 数据集](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/isprs.py) · [PSSAL-DA 标签加载](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/pipelines/loading.py)
+
+原始彩色 GT 使用 `source_labels.palette`，五类预测使用目标 `palette`。有效类别 `0–4` 在两套调色板中的颜色一致。验证脚本用源调色板逐像元核对原始 RGB GT，监督预览以黑色标记映射后的 ignore。[PSSAL-DA Goji 彩色标签转换](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_goji_labels_to_rgb.py)
+
+| 集合 | Area ID | Tile 数 | Patch 数 |
+| --- | --- | ---: | ---: |
+| Train | 1, 2, 3, 5, 6, 7, 10, 11, 12, 13, 14, 16, 17, 26, 27, 28, 30, 31, 33, 34 | 20 | 203 |
+| Val | 4, 15, 21, 22, 23, 29, 38 | 7 | 75 |
+| Test | 8, 20, 24, 32, 35, 37 | 6 | 57 |
+
+窗口为 1024×1024，常规步长为 768，常规相邻窗口重叠 256 像素。最后一行与最后一列对齐原图边缘，重叠可大于 256。影像与标签共用窗口，无离线缩放、归一化、拉伸或插值。原图任一边短于窗口尺寸时终止。`row` 和 `col` 从 0 开始，坐标 `(x1, y1, x2, y2)` 使用左闭右开区间，`x` 对应列，`y` 对应行。影像与标签由共同的 stem 配对，Vaihingen 的两侧文件均采用 `.tif`，如 `area1_0_0_1024_1024.tif`。
+
+`preserve_source_format` 策略按影像与标签各自的来源后缀保存切片，支持 `.tif`、`.tiff` 和 `.png`。RGB GT 沿用索引 GT 的格式，TIFF 使用 Pillow 无压缩保存。本项目输出的是普通 TIFF，空间拼接依据源 tile 与窗口坐标，GeoTIFF 空间参考需在拼接阶段根据原图处理。TIFF 读写参考 PSSAL-DA 的 Goji 转换器。[PSSAL-DA Goji 转换脚本](https://github.com/Doris208/PSSAL-DA/blob/main/tools/convert_datasets/goji.py)
+
+`datasets.build_dataset` 按配置构建原生 PyTorch Dataset。当前用真实 Vaihingen 数据验证了三通道 `uint8` IRRG 和单通道 `uint8` 索引 TIFF。加载器可配置 `.tif`、`.tiff` 或 `.png`，影像与标签各自指定后缀并按 stem 配对。数据路径、类别信息、同步变换与张量组织参考 PSSAL-DA，以 Pillow、NumPy 和 PyTorch 实现。[Dataset](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/custom.py) · [ISPRS 类别](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/isprs.py) · [同步变换](https://github.com/Doris208/PSSAL-DA/blob/main/mmseg/datasets/pipelines/transforms.py)
+
+### Vaihingen 变换与张量
+
+| Split | 在线处理 | 单样本 Image | 单样本 Label |
+| --- | --- | --- | --- |
+| Train | 离散随机缩放、必要补边、512×512 SmartCrop、翻转、旋转及亮度与对比度扰动 | `[3,512,512]` | `[512,512]` |
+| Val、Test | 原尺寸、确定性加载 | `[3,1024,1024]` | `[1024,1024]` |
+
+Image 保持 NIR、Red、Green 顺序，按配置将像元除以 255，再使用 ImageNet mean/std 归一化，返回 CPU `torch.float32`。默认 DataLoader 将 Image 组批为 BCHW，将 `torch.int64` Label 组批为 BHW。Val、Test 支持 `with_labels=False`，此时返回 `image` 和 `meta`，无需索引 GT 或 RGB GT 目录。
+
+默认 Train 先校验并映射标签，再等概率选择 `0.75、1.0、1.25、1.5` 倍缩放。影像使用双线性，GT 使用最近邻。补边位于下方及右侧，影像以归一化均值对应的原始像元值填充，GT 以 `ignore_index` 填充。
+
+SmartCrop 在同一 Patch 上检查至多 10 个窗口，优先接受至少有两类有效像元且最大类别占比不超过 `0.75` 的窗口。其余情况采用最后一个含有效像元的窗口。所有候选均为 ignore 时保留最后一个窗口，训练按现有逻辑跳过全 ignore Batch。
+
+水平和垂直翻转各以 `0.5` 的概率执行。旋转以 `0.25` 的概率触发，在 `90°、180°、270°` 中等概率选择，要求输出为方形。光度增强以 `0.25` 的概率触发，三个波段共用同一组 `a∈[0.9,1.1]` 和 `b∈[-0.1,0.1]`。计算 `a×I+255×b` 后裁剪并舍入为 uint8，再归一化。Val、Test 采用原生 Patch。
+
+Vaihingen 从 `patch_metadata.csv` 读取文件名、tile ID、尺寸及坐标，并与 `split_manifest.json` 和固定 area 分组交叉校验。`window`、`tile_shape`、`patch_shape` 保留原始物理坐标和尺寸，`input_shape` 记录模型输入。`crop_bbox` 和 `window` 均用左闭右开的 `[x1,y1,x2,y2]`。开启在线缩放时，`crop_bbox` 位于缩放并补边后的 Patch 坐标系。`meta.augmentation` 记录坐标系、实际尺度、缩放后 H/W、下方及右侧补边量、逆时针旋转角度和光度系数。翻转状态沿用 `horizontal_flip` 与 `vertical_flip`。
+
+## Potsdam 和 NGMSeg 成品
 
 [基础配置](../configs/datasets/)经 [view_config](../datasets/rs_views.py) 展开成六份可直接传入 `build_dataset` 的配置，包含实际数据根、通道、标签协议、归一化和原生尺寸。NGMSeg 必须使用已解析的配置。通用读取示例为 `build_dataset(config_path, split="val", with_labels=True)`。
 
@@ -42,11 +120,9 @@ python tools/verify_rs_dataloader.py --dataset-config configs/datasets/vaihingen
 - `dataset_summary.json` 记录物理与监督协议、划分计数、清单哈希和核查提示。各 split 的 patch_valid_pixels 包含重叠，tile_valid_pixels 按恢复范围去重。`class_statistics.csv` 同时提供物理 ID、监督 ID 和两种计数。少量原窗对照位于 `metadata/previews/`。
 - `train_images_irrg.jsonl` 和 `train_images_rgb.jsonl` 仅由各自 Train 影像文件名与头信息生成，不含 GT 路径、统计或筛选条件。Vaihingen 调用 `datasets.rs_views.train_images(config, root)` 在内存派生，不写其目录。该接口仅提供清单。现有监督 Dataset 仍拒绝 `train + with_labels=False`。
 
-准备与独立复验均覆盖每个物理样本。另对每视图、每 split 的首、中、末样本执行 CPU 逐像元参考复核，并用真实 DataLoader 检查一批 `[B,3,H,W]` 和 `[B,H,W]`。所有 Test 都检查真实 GT。需要单独定位一个视图时，可运行 `python tools/verify_rs_dataloader.py --dataset-config "$ROOT/mydataset/processed/26/metadata/rgb.json" --split all`。
-
 ## Potsdam
 
-从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。共用 R、G 波段分别统计逐像元绝对误差均值、最大值和变化数。任一均值超过 5 个灰度级即暂停检查。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 [Vaihingen](vaihingen_data_protocol.md) 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗，三集合应为 1472、512、448，共 2432 个样本。双影像与两种标签仅像素约 23.75 GiB，另需元数据和暂存余量。监督 Train 保留 02H 的 512 裁剪，Val/Test 为 Whole 原窗。
+从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。共用 R、G 波段分别统计逐像元绝对误差均值、最大值和变化数。任一均值超过 5 个灰度级即暂停检查。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 Vaihingen 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗。按既定协议在分配后整幅排除 6_7、4_12，RGB、IRRG 和 GT 同步排除，其他图幅不重新分配。实际计数以已发布清单为准。监督 Train 保留 02H 的 512 裁剪，Val/Test 为 Whole 原窗。
 
 两城市按完整 GT 处理。Potsdam 的 COMPLETE 源自用户确认，程序单独记录真实文件名、成员、黑色像元、颜色直方图和回读结果。白、蓝、青、绿、黄、红、黑依次是 0–5、255。红色 Clutter 保存在物理 GT，只在读取时把 5 映射到 255。五个有效类别为不透水面、建筑、低矮植被、树、汽车。不做形态学处理或重采样。边界筛查统计每个窗口中宽 1–12 像元、两端为不同类别的水平黑色间隙，达到 100 处列出窗口供复核。该提示不能鉴定 GT 版本。预览并排保存 RGB 影像与原窗 GT，保留黑色不变。
 
@@ -60,23 +136,18 @@ IRRG、RGB、索引 GT、ndvi_dir、ndre_dir、cire_dir 六模态必须齐全。
 
 以文件名原始窗口和已有清单校验真实宽高，不改尺寸、配准或重算指数。没有可靠原图尺寸时记录覆盖矩形推断及偏移；source_x1 等字段保留原坐标，x1 等字段相对该矩形左上角。逐带核查影像和 GT 覆盖及重叠。场景 ID 互斥不能证明地理范围互斥。每域仅有一个独立测试场景，解释结果时需注明局限。
 
-## 后续实验登记
+## 按需检查成品
 
-| 编号 | 源域有标注 Train | 目标域无标注 Train | 用途 |
-| --- | --- | --- | --- |
-| A1 | Vaihingen IRRG | Potsdam IRRG | 同波段主实验 |
-| A2 | Potsdam IRRG | Vaihingen IRRG | 同波段反向 |
-| A3 | Vaihingen IRRG | Potsdam RGB | 相对 A1 改目标视图 |
-| A4 | Potsdam RGB | Vaihingen IRRG | 相对 A2 改源视图 |
-| C1 | HN_30 IRRG | ZN_26 IRRG | 同波段主实验，按新划分重跑 T1 |
-| C2 | ZN_26 IRRG | HN_30 IRRG | 同波段反向 |
-| C3 | ZN_26 IRRG | HN_30 RGB | 相对 C2 改目标视图，新划分 T2 |
-| C4 | ZN_26 RGB | HN_30 RGB | 相对 C3 改源视图，新划分 T3 |
+`tools/prepare_rs_datasets.py --verify-loader` 为独立只读模式，选项放在该标记之后。核对代表样本的原图、索引、RGB 标签和变换，检查 CPU 批次。非 Train 另查无标签批次。`--check-train-images` 比较纯影像清单，`--audit-datasets-root` 需显式指定 `--data-root` 和零 worker，在独立进程限制访问。可选 `--report`、`--preview` 指向成品外新文件。
 
-只有源 Train 使用 GT。目标 Train 仅允许指定影像视图，禁止目标 GT 影响窗口、筛选、类别统计采样、有效掩膜、损失、调参和选权。源 Val mIoU 选权，冻结后才用目标 Val 分析及目标 Test 独立评价。沿用原始场景重叠 logits 平均后 argmax。03-A 未实现双域训练。
+```bash
+python -B tools/prepare_rs_datasets.py --verify-loader --help
+```
+
+已发布成品无需重新生成。另行授权准备数据时，Vaihingen 使用 `tools/prepare_vaihingen.py` 和固定 area 清单。Potsdam 与 NGMSeg 使用 `tools/prepare_rs_datasets.py --datasets-root ROOT`，默认 `--inspect-only`，显式 `--prepare` 在同一文件系统暂存核对后发布，`--verify-only` 从原始输入独立复验。Potsdam 按实际完整标签包传 `--potsdam-label-zip`，各阶段保持 `--potsdam-exclude-tiles 6_7 4_12`。NGMSeg 保持原编码，必要时明确 `--ngmseg-label-encoding`。仅用 `--training-datasets-root` 传入部署挂载前缀，禁止覆盖已有成品。
 
 ## 参考与差异
 
 - [PSSAL-DA 5207da9](https://github.com/Doris208/PSSAL-DA/tree/5207da941d0781b24525f129ee25b9d9b8aa7a94) 的 `tools/convert_datasets/goji.py`、`mmseg/datasets/goji_meta.py`、`goji.py`、`pipelines/loading.py`、`tools/convert_goji_labels_to_rgb.py` 和 `configs/hrda/pssalda_26irrg2_30rgb_ablation_common.py` 用于核对目录、命名、两种编码及颜色。这里独立留出 Test，目标影像清单不读 GT。
 - [SSRS GLGAN](https://github.com/sstary/SSRS/tree/main/GLGAN) 的 `utils.py`、`GLGAN_PIRRG2VIRRG.py`、`GLGAN_PRGB2VIRRG.py`、`GLGAN_VIRRG2PRGB.py` 用于核对颜色和方向。直接读取两个三通道包，不沿用四通道重排、旧划分和边界标签规则。
-- [ISPRS 影像说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/2d-sem-label-potsdam.aspx) 与 [评价说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/semantic-labeling.aspx) 为待核对链接。本次无法读取官网，规格依据 03-A，实际情况以远端检查为准。
+- [ISPRS 影像说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/2d-sem-label-potsdam.aspx) 与 [评价说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/semantic-labeling.aspx) 供查阅。

@@ -3,8 +3,9 @@
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from uda import checkpoint as ck
 from uda.config import list_configs
@@ -52,6 +53,27 @@ def boundary(cfg):
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_best_rotation_waits_for_latest_and_protects_previous(self):
+        cfg = settings('A1')
+        payload = boundary(cfg)
+        calls = []
+        previous, current = object(), object()
+        def write(path, student):
+            calls.append(path.name)
+            self.assertNotIn('optimizer', student)
+            self.assertNotIn('teacher_state_dict', student)
+            return current
+        io = SimpleNamespace(save_checkpoint=Mock(side_effect=OSError('disk full')),
+                             remove_previous_best=Mock())
+        with patch.dict(sys.modules, {'utils.checkpoint': io}), patch.object(ck, 'write_best', side_effect=write):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                ck.publish(Path('run'), payload, True, previous)
+            io.remove_previous_best.assert_not_called()
+            io.save_checkpoint.side_effect = lambda path, data: calls.append(path.name)
+            self.assertIs(ck.publish(Path('fresh'), payload, True, previous), current)
+            io.remove_previous_best.assert_called_once_with(previous)
+            self.assertEqual(calls, ['best_mIoU_iter_2.pth']*2 + ['latest.pth'])
+
     def test_training_identity_vs_resume_identity(self):
         for a, b in [('A1', 'A3'), ('C2', 'C3')]:
             source, resume = identity(settings(a))

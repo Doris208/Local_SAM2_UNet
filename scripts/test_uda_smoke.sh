@@ -14,4 +14,4 @@ for arg in "$@"; do
         --split|--split=*|--manifest|--manifest=*|--run-dir|--run-dir=*) echo "Source Val only" >&2; exit 2 ;;
     esac
 done
-python tools/test.py "$cfg" --run-dir "$run" --split source_val --audit-source --export-patches "$@"
+python tools/test.py "$cfg" --run-dir "$run" --split source_val --audit-source "$@"

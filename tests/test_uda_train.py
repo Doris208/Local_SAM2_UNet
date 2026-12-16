@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
+import csv
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.train import main
-from uda import checkpoint as ck
+from uda import checkpoint as ck, diagnostics, run_io
+from uda.protocol import metrics
+from utils.logging_utils import run_logger, write_json
 from uda.config import PROJECT, list_configs
 from uda.runner import Session, claim_work, optimize, run_updates, source_stream
 from uda.train_config import check_shared_source, parser, resolve
@@ -45,7 +48,7 @@ class Plans(unittest.TestCase):
                               cfg['evaluation']['interval'], cfg['logging']['interval']), (10000, 4, 'bf16', 500, 10))
             self.assertEqual(cfg['evaluation']['save_best'], ck.METRIC)
             self.assertEqual(cfg['loss']['head_weights'], [1., .4, .4])
-            self.assertTrue(cfg['work_dir'].endswith('/' + cfg['name'] + '_source_only/seed_2026'))
+            self.assertTrue(cfg['work_dir'].endswith('/' + cfg['name'] + '_source_only'))
             self.assertNotIn('\\', cfg['work_dir'])
             dirs.add(cfg['work_dir'])
         self.assertEqual(len(dirs), 8)
@@ -239,3 +242,141 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ck.select_best(p, dict(val_tile_mIoU=score, val_tile_valid_pixels=pixels), 'r')
         self.assertEqual(p['best']['score'], .12342)
+
+
+class RunOutputTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.csv = self.root/'val_history.csv'
+
+    def session(self, key='A1', mode='source_only'):
+        s = Session.__new__(Session)
+        s.cfg = config(key, '--mode', mode, '--work-dir', str(self.root))[1]
+        s.run_id, s.work, s.events, s.logger = 'current', self.root, StringIO(), Mock()
+        s.p, s.validations, s.pending_val = ck.initial_progress(mode), [], None
+        return s
+
+    def validate(self, s, step, correct, save=True):
+        s.p.update(iter=step, attempted_batches=step)
+        matrix = [[0]*5 for _ in range(5)]
+        matrix[0][:2] = [correct, 100000000-correct]
+        m = metrics(matrix, s.cfg['classes'], s.cfg['group'], allow_empty=True)
+        val = dict(val_tile_mIoU=m['mIoU'], val_tile_valid_pixels=m['valid_pixels'], val_time_s=.17,
+                   val_patch_loss=.43, val_tiles=1, val_samples=2)
+        improved = ck.select_best(s.p, val, s.run_id)
+        s.event('source_val', **val, metrics=m, improved=improved, best=s.p['best'])
+        if save:
+            s.event('checkpoint', latest=dict(path='latest.pth', iter=step))
+
+    def rows(self):
+        self.assertTrue(self.csv.read_bytes().startswith(b'\xef\xbb\xbf'))
+        with self.csv.open(encoding='utf-8-sig', newline='') as stream:
+            return list(csv.DictReader(stream))
+
+    def test_default_twenty_rounding_ties_missing_classes_and_rebuild(self):
+        s = self.session()
+        for i in range(1, 21):
+            self.validate(s, 500*i, [0, 0, 100, 101][min(i-1, 3)])
+        data = self.rows()
+        self.assertEqual(len(data), 20)
+        self.assertEqual([r['iter'] for r in data if r['is_best'] == '1'], ['500', '1500', '2000'])
+        self.assertEqual(data[-1]['best_iter'], '2000')
+        self.assertEqual(data[0]['IoU_car_pct'], '')
+        self.assertEqual(data[0]['Support_car'], '0')
+        self.assertEqual(float(data[0]['IoU_impervious_surface_pct']), 0.)
+        self.assertEqual(data[0]['target_updates'], '')
+        raw = self.csv.read_bytes()
+        self.csv.write_bytes(b'broken')
+        events = [json.loads(line) for line in s.events.getvalue().splitlines()]
+        run_io.write_history(self.csv, run_io.committed_vals(events+events), s.cfg)
+        self.assertEqual(raw, self.csv.read_bytes())
+
+    def test_off_interval_failure_and_busy_excel(self):
+        s = self.session('C3', 'ema')
+        s.p.update(target_updates=2)
+        self.validate(s, 500, 0)
+        raw = self.csv.read_bytes()
+        with patch.object(Path, 'replace', side_effect=PermissionError('busy')):
+            self.validate(s, 1000, 10)
+        self.assertEqual(self.csv.read_bytes(), raw)
+        s.logger.warning.assert_called_once()
+        self.validate(s, 1001, 11)
+        data = self.rows()
+        self.assertEqual([r['iter'] for r in data], ['500', '1000', '1001'])
+        self.assertEqual(data[1]['target_updates'], '2')
+        self.assertEqual(data[1]['Veg_mIoU_classes'], 'goji|vegetation')
+        self.assertEqual(data[1]['NonVeg_mIoU_pct'], '')
+        self.validate(s, 1002, 12, save=False)
+        self.assertEqual(self.rows(), data)
+        self.assertEqual(len(run_io.committed_vals(map(json.loads, s.events.getvalue().splitlines()))), 3)
+
+    def test_layout_round_trip_and_one_console_line(self):
+        s = self.session('A1', 'ema')
+        cfg = s.cfg
+        source = {k: cfg[k] for k in run_io.SOURCE_FIELDS}
+        identity = dict(source=dict(source, input={'i': 1}), stream=dict(source={'i': 1}, target={'t': 2}),
+                        adaptation=dict(target={'t': 2}, recipe=cfg['ema']))
+        state = dict(run_id=s.run_id, parent=None, task_id='A1', **run_io.new_logs())
+        write_json(self.root/'run_state.json', state)
+        write_json(self.root/'config.json', run_io.snapshot(cfg, identity))
+        console = StringIO()
+        with redirect_stderr(console), run_logger(self.root/state['log']) as s.logger, \
+                (self.root/state['events']).open('x', encoding='utf8') as s.events:
+            s.event('start')
+            s.p.update(iter=2, lr=.0006, next_lr=.0001)
+            s.event('source_train', loss=9., window_updates=2, seconds=.2, max_iters=4)
+            s.event('target_unlabeled', warnings=[], window=dict(updates=2, target_updates=1, source_sum=3.,
+                    total_sum=4.5, n_valid=10, n_keep=2))
+            self.validate(s, 2, 101)
+        self.assertEqual(set(p.name for p in self.root.iterdir()),
+                         {state['log'], state['events'], 'config.json', 'run_state.json', 'val_history.csv'})
+        output = console.getvalue()
+        self.assertEqual(output.count('Iter ['), 1)
+        self.assertNotIn('{', output)
+        self.assertIn('lr 6.0000e-04', output)
+        self.assertIn('loss 2.2500  loss_src 1.5000  loss_tgt 0.7500  keep 20.00%', output)
+        self.assertIn('Iter(val) [2]', output)
+        (self.root/'logs').mkdir()
+        (self.root/'logs/events.jsonl').write_text('ignored legacy stream', encoding='utf8')
+        events, _, _, restored, chain = diagnostics.history(self.root)
+        self.assertEqual(restored, identity)
+        self.assertIn(state['events'], chain[0]['evidence'])
+        self.assertEqual(events[1]['loss'], 9.)
+        self.assertEqual(events[3]['metrics'], s.validations[0]['metrics'])
+        self.assertEqual(diagnostics.selection(events, s.p['best'])['iter'], 2)
+
+    def test_source_mean_and_zero_acceptance(self):
+        r = dict(iter=3, max_iters=5, window_updates=2, mean_step_source=1.5, loss=9., lr=.01)
+        self.assertTrue(run_io.window_line(r).endswith('loss 1.5000'))
+        line = run_io.window_line(r, dict(updates=2, source_sum=3., total_sum=3., n_valid=4,
+                                          n_keep=0, target_updates=0))
+        self.assertIn('loss_src 1.5000  loss_tgt 0.0000  keep 0.00%  no target contribution', line)
+
+    def test_legacy_resume_cuts_parent_and_preserves_best(self):
+        s = self.session()
+        parent = self.root/'legacy'
+        (parent/'configs').mkdir(parents=True)
+        (parent/'logs').mkdir()
+        s.run_id = 'parent'
+        s.event('start')
+        self.validate(s, 2, 100, save=False)
+        s.pending_val = None
+        s.event('checkpoint', latest=dict(path='latest.pth', iter=2))
+        progress = deepcopy(s.p)
+        self.validate(s, 4, 1000, save=False)
+        (parent/'logs/events.jsonl').write_text(s.events.getvalue()+'truncated', encoding='utf8')
+        (parent/'logs/train.log').touch()
+        write_json(parent/'run_state.json', dict(run_id='parent', task_id='A1', parent=None))
+        s.resume_id = dict(source=dict(input={}), stream=dict(source={}))
+        for name, value in [('effective_config', dict(s.cfg, work_dir=str(parent))), ('initialization', {}),
+                            ('source_identity', s.resume_id['source']), ('resume_identity', s.resume_id)]:
+            write_json(parent/'configs'/(name+'.json'), value)
+        ref = dict(run_id='parent', iter=2, attempted_batches=2, path=str(parent/'latest.pth'))
+        s.run_id, s.state, s.events, s.p = 'child', dict(parent=ref), StringIO(), progress
+        s.pending_val = None
+        s.inherit_history()
+        self.validate(s, 4, 10)
+        self.assertEqual([(r['run_id'], r['best_iter']) for r in self.rows()], [('parent', '2'), ('child', '2')])
+        self.assertFalse((parent/'val_history.csv').exists())

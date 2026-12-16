@@ -1,307 +1,193 @@
 # Source Only 与 EMA 跨域训练
 
-统一入口 `tools/train.py` 使用[八份方向配置与数据接口](uda_data.md)。两种模式都只按源 Val 完整图幅的全局 mIoU 选最佳学生。第 1–5 节介绍 Source Only 和共用训练设置，仅源模式无需目标数据。**EMA 从第 6 节开始**，额外使用目标 Train 纯影像。训练不构造源 Test、目标 Val 或目标 Test。
-
-## 1. 环境与静态计划
-
-单卡 Linux CUDA 环境，参考 RTX 3090 24 GB、PyTorch 2.7.1+cu126。已有 03-B 工程需增量同步 `configs/_base_/schedules/adamw_cosine_iter.py`、`tools/train.py`、`uda/{train_config,runner,checkpoint,smoke}.py` 和 `scripts/train_source_only_{isprs,goji,smoke}.sh`。若只有 02H，还需补齐 03-A 数据读取模块、03-B 八个方向、两份数据基配置、`uda/{__init__,config,data}.py` 和 `datasets/uda_dataset.py`。使用已有成品。
+[数据与方向](rs_domain_protocol.md) · [02H 监督入口](supervised_training.md) · [模型接入边界](#扩展接口)
 
 ```bash
 conda activate doris
 cd /root/projects/Local_SAM2_UNet
-bash scripts/train_source_only_isprs.sh --all-directions --plan
-bash scripts/train_source_only_goji.sh --all-directions --plan
-```
-
-每行 JSON 对应一个方向。`--plan` 只读静态配置，未检查挂载、权重、GPU 或恢复文件，也不创建目录。训练入口以配置路径为位置参数，默认模式为 `source_only`。CLI 显式参数优先于[公共训练配方](../configs/_base_/schedules/adamw_cosine_iter.py)和方向基配置。
-
-默认挂载为 `/root/shared-nvme/datasets`，初始化使用 `/root/shared-nvme/weights/sam2_hiera_large.pt`。替换数据根时传父级挂载路径，程序只使用该挂载下的源域。Vaihingen 读取工程内 JSON；Potsdam 和 NGMSeg 读取源成品的 `metadata/irrg.json` 或 `metadata/rgb.json`。A1、A3 无需 Potsdam 文件，A2、A4 无需 Vaihingen 文件。
-
-## 2. 首次工程验收
-
-**优先执行 A1 短跑**，仅需 Vaihingen 源和原始 Hiera 权重。
-
-```bash
-bash scripts/train_source_only_smoke.sh
-```
-
-按需单独执行 C1，仅需 HN_30 源。
-
-```bash
-bash scripts/train_source_only_smoke.sh configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py
-```
-
-若挂载不同，可在上述命令末尾追加 `--datasets-root /shared-nvme/datasets --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt`。三个阶段使用相同参数，第三阶段只加载父运行状态。
-
-脚本打印新建的短跑父目录，先运行 continuous 的 4 步，再运行 part1 的前 2 步，最后在 part2 续至第 4 步。三段均保持余弦总预算 4，合计 8 次成功更新、4 次完整源 Val。磁盘需同时容纳三组完整 latest、best 和原子保存的临时文件，耗时和存储开销高于单次 4 步训练。
-
-自动对照包含逐批 stem、坐标、有效像元、跳过计数、学习率、调度位置、恢复首步、验证序列、best 继承及严格选权，另用 `checkpoint_path=None` 独立严格加载两个最终 best。损失各项绝对误差阈值为 1e-4，验证 mIoU 为 1e-5。精确项失败、数值超限或未完成均非零退出。超限需复核日志，非确定性 CUDA 运算可能产生浮点差异。
-
-需要手动定位时，以下是同一套对照的完整展开。已运行自动脚本时无需再跑。
-
-```bash
-set -euo pipefail
-cd /root/projects/Local_SAM2_UNet
-CFG=configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py
-BASE=/root/shared-nvme/experiments/sam2_unet/uda/smoke
-mkdir -p "$BASE"
-RUN=$(mktemp -d "$BASE/source_only.XXXXXXXX")
-echo "$RUN"
-COMMON=("$CFG" --mode source_only --seed 2026 --precision bf16
-        --max-iters 4 --val-interval 2 --checkpoint-interval 2
-        --log-interval 1 --source-batch-size 1 --num-workers 0 --trace-batches)
-python tools/train.py "${COMMON[@]}" --work-dir "$RUN/continuous"
-python tools/train.py "${COMMON[@]}" --work-dir "$RUN/part1" --stop-after-iters 2
-python tools/train.py "${COMMON[@]}" --work-dir "$RUN/part2" --resume-from "$RUN/part1/latest.pth"
-python -B -m uda.smoke "$RUN"
-```
-
-## 3. 正式启动方式二选一
-
-### 单方向独立运行
-
-按需要选一行。A3、C3 单独指定时照常创建独立实验。
-
-```bash
-# A1
-python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode source_only
-# A2
-python tools/train.py configs/sam2_unet/potsdamIRRG2vaihingenIRRG_sam2_unet.py --mode source_only
-# A3
-python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py --mode source_only
-# A4
-python tools/train.py configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py --mode source_only
-# C1
-python tools/train.py configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py --mode source_only
-# C2
-python tools/train.py configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py --mode source_only
-# C3
-python tools/train.py configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py --mode source_only
-# C4
-python tools/train.py configs/sam2_unet/goji26RGB2goji30RGB_sam2_unet.py --mode source_only
-```
-
-示例中沿用默认输出目录。切换挂载、指定完整输出路径的用法如下。
-
-```bash
-python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py \
-    --mode source_only --datasets-root /shared-nvme/datasets \
-    --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    --work-dir /root/shared-nvme/experiments/sam2_unet/uda/custom_vaihingen_source
-```
-
-### 分组顺序运行
-
-同组的默认与全方向方案选择一种即可。各脚本单卡串行，任一方向失败即停止。避免与已启动的单方向重复。
-
-```bash
-# 默认 3 + 3
-bash scripts/train_source_only_isprs.sh
-bash scripts/train_source_only_goji.sh
-```
-
-```bash
-# 显式 4 + 4
-bash scripts/train_source_only_isprs.sh --all-directions
-bash scripts/train_source_only_goji.sh --all-directions
-```
-
-默认城市运行 A1、A2、A4，枸杞运行 C1、C2、C4。脚本先比较两份静态源计划，只有 A3 与 A1、C3 与 C2 源方案等价时才省略对应启动。不会创建被省略方向的权重、目录或完成标志。03-E 仍需核对真实源训练身份才能复用。分组命令允许透传种子、批量、预算、间隔、精度、挂载和权重路径等参数，拒绝共享 `--work-dir`、`--resume-from` 或冲突模式。
-
-## 4. 训练和选权口径
-
-| 设置 | 当前工程默认值 |
-|---|---|
-| 设备与种子 | CUDA，seed 2026，BF16，deterministic 与 cuDNN benchmark 均关闭 |
-| 数据 | Train 4，Val 1，4 workers，pin_memory 开启，保留尾批 |
-| 预算 | 10,000 次成功更新，每 500 步完整源 Val，每 500 步定期保存，每 10 步输出区间日志 |
-| 优化 | AdamW，lr 0.0006，weight_decay 0.01，betas 0.9/0.999 |
-| 调度 | CosineAnnealingLR，每次成功更新后推进一次，T_max 等于总预算，eta_min 1e-7 |
-| 可视化 | 每次源 Val 最多 4 个原窗，按当前源调色板着色 |
-
-可用 `--seed`、`--precision bf16|fp16|fp32`、`--source-batch-size`、`--num-workers`、`--max-iters`、`--val-interval`、`--checkpoint-interval`、`--log-interval` 覆盖。仅 FP16 使用 GradScaler。BF16 要求原生支持，显存不足或精度不支持时不会自动降级。以上为开发初值。03-D 短跑后统一锁定两种方法的预算、批量和验证频率。如需减小批量，两组一起调整并重跑必要基线。
-
-源端保留 02H 的冻结与增强策略。ISPRS 使用 512 随机裁剪，NGMSeg 使用原生切片。标签只由 03-B 监督接口映射一次。三个输出按主头、side1、side2 排列，监督损失为 `(CE_sum_main + 0.4 × CE_sum_aux1 + 0.4 × CE_sum_aux2) / 有效源像元数`。Ignore 为 255。训练区间损失按有效像元加权，裁剪指标仅供监控。
-
-`attempted_batches` 按实际交付递增。全 Ignore 在前向前跳过，FP16 溢出保留 scaler 调整。两者均不推进优化步和调度器。连续跳过 100 批会报错。每个可保存边界满足 `attempted_batches = iter + all_ignore_batches + fp16_overflow_batches`。实际样本计数包括尾批和跳过的批次。
-
-源 Val 按原图连续读取，whole 推理后以原窗坐标累加主头 FP32 logits，覆盖平均再 argmax。合并所有原图混淆矩阵计算全局指标。只按未舍入的 `val_tile_mIoU` 严格提升选权，首个 0 有效，平局保留较早步。无有效像元或数值非法会报错。验证后、定期保存、暂停和末步都会写最新状态，重合只写一次。末步强制完整验证。
-
-## 5. 受控暂停、恢复与权重位置
-
-以下为独立示例，使用新的输出目录。K 是全局成功步，必须满足当前步 < K < 总预算。暂停不会改变总预算或额外插入验证。
-
-```bash
-CFG=configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py
 ROOT=/root/shared-nvme/experiments/sam2_unet/uda
-python tools/train.py "$CFG" --mode source_only --max-iters 10000 \
-    --work-dir "$ROOT/a1_part1" --stop-after-iters 750
-python tools/train.py "$CFG" --mode source_only --max-iters 10000 \
-    --resume-from "$ROOT/a1_part1/latest.pth" --work-dir "$ROOT/a1_part2"
+A1=configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py
+C3=configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py
+python tools/train.py "$A1" --mode ema --plan
+python tools/test.py "$C3" --mode source_only --split target_test --plan
 ```
 
-实际中断时只运行第二条，换成真实父路径和未使用的新目录，保持原方向、预算、种子、批量、workers、精度、验证频率、日志间隔及优化设置。允许只更换数据挂载前缀。新训和恢复均拒绝非空目录，父运行只读。恢复使用完整学生与优化状态，无需原始 Hiera 文件。首次验证前可无 best，已有 best 缺失或不匹配则拒绝恢复。禁止跨方向、跨模式、已完成预算、旧 Epoch 权重或 best 直接续训。
+计划只解析配置，不访问数据、学生或清单。实际运行需现有 PyTorch、NumPy、Pillow、Matplotlib 和支持 BF16 的 GPU。数据与预训练权重分别在 `/root/shared-nvme/datasets`、`/root/shared-nvme/weights/sam2_hiera_large.pt`。
 
-默认目录为 `/root/shared-nvme/experiments/sam2_unet/uda/<name_dataset>/<name>_source_only/seed_<seed>/`。`--work-dir` 指定完整目录。读取 A1 默认结果的示例如下。
+## 远端短跑
 
 ```bash
-DIR=/root/shared-nvme/experiments/sam2_unet/uda/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only/seed_2026
-cat "$DIR/run_state.json"
-tail -n 20 "$DIR/logs/train.log"
-python - "$DIR" <<'PY'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-best = json.loads((root / 'run_state.json').read_text(encoding='utf-8'))['best']
-print(root / best['path'] if best else '尚无有效源验证结果')
-PY
+S="$ROOT/smoke/$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$ROOT/smoke"
+mkdir "$S"
+SMOKE_DIR="$S/source" bash scripts/train_source_only_smoke.sh "$A1"
+SMOKE_DIR="$S/ema" bash scripts/train_ema_smoke.sh "$A1"
+SMOKE_DIR="$S/c3" bash scripts/train_ema_smoke.sh "$C3"
+SMOKE_DIR="$S/probe" bash scripts/train_ema_smoke.sh "$A1" --probe-target
+cat "$S/ema/part2/val_history.csv"
+bash scripts/test_uda_smoke.sh "$A1" "$S/ema/part2" --mode ema
 ```
 
-- `configs/` 保存方向、基文件、配方、有效配置、源协议、两类身份、初始化来源及摘要和环境版本。
-- `logs/train.log` 与 `logs/events.jsonl` 记录训练、源验证、跳过、恢复和存档。逐类支持数和混淆矩阵在 metrics 中。`--trace-batches` 仅用于短跑。学习率字段 lr 为更新前实际值，next_lr 为调度后值。
-- `vis/iter_<k>/` 保存源验证输入、GT 和预测。`run_state.json` 记录 running、paused、completed 或 failed 及父运行和最新发布位置。异常后从已发布的 latest 恢复。
-- 根目录的 `latest.pth` 保存学生、AdamW、调度、scaler、数据位置、未结算统计和随机状态。`best_mIoU_iter_<k>.pth` 含完整学生和源协议，可独立加载。只读取可信工程文件。发生错误时提供启动命令、原始 traceback、run_state、configs、日志末段及短跑对照输出，保留父目录与原始文件。
+未指定 SMOKE_DIR 时脚本创建独立临时命名目录并打印路径。每次短跑对照连续 4 步、暂停 2 步和恢复到 4 步，边界使用 part1/latest.pth。核对批次、调度、随机状态、父段最佳及 CSV，损失绝对容差 1e-4、源 mIoU 1e-5、EMA 学生和教师末状态浮点容差 1e-5，整数精确匹配。仅短预算且打开 trace 时检查首个成功步的 Hiera、Adapter、三头、RFB 和解码器梯度，不增加训练前向。教师保持 eval、无梯度且与学生独立。短跑记录主头目标梯度，0.968 下无接收须核对跳过行为。单步 probe 置阈值 0，仅验证目标反传，禁止登记。回放脚本额外比较三头和切片导出，普通回放无需该审计。
 
-## 6. EMA 远端启动与验收
-
-在同一工程使用同一训练入口和八份方向配置。默认路径为 `/root/shared-nvme/experiments/sam2_unet/uda/<name_dataset>/<name>_ema/seed_<seed>/`。仅源与 EMA 目录互相独立。已同步 03-C 时，运行端补齐以下文件，保留相对路径。
-
-- `configs/_base_/uda/ema.py`
-- `uda/ema.py`、`uda/train_config.py`、`uda/data.py`、`uda/runner.py`、`uda/checkpoint.py`、`uda/smoke.py`
-- `scripts/train_ema_isprs.sh`、`scripts/train_ema_goji.sh`、`scripts/train_ema_smoke.sh`、`scripts/train_source_only_isprs.sh`、`scripts/train_source_only_goji.sh`
-
-### 静态计划与短跑
+## 单方向与续训
 
 ```bash
-conda activate doris
-cd /root/projects/Local_SAM2_UNet
-bash scripts/train_ema_isprs.sh --plan
-bash scripts/train_ema_goji.sh --plan
-bash scripts/train_ema_smoke.sh
+RUN="$ROOT/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_ema"
+python tools/train.py "$A1" --mode source_only
+python tools/train.py "$A1" --mode ema --stop-after-iters 1000
+python tools/train.py "$A1" --mode ema --resume-from "$RUN/latest.pth" --work-dir "${RUN}_resume"
+python tools/test.py "$A1" --mode ema --split source_val --run-dir "${RUN}_resume"
 ```
 
-A1 需要原始 Hiera Large、Vaihingen Train/Val 和 Potsdam IRRG Train 影像及纯影像索引。脚本可追加 `--datasets-root /shared-nvme/datasets --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt`。C1 使用 HN_30 IRRG 源和 ZN_26 IRRG 目标。替换方向时把配置路径放在首位。
+完整直跑去掉暂停参数并跳过恢复行，回放使用原运行目录。恢复必须另指定新目录和父 latest，不能更换方向、模式、种子、预算、批量、精度、策略、workers 或调度。恢复学生、教师、优化器、调度、scaler、未满窗口、两域交付位置和随机状态。允许只变更数据挂载前缀。源回放可改传明确的最佳学生位置参数，使用 `--run-dir` 才会自动对照原选权事件、像元数、图数和混淆矩阵。
+
+### 训练与输出
+
+- [公共配方](../configs/_base_/schedules/adamw_cosine_iter.py) 默认 BF16、批量 4、AdamW 6e-4、余弦调度、10000 成功步。每 10 步统计，每 500 步及末步验证源域。源三头 CE 权重 1、0.4、0.4。仅源不建目标流。
+- [EMA 配方](../configs/_base_/uda/ema.py) 从学生独立复制教师。在共享几何的 weak 上做主头 FP32 softmax，valid 且置信度 ≥ 0.968 才接受，其他置 255。学生 strong 仅主头计算 CE，除以整批接受数，目标系数 1。零接受跳过学生目标分支。两次反传共用一次 AdamW。成功步 k 后按 `min(0.999,1-1/(k+1))` 平均可训练参数，复制所有学生缓冲区含 BN。源全 Ignore 或溢出只消费数据，不推进 EMA 或调度。
+- 目录为 `$ROOT/work_dirs/<方向>/<配置名>_<方法>`，非默认种子加 `_seed_N`。可传 `--work-dir`。不覆盖已有运行，不猜最新。配置与身份在 config.json，进度、父链与实际日志名在 run_state.json。可视化在 vis/。
+- 同前缀 .log 和逐行 .log.json 分别保存短文本和原精度事件。Iter 使用窗口末次实际 lr，time 为每成功步秒数，memory 为峰值 MiB。两模式按成功步平均。EMA 总损失和源损失分别用 total_sum、source_sum 除以更新数，目标贡献为两者之差，keep 为总接受数除以总有效数，不代表正确率。原按像元加权损失单列于事件。逐批轨迹需 `--trace-batches`。
+- 只用源 Val 融合原图的未舍入 mIoU 严格提升选学生，首个有效零分可选，平分保留较早者。先发布 best_mIoU_iter_实际步.pth 和 latest.pth，再仅清理当前运行管理的旧 best。父目录只读，子目录独立继承。无有效验证前不生成 best。
+- val_history.csv 在 checkpoint 提交后原子更新，UTF-8 BOM。默认 20 行，非整周期末步另计。is_best 表示当次刷新，最终赢家看末行 best_iter，来源看对应行 run_id。百分数列保留八位小数，缺类未定义留空，零分保留。NGMSeg 另记三个分组 IoU 及实际有效类。val_patch_loss 仅作诊断。EMA 的 target_updates 是该步累计贡献，仅源留空。表格占用时先关闭 Excel，下一次提交补写，也可在新诊断目录重建。续训只接入父链各恢复点前已提交的记录，表不参与选权。
+
+## 分组与正式测试
 
 ```bash
-# 默认 0.968 未覆盖正分支时，单独诊断同一方向
-bash scripts/train_ema_smoke.sh --probe-target
-# 独立 C1 验收
-bash scripts/train_ema_smoke.sh configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py
+G=isprs  # 另一组为 goji，合并批次为 all
+B="$ROOT/results/$G/seed_2026"
+python tools/run_uda_baselines.py plan --group "$G"
+bash "scripts/train_comparison_${G}.sh"
+python tools/run_uda_baselines.py diagnose --group "$G" --export-val-history
 ```
 
-脚本在 `/root/shared-nvme/experiments/sam2_unet/uda/smoke/` 下打印独立父目录。正常短跑使用 BF16、seed 2026、源/目标批量 1/1、workers 0、逐批追踪，continuous 连续 4 步，对照 part1 在第 2 步暂停、part2 从第 3 步继续至 4。源 Val 和保存只在 2、4 步，保留全部图幅。需为三份双模型 latest、三份完整学生 best 和原子写入临时文件预留磁盘。进程中断请保留父目录。
+分组脚本适用于 isprs、goji。合并批次用 `python tools/run_uda_baselines.py train --group all`。单方法脚本为 `scripts/train_{source_only,ema}_{isprs,goji}.sh`。任选一种方式，不重复启动。仅源 A1→A3、C2→C3 默认复用，EMA 各自独立。全组默认 14 训、16 测、8 对，加 `--all-directions` 独立训练 16 次。多种子传 `--seed 2026 2027`，批次末级为 seed_2026_2027。计划、训练、诊断和锁定保持同组、种子和配置。额外诊断图用 `diagnose --plots`。
 
-- `python -B -m uda.smoke "$RUN" smoke` 可对脚本打印的父目录重新检查。脚本已经自动调用。逐批 ID、位置、跳过、几何、光度、lr、调度、alpha、接受数、类别计数及 best 步数精确匹配。接受数漂移单独报错。损失绝对容差 1e-4，源 mIoU 1e-5，EMA 主头更新公式 1e-6。连续与恢复末步逐名比较完整学生和教师，浮点报告最大绝对误差，容差 1e-5，整数精确相等。
-- `teacher_copy` 检查初始等值、独立存储和 eval 无梯度。`teacher_before_prediction.digest` 对首次预测前的真实教师状态计算 SHA-256，恢复后须与 part1 归档一致。每个成功步检查主头更新和全部 buffers，独立 strict 加载两条最终 best。失败时保留原始对照输出和 traceback。
-- 训练恢复通过且正常阈值没有目标贡献时，终端另报 `PENDING`。目标反传期间临时挂接 `student.head.weight` 钩子，只检测本次传入的梯度，记录 `target_grad_norm` 和 `target_grad_finite_nonzero`。验收要求成功步、非零目标贡献和有限非零梯度同时成立。独立 probe 使用阈值 0、权重 1、1 个成功步及末步源 Val，要求接受全部有效像元且有效数大于 0。它仅说明梯度路径连通，不能判断默认阈值效果。短跑和 probe 均禁止用于正式评价。
-- 请回传父目录路径、命令及终端对照结论，各段的 `run_state.json`、`logs/events.jsonl`、`logs/train.log`、`configs/effective_config.json`、`configs/environment.json`、身份文件和初始化摘要。重点核对训练和 Val 峰值显存、接受数、覆盖率、梯度、继承的 best 和最终误差。无需重跑数据准备。
-
-### 正式训练选择单方向或分组
-
-下列命令逐行独立。八份配置完整保留。短跑通过并确定预算后，再按需要选用，避免和分组命令重复启动同一目录。
+正式目标 Test 须单独决定。以下步骤在诊断和整批准入通过后才使用，锁定本身不启动测试。
 
 ```bash
-python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema  # A1
-python tools/train.py configs/sam2_unet/potsdamIRRG2vaihingenIRRG_sam2_unet.py --mode ema  # A2
-python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py --mode ema  # A3
-python tools/train.py configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py --mode ema  # A4
-python tools/train.py configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py --mode ema  # C1
-python tools/train.py configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py --mode ema  # C2
-python tools/train.py configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py --mode ema  # C3
-python tools/train.py configs/sam2_unet/goji26RGB2goji30RGB_sam2_unet.py --mode ema  # C4
+python tools/run_uda_baselines.py lock --group "$G"
+bash "scripts/test_comparison_${G}.sh"
+python tools/run_uda_baselines.py summarize --group "$G"
+python tools/run_uda_baselines.py freeze --group "$G"
 ```
 
-每组按配置顺序串行启动四次，任何一次失败即停止。A1/A3 和 C2/C3 的目标光谱不同，EMA 不去重。不允许分组共用恢复路径或指定同一个工作目录。
+单项示例适用已锁定的 ISPRS 批次，使用评价方向配置。单项与批量共用输出，批量会复核已完成项。单项可显式指定注册权重和 `--show-dir`，自选目录不自动纳入汇总。
 
 ```bash
-bash scripts/train_ema_isprs.sh
-bash scripts/train_ema_goji.sh
+python tools/test.py "$A1" --mode ema --split target_test --manifest "$B/protocol.lock.json" --eval mIoU
 ```
 
-### 恢复
+### 历史运行与登记
 
-以下为单独的受控暂停示例。真实中断时只用恢复命令，并替换为实际父目录与全新输出目录。
+保留旧 `$ROOT/<方向>/<配置名>_<方法>/seed_N` 和 logs、configs 只读入口。按状态中布局选择唯一事件文件，禁止混读。旧锁 v1 或代码摘要不匹配的 v2 使用匹配源码查看，或以新 `--protocol-dir` 和 `--revision-note` 重新锁定原始证据。保留旧冻结目录，不替换学生，不复制成绩，不默认重训。
 
 ```bash
-CFG=configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py
-ROOT=/root/shared-nvme/experiments/sam2_unet/uda
-python tools/train.py "$CFG" --mode ema --run-purpose train --max-iters 10000 \
-    --work-dir "$ROOT/a1_ema_part1" --stop-after-iters 750
-python tools/train.py "$CFG" --mode ema --run-purpose train --max-iters 10000 \
-    --resume-from "$ROOT/a1_ema_part1/latest.pth" --work-dir "$ROOT/a1_ema_part2"
+P="$ROOT/results/isprs/audit_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$ROOT/results/isprs"
+mkdir "$P"
+python tools/run_uda_baselines.py plan --group isprs --protocol-dir "$P" --write-run-map "$P/runs.json"
+# 仅将需要改用旧目录或续训子目录的条目指向实际绝对路径，例如 A1/ema/seed_2026
+python tools/run_uda_baselines.py diagnose --group isprs --protocol-dir "$P" --run-map "$P/runs.json" --export-val-history
+python tools/run_uda_baselines.py lock --group isprs --protocol-dir "$P" --run-map "$P/runs.json" --revision-note "复核原始训练证据"
 ```
 
-总预算、两域身份、方向、模式、用途、EMA 配方、训练协议和日志间隔须一致。可以迁移数据挂载前缀。禁止跨模式恢复，禁止用 best、已完成预算或旧 Epoch 文件续训。首次验证前可以没有 best。已有 best 必须存在且身份匹配。父目录只读，继承 best 写入新目录。
+后续动作沿用同一协议目录。若已查看测试成绩，需在修订说明披露用途。用于设计时锁定加 `--test-informed-design`，汇总和冻结继承。仅在汇总时披露的，冻结也要传入。重新锁定不会恢复盲测资格。
 
-`latest.pth` 除第 5 节状态外还保存 `teacher_state_dict`、`adaptation_identity`、`run_purpose`、`target_totals`、`window.target`、`diagnostics` 和双域位置。分别严格恢复学生与教师、AdamW、scheduler、scaler、流状态、未结算窗口和 RNG（含源 Val 独立 generator）。`up4` 未参与前向，保持没有 AdamW moment。两侧独立以 `divmod(delivered, ceil(N/B))` 得到 epoch 与下一批 offset，实际消费为 `epoch*N + offset*B`。恢复后先用存档教师预测，不补做一次 EMA。
+### EMA 最佳学生准入
 
-## 7. EMA 配方和日志
+- `target_updates`、`effective_ema` 仍为全程窗口诊断。另查 `best_run_id`、`best_iter`、`best_target_updates`、`best_effective_ema`、`best_ema_reason`。仅源的 EMA 资格为 null，原因是 not_applicable。
+- 严格按源 Val 原图 mIoU 选权，平分取最早。继承 best 使用父段原 source_val 事件，只保留父运行至恢复点。每步累计数与窗口、断点和最终进度交叉核验。资格要求目标损失系数大于零，且截至最佳步（含本步）至少一次成功更新包含目标反传。最佳步为 0、全程为 3 仍不合格。无 best、缺字段或计数冲突时资格未知，按原因核对原始日志。
+- 锁定和重读都检查完整矩阵，绑定最佳来源、选权分数、累计数、学生摘要和来源日志摘要。任一 EMA 不合格，整份清单不能进入单项或批量目标测试、正式增益汇总或冻结。仍可诊断和回放。不得改取次高、教师或 latest。若原始最佳学生确无贡献，补元数据不能改变结论。保留失败证据，另行决定是否预注册新实验。
+- 有贡献仅说明目标损失参加过更新。梯度非零另看 `hook_confirmed_steps`，未开 trace 不影响准入。伪标签正确性和性能提升需独立证据，负迁移可正常报告。
 
-仅 `--mode ema` 读取 [ema.py](../configs/_base_/uda/ema.py)。源配方、精度和预算沿用第 4 节。下列选项仅 EMA 接受，CLI 显式覆盖优先。
+### 训练条件与光谱补证
 
-| 选项 | 默认与限制 |
+所有训练的 Hiera 原始文件 SHA-256 必须一致。每方向跨 seed 比较源配方、Train/Val 空间摘要、数量、策略和标签语义，另比较 EMA 的目标训练清单与策略。源空间摘要按 Train、Val 顺序绑定各自的 patch_metadata，包含文件基名与窗口，不含视图目录。A4−A2 和 C4−C3 只允许源光谱及其通道顺序和派生模型标识改变，目标训练记录须一致。
+
+新 EMA 运行从内存中的无标签清单写入 `config.json` 的 `comparison_identity`，随日志纳入证据校验。A3−A1 和 C3−C2 改变目标视图。原始 records_sha256 含 view 和 image，因此另按固定顺序对数据集、域、Train、规范化样本 ID、tile、source_window、宽高计算 `target_train_space_v1` 摘要。它验证清单和空间关系，不能证明逐像元内容相同。
+
+旧运行缺旁路文件时，lock 仅按需读取以下文件，先按训练时的排序规则匹配原 records_sha256 和样本数。可用 `--datasets-root` 重定位挂载。无需打开训练影像、标签或目标 Test。
+
+- `potsdam/processed/metadata/train_images_{irrg,rgb}.jsonl`
+- `mydataset/processed/30/metadata/train_images_{irrg,rgb}.jsonl`
+
+原始摘要、空间、标签或策略存在实质冲突时拒绝锁定。若仅缺跨视图证据，锁中 `not_verified` 标明受影响对照。已核验的方法配对仍可汇总，相应光谱差值留空，汇总状态为 incomplete，禁止完整冻结。恢复原始匹配索引后换新目录重新锁定，不修改历史日志或 processed。建议在正式目标测试前解决缺证。
+
+### 批次产物
+
+批次目录为 `$ROOT/results/<组别>/seed_<种子列表>`。资源表的组织参考 PSSAL-DA 的[清单式开销分析](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/tools/analysis/benchmark_external_methods.py)。
+
+| 位置 | 用途 |
 |---|---|
-| `--target-batch-size` | 默认跟随最终源批量，可独立指定正整数 |
-| `--ema-alpha-max` | 0.999，有限值，范围 [0,1) |
-| `--pseudo-threshold` | 0.968，有限值，范围 [0,1]，0 仅允许 probe |
-| `--lambda-target` | 1，有限非负，0 用于消融或诊断，不能代替 Source Only |
-| `--run-purpose` | train、smoke、probe，默认 train，写入配置、状态和两类权重 |
+| training_plan.json、registered/ | 仅编排训练时写入，按真实训练去重。单独手动训练可直接进入 lock 核验 |
+| diagnostics/ | diagnostics.json、training_diagnostics.csv、training_resources.csv、可选的损失、源 Val、接受率与类别曲线 |
+| protocol.lock.json、protocol.sha256.json、protocol.md | 实际预算、方向、身份、映射、源选权、父链、配置、代码和权重 SHA-256。只接受完整源验证和已提交的训练记录 |
+| 方向/方法_seed_N/ | 每项独立结果。批量重启只跳过身份、输入文件和产物均完整匹配的项 |
+| summary/ | summary.md、summary.json、isprs.md、ngmseg.md、baseline_results.csv、per_class_results.csv、paired_gains.csv、spectral_comparison.csv、training_diagnostics.csv、training_resources.csv、inference_resources.csv、增益图与 comparisons/ |
+| frozen/ | 完整复核后的同套表图、baseline_snapshot.json、protocol.md、checksums.sha256、handover_04.md。引用证据，不复制大权重和数据 |
 
-参考 [PSSAL-DA 消融配方](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/pssalda_26irrg2_30rgb_ablation_common.py) 的初值、教师衰减与配置路径启动习惯。仍需两种方法远端试跑后统一冻结预算和批量。
+重复诊断与汇总使用短时间后缀避让。先对同方向同 seed 计算 EMA 减仅源的百分点变化，再汇总种子。报告负迁移。A3、C3 使用各自 RGB 目标。源回放另存 `$ROOT/replays/<方向>/<方法>_<运行标识>`。默认只导出原图，另用 `--export-patches` 回裁。
 
-每次只取一对源、目标批次。学生源三头损失先反传并释放图。教师由初始学生完整深复制，始终 eval、无梯度。教师对 weak 主头用 FP32 softmax，取最大概率及 0–4 类 ID，`valid_mask & (confidence >= threshold)` 以外置 255。目标只读 Train 纯影像，不做二次映射或增强。接受数非零且权重大于 0 时，学生 strong 主头 FP32 CE 总和除全批接受数，乘权重后单独反传。每次仅清梯度一次、提交 AdamW 一次。FP16 两次反传共用同一 scale，最后一次 step/update。零接受或零权重跳过学生目标前向。
+### 评价口径
 
-第 k 次成功更新后，`alpha=min(alpha_max,1-1/(k+1))`，`T=alpha*T+(1-alpha)*S`。首次 0.5。按名仅平均学生可训练参数，原冻结 Hiera 保持初值，全部 buffers 含 BN 整数计数直接复制。成功边界 `ema_updates=iter=scheduler.last_epoch`。源全 Ignore 不执行模型，溢出时学生训练态 BN 可能已变化。两种跳步都消费两域数据，教师与调度器保持不变，跳步详情单列。仍只按完整源 Val 选学生。
-
-| 日志字段 | 解释 |
+| 路径 | 内容 |
 |---|---|
-| 公共进度 | `mode/task_id/direction/run_purpose` 标识运行，`iter/attempted_batches/source_samples/target_samples/ema_updates/target_updates` 为累计量。alpha、pseudo_threshold、lambda_target、lr、next_lr 记录系数和学习率 |
-| `source_train` | loss_main、loss_aux1、loss_aux2、loss 按有效源像元加权。seconds 为区间秒数，peak_allocated_mib、peak_reserved_mib 为显存 MiB，源 Val 对应字段有 val_ 前缀 |
-| `target_unlabeled.window` | EMA 只汇总成功步。updates 为教师预测批次，zero_accept_batches 为零接受批次，target_updates 为执行目标反传且优化成功的次数。与钩子实测的非零梯度证据分开 |
-| 覆盖与类别 | n_valid、n_keep 为像元数，coverage 为两者总数之比 Σkeep/Σvalid。confidence_valid、confidence_keep 分别按有效区和接受区取均值。class_counts 按组内五类顺序求和等于 n_keep，class_ratios 用 n_keep 作分母。分母为零填 null。属于伪标签统计，不代表真实精度 |
-| 区间损失 | loss_source 同源窗口 loss。mean_step_source 为逐步源均值。loss_target 为 ΣCE/Σ实际参与目标损失的接受像元，未执行时 null。loss_target_weighted 为其乘权重，无贡献时 0。loss_total 为逐步联合损失的算术均值，零接受步仅计源项 |
-| `batch` 和 `skip` | 追踪时记录源 stems、windows、crops，target_meta 包含 sample_id、tile_id、source_window、crop_bbox、pad_bottom_right 和光度参数。positions 为两域下一批。teacher_attempted、target_backward、target_contributed 分别记录预测、反传和成功贡献。逐步损失见 losses 和 target_unlabeled。全 Ignore 目标统计为 null，溢出只供诊断 |
-| `warnings` | 连续两个及以上窗口未贡献目标梯度，或单类接受占比至少 95%，分别提示 no_gradient、concentrated。只告警，不自动调整配方 |
+| run_state.json、logs/test.log、logs/events.jsonl | 逐图计数、错误、状态和文件摘要 |
+| configs/ | 有效参数、数据配置、环境和可获得的 Git 版本 |
+| metrics.json | 训练及评价方向、权重来源、协议和数据摘要、全局及逐图指标、patch CE、耗时和显存 |
+| per_class_metrics.csv、per_tile_metrics.csv | 逐类和逐图原始分数，0–1 |
+| confusion_matrix.csv、confusion_matrix.png | 原始计数和 GT 行归一化百分图 |
+| tile_prediction_index/、tile_prediction/、tile_gt/ | 原像素网格的 0–4 单通道 uint8 TIFF、彩色预测和 GT PNG |
+| comparisons/、previews/ | 输入、GT、学生、错误四联图和同尺度预览。错误红色，Ignore 灰色 |
+| prediction_index.json | tile、stem、原窗和后缀。可选 target_prediction_index/、target_prediction/ 从融合预测回裁 |
 
-例如有效区 3 个像元、接受 2 个、CE 为 2 和 4，则 coverage=2/3、loss_target=3。源损失 1.5、目标权重 0.5 时该步 loss_total=3。若下一步源损失仍为 1.5 且无接受，窗口 loss_total=2.25。
+训练、独立评价都按 tile 和 stem 排序。batch 1，原生尺寸 whole，无 TTA 或 BN 自适应。主头 FP32 logits 按窗口累加，除以覆盖次数后一次 argmax。越界、缺口、重复、回流、重叠 GT 或输入不一致直接失败。显示图使用同配置反归一化、round、clip，IRRG 为 NIR/Red/Green 假彩色，RGB 为真彩色。全景缩略图采用最近邻。无定位依据时不写 CRS。NGMSeg 26 测 2_，30 测 4_。拼接和回裁均按 Loader 已平移的 window，保留 origin_x、origin_y 和 extent_source。inferred_covered_rectangle 只说明恢复了已覆盖范围。
 
-## 8. 03-E 独立评价与 03-F 基线登记
+五类顺序见[数据协议](rs_domain_protocol.md)。ISPRS clutter 和 NGMSeg raw/reduced 在 Loader 映射一次，类别 0 合法。全图排除 GT 255，混淆矩阵行 GT、列预测。汇总全部图幅计数后计算 OA、mIoU、mF1、mAcc、mPrecision 和逐类统计。无支持但有误预测时 IoU 为 0，两边均缺时为 null。均值跳过未定义项并记录 included_classes 和 included_count。NGMSeg 的 Goji_IoU 对应第 0 类，Veg_mIoU 取前两类 IoU 均值，NonVeg_mIoU 取后三类均值。patch CE 重复计算重叠区，仅供诊断。
 
-使用[独立评价入口](uda_evaluation.md)和[基线管理入口](uda_baselines.md)。两类 best 都可以脱离 latest、教师、优化器和预训练文件加载。下方代码说明技术加载契约。正式目标 Test 必须使用锁定清单，不能仅凭技术加载成功取得评价资格。可选接口见 [04 交接](uda_extensions.md)。
+forward_s 为 CUDA 计时的模型前向累计秒数，data_wait_s 为取批等待。end_to_end_s 从运行时学生构造到导出完成，包括输入摘要与导出，不含前置权重文件核验与末尾产物校验。显存为 MiB。源审计另有固定批次对照。设备、输入尺寸、精度、预热与导出设置不一致时不比较速度。
 
-| best 字段 | Source Only | EMA |
-|---|---|---|
-| format / version / kind | sam2_unet.source_only / 1 / best | sam2_unet.ema / 1 / best |
-| model_state_dict | 完整学生参数及 buffers | 完整学生参数及 buffers |
-| source_identity | model、protocol.classes、input、seed、初始化摘要、源训练与验证协议 | 同结构，只含源端可比项 |
-| best / run_id / initialization | 源 Val 的 metric、iter、score、path、来源 run_id 及初始化路径和 sha256 | 同左 |
-| mode / inference_role / run_purpose | v1 无这些字段，按格式、源身份和实验登记判断 | ema / student / train、smoke 或 probe |
-| adaptation_identity | 无 | method、task_id、direction、group、source、target、target_size、recipe、classes、inference_role。target 含 domain、view、batch_size、records_sha256、geometry、photo、normalization |
+## 扩展接口
 
-从可信文件独立读取的最小操作如下。调用方传入预期模式和方向配置路径。正式评价还须将源身份、适应配方、初始化摘要、预算和数据版本与实验登记逐项核对，排除短跑、诊断和任何目标标签选权。
+当前只交付默认关闭的函数契约。现有八份配置不增加开关，无新增参数、优化器组、状态键、损失、前向或随机操作。两个钩子都通过调用参数注入，不注册可训练对象。
+
+### M1 四尺度特征
+
+[SAM2UNet.forward](../SAM2UNet.py) 在 encoder 返回后、rfb1…rfb4 前调用 [feature_levels](../uda/extensions.py)。缺省 feature_hook=None 直接走旧路径。可调用 `student(image, feature_hook=observe, role='student')`。observe(levels, context) 接收四个按原顺序排列的浮点 BCHW 张量及 role、training。role 为 student 或 teacher，training 是当前模型训练状态。回调返回 None 作只读观察，或返回同形、同类型、同设备的四尺度结果。不得原地修改、detach、重建无关叶张量或留存训练图。接口检查 requires_grad 和明显断开的叶张量，真实梯度到达仍须在 04 单独验收。教师 eval/no_grad，学生源和目标前向各自遵循原 AMP 上下文。
+
+### M2 在线伪监督
+
+[uda.ema.predict](../uda/ema.py) 接受关键字 feature_hook 和 mask_hook。教师预测显式传入 feature_hook 时将 role 设为 teacher。select_pixels 在阈值与 valid_mask 相交后、写 255 前调用 [filter_pixels](../uda/extensions.py)。以下是无状态观察方式。
 
 ```python
-from SAM2UNet import SAM2UNet
-from uda import checkpoint as ck
-from uda.config import load_config, plan, require
+def observe_features(levels, context):
+    return levels
 
-def load_student(path, config, mode):
-    expected = plan(load_config(config), mode)
-    best = ck.load_file(path, 'best', mode)  # CPU, weights_only=True
-    source = best['source_identity']
-    protocol = source['protocol']
-    require(source['group'] == expected['group'] and protocol['classes'] == expected['classes']
-            and all(protocol[k] == expected['source'][k] for k in ('domain', 'view')), 'Source mismatch')
-    if mode == 'ema':
-        a = best['adaptation_identity']
-        require(best['run_purpose'] == 'train' and a['task_id'] == expected['task_id']
-                and a['direction'] == expected['name_dataset']
-                and all(a['target'][k] == expected['target'][k] for k in ('domain', 'view')), 'EMA mismatch')
-    student = SAM2UNet(checkpoint_path=None, num_classes=protocol['num_classes'])
-    ck.check_parameters(student.state_dict(), best['model_state_dict'])
-    student.load_state_dict(best['model_state_dict'], strict=True)
-    return student.eval()
+def observe_mask(confidence, classes, valid_mask, default_keep, counts):
+    return default_keep
+
+pseudo, stats = predict(teacher, weak, valid_mask, threshold, precision,
+                        feature_hook=observe_features, mask_hook=observe_mask)
 ```
 
-- Source Only 的 A1/A3、C2/C3 仅在完整 `source_identity` 和正式运行登记一致后才能复用。EMA 仅原登记方向可用，不能跨光谱或跨方向复用。续训另用 `resume_identity`，不作为推理依赖。
-- 独立评价复用 `train.evaluate_tiles`，保留 on_patch、on_tile、on_progress，另提供可选 on_input 和 on_fused。按 tile、stem 排序，原生窗口、batch 1。使用 `utils.inference.infer_logits` 的 whole 分支和 `TileAccumulator.add/finish`，主头 FP32 logits 先融合再 argmax。返回 patch 损失、有效数、全局 metrics 和 tile 数。
-- `utils.metrics.MulticlassConfusion.update/compute` 忽略 255，合并原图混淆矩阵后给出 mIoU、mF1、OA、mAcc、mPrecision、per_class 与 confusion_matrix。保持组内类别顺序。03-D 只接入源 Val，目标真值、独立评价与结果汇总由 03-E 另行实施。
+confidence 为 FP32，classes 为未屏蔽的 long 0–4，valid_mask 和 default_keep 为 bool，均为同设备、无梯度的 BHW。counts 提供默认 n_valid、n_keep。回调只读输入，返回 None 或同规格 bool 掩膜。最终再次与原 valid_mask 相交，拒绝位置写 255。按最终接受像元重算统计及整个批次 CE 分母。零接受沿用 03-D 跳过学生目标前向规则。本轮没有连续权重接口。M2 仅供 EMA 训练的目标 weak 预测，禁止在 Source Only、独立评价或目标真值路径接入。
+
+### 04 的开发边界
+
+- baseline 保持原身份。M1、M2、M1+M2 后续各自增加可追溯方法配置与消融登记，固定方向、seed、源协议、预算、融合及评价口径。
+- 若引入可学习参数，需要同步修改模型构造和初始化、教师独立复制与 EMA/BN 策略、学生 AdamW 分组、断点参数顺序与 moment 校验、方法和续训身份、版本、独立最佳学生构造及严格加载。不得在教师和学生之间共享可训练实例。
+
+训练路径不自动注入可学习模块。后续需明确学生源、学生目标与教师各自的调用，独立验收梯度和严格重建。开发只使用源 Val 和无标签目标 Train，保留原始基线及回放证据，不提前打开目标 Test。
+
+## 公开实现与本项目边界
+
+| 环节 | 核对的公开实现 | 本项目处理 |
+|---|---|---|
+| 实际 UDA 路径 | [3VI](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/goji26IRRG2goji30RGB_hrda_3vi.py) 继承[同向公共配置](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/pssalda_26irrg2_30rgb_ablation_common.py)，使用[消融工具](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/pssalda_26rgb2_30rgb_ablation_utils.py)关闭四个可选项并启用 UDA，[ResNet101](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/baseline_resnet/goji26IRRG2goji30RGB_baseline_resnet101.py) 继承该方向。[不带 3vi](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/configs/hrda/goji26IRRG2goji30RGB_hrda.py) 关闭 UDA，[train.py](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/tools/train.py) 拆回仅源 | 区分显式方法和真实数据流。本文只按源 Val 选权 |
+| 多尺度 | [HRDA 论文](https://www.ecva.net/papers/eccv_2022/papers_ECCV/html/1999_ECCV_2022_paper.php)、PSSAL-DA [分割器](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/mmseg/models/segmentors/hrda_encoder_decoder.py)与[解码头](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/mmseg/models/decode_heads/hrda_head.py)、HRDA [分割器](https://github.com/lhoyer/HRDA/blob/c370b5b0fe3c6238993435819f9a8f1518c413b5/mmseg/models/segmentors/hrda_encoder_decoder.py)与[解码头](https://github.com/lhoyer/HRDA/blob/c370b5b0fe3c6238993435819f9a8f1518c413b5/mmseg/models/decode_heads/hrda_head.py)使用双分辨率、局部高分裁剪和学习式尺度注意力 | Hiera 四层来自一次输入。未复现 HRDA，不能把两者差异全部归因于骨干 |
+| 模型 | [原版 SAM2-UNet](https://github.com/WZH0120/SAM2-UNet/blob/01598e5e9912ffb23f965ecbebf4d1dfecbaa56e/SAM2UNet.py) 冻结 Hiera 后加 Adapter，四个 RFB，三次上采样，三头回原尺寸 | [模型](../SAM2UNet.py) 保留未参与 forward 的 up4 键与优化器顺序。五类 [CE 及头权重](../utils/losses.py) 为本项目选择 |
+| 教师与优化 | [PSSAL-DA DACS](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/mmseg/models/uda/dacs.py) 和 [HRDA DACS](https://github.com/lhoyer/HRDA/blob/c370b5b0fe3c6238993435819f9a8f1518c413b5/mmseg/models/uda/dacs.py) 的初始化、动态平均和多次反传一次优化，[PyTorch AveragedModel](https://github.com/pytorch/pytorch/blob/v2.7.1/torch/optim/swa_utils.py) 的非平均缓冲区策略 | [训练器](../uda/runner.py) 成功更新后才做 [EMA](../uda/ema.py)，仅平均可训练参数并复制 buffers。不加 ClassMix 或 DACS 高置信比例赋权 |
+| 目标监督 | [UniMatch](https://github.com/LiheYoung/UniMatch/blob/0324f3dd4a22128105a5eb135d2586c0bb3cc647/unimatch.py) 的弱强一致性按非忽略数归一，[MIC](https://arxiv.org/abs/2212.01322) 用 EMA 完整视图监督遮挡视图 | 按实际接受数归一，损失尺度不同。沿用同几何弱强视图，不引入遮挡或其他增强 |
+| 研究边界 | [LFMDA 论文](https://pubmed.ncbi.nlm.nih.gov/40668721/) 与[实现](https://github.com/StuLiu/LFMDA/blob/88d9f2cda2e0c666611a0a8857240aaeb39a972b/tools/train_ssl_lfmda.py)使用基础模型蒸馏和伪标签改进，[DFUDA](https://github.com/ycheon1101/DFUDA) 提供特征对齐和伪标签改进先例 | 这些先例不能证明当前组合有效。比较同一 SAM2-UNet 下 EMA 相对仅源的变化 |
+| 运行方式 | [PrecisionLoggerHook](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/mmseg/utils/precision_logger.py)、[独立测试](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/tools/test.py)、[分组脚本](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/scripts/train_comparison_20k.sh) | 原生 PyTorch，沿用路径启动、Iter 顺序和同前缀日志。默认种子折叠与 CSV 是本项目约定 |

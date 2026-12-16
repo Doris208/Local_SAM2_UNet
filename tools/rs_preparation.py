@@ -6,18 +6,21 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import os
+import sys
 import random
 import shutil
 import stat
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+import torch
+from torch.utils.data import DataLoader
 
 from datasets import build_dataset
 from datasets.rs_dataset import build_label_lookup, read_raster
 from datasets.rs_views import train_images
-from tools.prepare_vaihingen import SPLITS, label_colors, save_verified_patch
-from tools.verify_rs_dataloader import verify_batch, verify_sample
+from tools.prepare_vaihingen import SPLITS, colorize_labels, label_colors, save_verified_patch
 
 
 def check(ok, message):
@@ -288,3 +291,206 @@ class Product:
               dict(Counter('/'.join(f['path'].split('/')[:2]) for f in self.files)), flush=True)
         verify_views(self.root, {v: json.loads((self.root / 'metadata' / f'{v}.json').read_text(encoding='utf-8'))
                                  for v in self.configs})
+
+
+def read_reference(path, mode):
+    expected_format = 'PNG' if Path(path).suffix.lower() == '.png' else 'TIFF'
+    with Image.open(path) as raster:
+        check((raster.mode, raster.format) == (mode, expected_format), f'Unexpected format or mode: {path}')
+        return np.array(raster)
+
+
+def verify_sample(sample, config, root):
+    meta = sample['meta']
+    image = read_reference(meta['image_path'], 'RGB')
+    label = read_reference(meta['label_path'], 'L')
+    height, width = meta['patch_shape'].tolist()
+    check(image.shape == (height, width, 3) and label.shape == (height, width), 'Invalid patch dimensions')
+    check(image.dtype == label.dtype == np.uint8, 'Expected uint8 source patches')
+    source_colors = label_colors(config.get('source_labels', config))
+    source_rgb = colorize_labels(label, source_colors, meta['label_path'])
+    if config.get('ann_dir_rgb') is not None:
+        rgb_path = root / config['ann_dir_rgb'] / meta['split'] / Path(meta['label_path']).name
+        if config.get('export_rgb_gt') or rgb_path.is_file():
+            np.testing.assert_array_equal(read_reference(rgb_path, 'RGB'), source_rgb, err_msg=str(rgb_path))
+    # Compare against the original labels for each substitution, including when IDs are swapped.
+    supervision = label.copy()
+    for source_id, target_id in config['loader'].get('label_remap', {}).items():
+        supervision[label == int(source_id)] = target_id
+    target_ids = set(range(config['num_classes'])) | {config['ignore_index']}
+    check(set(np.unique(supervision).tolist()) <= target_ids, 'Invalid remapped label IDs')
+    if 'window' in meta:
+        x1, y1, x2, y2 = meta['window'].tolist()
+        tile_h, tile_w = meta['tile_shape'].tolist()
+        check(0 <= x1 < x2 <= tile_w and 0 <= y1 < y2 <= tile_h and (y2 - y1, x2 - x1) == (height, width),
+                'Invalid original window coordinates')
+    normalization = config['loader']['normalization']
+    settings = config['loader'][meta['split']]
+    photometric = settings.get('photometric', {})
+    scales = settings.get('scale_factors', ())
+    augmentation = meta.get('augmentation')
+    uses_augmentation = bool(scales or settings.get('cat_max_ratio', 1) < 1
+                             or settings.get('rotate90_prob', 0) or photometric.get('prob', 0))
+    check((augmentation is not None) == uses_augmentation, 'Missing or unexpected augmentation parameters')
+    reference_image, reference_label = image, supervision
+    if augmentation is not None:
+        check(meta['split'] == 'train', 'Evaluation used train-only augmentation')
+        scale = augmentation['scale_factor']
+        check(scale in (scales or (1.0,)), 'Unexpected scale factor')
+        scaled_h, scaled_w = max(1, round(height * scale)), max(1, round(width * scale))
+        check(augmentation['scaled_shape'].tolist() == [scaled_h, scaled_w], 'Invalid scaled dimensions')
+        check(augmentation['crop_space'] == ('scaled_padded_patch' if scales else 'original_patch'),
+                'Invalid crop coordinate space')
+        if (scaled_h, scaled_w) != (height, width):
+            size = (scaled_w, scaled_h)
+            reference_image = np.array(Image.fromarray(image).resize(size, Image.Resampling.BILINEAR))
+            reference_label = np.array(Image.fromarray(supervision).resize(size, Image.Resampling.NEAREST))
+        pad_h, pad_w = augmentation['pad_bottom_right'].tolist()
+        if scales:
+            crop_h, crop_w = settings['crop_size']
+            expected_padding = (max(0, crop_h - scaled_h), max(0, crop_w - scaled_w))
+        else:
+            expected_padding = (0, 0)
+        check((pad_h, pad_w) == expected_padding, 'Invalid crop padding')
+        if pad_h or pad_w:
+            mean_pixels = np.asarray(normalization['mean'], dtype=np.float32) * normalization['pixel_scale']
+            fill = np.rint(np.clip(mean_pixels, 0, 255)).astype(np.uint8)
+            reference_image = np.stack([
+                np.pad(band, ((0, pad_h), (0, pad_w)), constant_values=color)
+                for band, color in zip(reference_image.transpose(2, 0, 1), fill)
+            ], axis=-1)
+            reference_label = np.pad(reference_label, ((0, pad_h), (0, pad_w)), constant_values=config['ignore_index'])
+    x1, y1, x2, y2 = meta['crop_bbox'].tolist()
+    crop_height, crop_width = reference_label.shape
+    check(0 <= x1 < x2 <= crop_width and 0 <= y1 < y2 <= crop_height, 'Invalid online crop coordinates')
+    if meta['spatial_mode'] == 'random_crop':
+        check([y2 - y1, x2 - x1] == list(settings['crop_size']), 'Unexpected online crop dimensions')
+    reference_image, reference_label = reference_image[y1:y2, x1:x2], reference_label[y1:y2, x1:x2]
+    out_h, out_w = meta['input_shape'].tolist()
+    if meta['spatial_mode'] == 'resize':
+        reference_image = np.array(Image.fromarray(reference_image).resize((out_w, out_h), Image.Resampling.BILINEAR))
+        reference_label = np.array(Image.fromarray(reference_label).resize((out_w, out_h), Image.Resampling.NEAREST))
+        if meta['split'] != 'train':
+            np.testing.assert_array_equal(sample['original_label'].numpy(), supervision)
+    if meta['horizontal_flip']:
+        reference_image, reference_label = np.flip(reference_image, axis=1), np.flip(reference_label, axis=1)
+    if meta['vertical_flip']:
+        reference_image, reference_label = np.flip(reference_image, axis=0), np.flip(reference_label, axis=0)
+
+    if augmentation is not None:
+        angle = augmentation['rotation_degrees']
+        check(angle == 0 or (settings.get('rotate90_prob', 0) > 0 and angle in (90, 180, 270)),
+                'Invalid rotation angle')
+        if angle:
+            check(reference_label.shape[0] == reference_label.shape[1], 'Rotation requires a square output')
+            reference_image = np.rot90(reference_image, angle // 90)
+            reference_label = np.rot90(reference_label, angle // 90)
+        contrast, brightness = augmentation['contrast_factor'], augmentation['brightness_factor']
+        if augmentation['photometric_applied']:
+            limit = photometric.get('contrast_limit', 0)
+            check(photometric.get('prob', 0) > 0 and 1 - limit <= contrast <= 1 + limit
+                    and abs(brightness) <= photometric.get('brightness_limit', 0), 'Invalid photometric coefficients')
+            pixels = reference_image.astype(np.float32) * contrast + brightness * 255.0
+            pixels = np.minimum(np.maximum(pixels, 0), 255)
+            reference_image = np.round(pixels).astype(np.uint8)
+        else:
+            check((contrast, brightness) == (1.0, 0.0), 'Unexpected inactive photometric coefficients')
+    normalized = (reference_image.astype(np.float64) / normalization['pixel_scale']
+                  - normalization['mean']) / normalization['std']
+    np.testing.assert_allclose(sample['image'].numpy(), normalized.transpose(2, 0, 1), atol=1e-6, rtol=1e-6)
+    np.testing.assert_array_equal(sample['label'].numpy(), reference_label)
+    indices = set(np.unique(reference_label).tolist())
+    check(indices <= target_ids, 'Invalid transformed label IDs')
+    ignore_pixels = int(np.count_nonzero(reference_label == config['ignore_index']))
+    check(meta['ignore_pixels'] == ignore_pixels and meta['all_ignore'] == (ignore_pixels == reference_label.size),
+            'Ignore counts disagree with the transformed supervision')
+    check(sample['image'].dtype == torch.float32 and sample['label'].dtype == torch.int64
+            and sample['image'].shape == (3, out_h, out_w) and sample['label'].shape == (out_h, out_w)
+            and torch.isfinite(sample['image']).all().item(), 'Invalid sample tensors')
+    if meta['split'] != 'train':
+        check(not meta['horizontal_flip'] and not meta['vertical_flip'] and meta['spatial_mode'] != 'random_crop',
+                'Evaluation used a random transform')
+    stats = {'filename': meta['filename'], 'image_shape': list(sample['image'].shape),
+             'label_shape': list(sample['label'].shape), 'label_ids': sorted(indices), 'ignore_pixels': ignore_pixels,
+             'patch_shape': meta['patch_shape'].tolist(), 'crop_bbox': meta['crop_bbox'].tolist(),
+             'horizontal_flip': meta['horizontal_flip'],
+             'vertical_flip': meta['vertical_flip']}
+    if 'tile_id' in meta:
+        stats.update(tile_id=meta['tile_id'], tile_shape=meta['tile_shape'].tolist(), window=meta['window'].tolist())
+    if augmentation is not None:
+        stats['augmentation'] = {key: value.tolist() if torch.is_tensor(value) else value
+                                 for key, value in augmentation.items()}
+    return stats, (image, source_rgb, reference_image, reference_label)
+
+
+def save_preview(path, originals_and_transformed, config):
+    image, original_rgb, transformed_image, transformed_label = originals_and_transformed
+    transformed_rgb = colorize_labels(transformed_label, label_colors(config), 'preview transformed index mask')
+    canvas = Image.new('RGB', (1024, 1072), '#181818')
+    draw = ImageDraw.Draw(canvas)
+    view = config.get('view', 'irrg').upper()
+    for slot, (array, title) in enumerate(zip((image, original_rgb, transformed_image, transformed_rgb),
+                                               (f'Original {view}', 'Original RGB GT', f'Model input {view}', 'Model input RGB GT'))):
+        x, y = (slot % 2) * 512, (slot // 2) * 536
+        panel = Image.fromarray(array)
+        panel.thumbnail((512, 512), Image.Resampling.NEAREST)
+        draw.text((x + 6, y + 5), title, fill='white')
+        canvas.paste(panel, (x, y + 24))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('xb') as stream:
+        canvas.save(stream, format='PNG')
+
+
+def verify_batch(dataset, batch_size, workers, seed):
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=dataset.split == 'train', num_workers=workers,
+                        generator=torch.Generator().manual_seed(seed))
+    batch = next(iter(loader))
+    image, meta = batch['image'], batch['meta']
+    n, channels, height, width = image.shape
+    check(channels == 3 and image.device.type == 'cpu' and image.dtype == torch.float32
+            and torch.isfinite(image).all().item(), 'Invalid CPU image batch')
+    check(len(meta['filename']) == n and meta['input_shape'].tolist() == [[height, width]] * n
+            and meta['crop_bbox'].shape == (n, 4) and meta['patch_shape'].shape == (n, 2), 'Invalid collated metadata')
+    if dataset.patch_metadata:
+        check(meta['window'].shape == (n, 4) and meta['tile_shape'].shape == (n, 2)
+                and len(meta['tile_id']) == n, 'Invalid collated tile metadata')
+    if dataset.split != 'train':
+        check(list(meta['filename']) == [dataset.images[key].name for key in dataset.stems[:n]],
+                'Unexpected evaluation batch order')
+    result = {'image_shape': list(image.shape), 'image_dtype': str(image.dtype)}
+    if dataset.labels is None:
+        check('label' not in batch and 'original_label' not in batch and 'label_path' not in meta,
+                'Image-only batch includes supervision fields')
+    else:
+        label = batch['label']
+        check(label.dtype == torch.int64 and label.device.type == 'cpu' and label.shape == (n, height, width),
+                'Invalid CPU label batch')
+        check((((label >= 0) & (label < dataset.num_classes)) | (label == dataset.ignore_index)).all().item(),
+                'Unexpected label ID in batch')
+        result.update(label_shape=list(label.shape), label_dtype=str(label.dtype))
+    return result
+
+
+def audit_product(root, mount):
+    """Restrict dataset file access to one published domain in this standalone process."""
+    check(mount in root.parents, 'Expected product under the audited datasets mount')
+    counts = {}
+
+    def audit(event, args):
+        if event not in ('open', 'os.listdir', 'os.scandir') or not isinstance(args[0], str):
+            return
+        path = Path(args[0]).resolve()
+        if path == mount or mount in path.parents:
+            check(path == root or root in path.parents, f'Access outside product: {path}')
+            if event == 'open':
+                # pathlib on Python 3.8 also dispatches os.open with mode=None.
+                writes = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC | os.O_CREAT
+                check(not (args[2] & writes), f'Expected read-only access: {path}')
+            role = path.relative_to(root).parts
+            key = role[0] if role else '.'
+            counts[key] = counts.get(key, 0) + 1
+        elif path.suffix.lower() in ('.zip', '.tif', '.tiff', '.csv', '.jsonl'):
+            raise ValueError(f'External dataset file: {path}')
+
+    sys.addaudithook(audit)
+    return counts

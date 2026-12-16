@@ -24,7 +24,12 @@ done
 
 base=/root/shared-nvme/experiments/sam2_unet/uda/smoke
 mkdir -p "$base"
-run=$(mktemp -d "$base/ema_${purpose}.XXXXXXXX")
+if [[ -n ${SMOKE_DIR:-} ]]; then
+    run=$SMOKE_DIR
+    mkdir -- "$run"
+else
+    run=$(mktemp -d "$base/ema_${purpose}.XXXXXXXX")
+fi
 echo "EMA $purpose output: $run"
 common=("$cfg" --mode ema --run-purpose "$purpose" --seed 2026 --precision bf16
         --val-interval 2 --checkpoint-interval 2 --log-interval 1

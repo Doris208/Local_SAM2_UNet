@@ -22,7 +22,12 @@ done
 
 base=/root/shared-nvme/experiments/sam2_unet/uda/smoke
 mkdir -p "$base"
-run=$(mktemp -d "$base/source_only.XXXXXXXX")
+if [[ -n ${SMOKE_DIR:-} ]]; then
+    run=$SMOKE_DIR
+    mkdir -- "$run"
+else
+    run=$(mktemp -d "$base/source_only.XXXXXXXX")
+fi
 echo "Smoke output: $run"
 common=("$cfg" --mode source_only --seed 2026 --precision bf16
         --max-iters 4 --val-interval 2 --checkpoint-interval 2

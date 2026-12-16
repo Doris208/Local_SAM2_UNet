@@ -8,7 +8,7 @@ from uda import checkpoint as ck
 from uda.comparison import SPECTRAL
 from uda.config import CLASSES, MODES, load_config, plan, require
 from uda.evaluation import verify_result
-from uda.protocol import (SCORES, check_matrix, child, key, load_lock, mean, read, result_dir, table, write_text)
+from uda.protocol import (SCORES, check_matrix, child, fresh_dir, key, load_lock, mean, read, result_dir, table, write_text)
 from utils.logging_utils import atomic_file, timestamp, write_json
 
 
@@ -102,7 +102,7 @@ def collect(root, lock):
         tid, mode, seed = name.split('/')
         task = load_config(m['training'][f'{tid}/ema/{seed}']['config'])
         info = plan(task, mode, int(seed[5:]))
-        path = result_dir(root, info)
+        path = result_dir(root, info, matrix=m)
         path = child(root, path.relative_to(root))
         if not (path/'run_state.json').exists() or read(path/'run_state.json')['status'] != 'completed':
             missing.append(name)
@@ -266,7 +266,7 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
     complete = not missing and not unverified and len(gains) == matrix['pairs']
     require(not freeze or complete, f'Cannot freeze. Missing={missing}, not_verified={unverified}')
     status = ('frozen' if freeze else 'evaluated') if complete else 'incomplete'
-    target = child(root, 'frozen' if freeze else 'summaries/'+uuid4().hex)
+    target = child(root, 'frozen') if freeze else fresh_dir(root, 'summary')
     require(not target.exists(), 'Refusing to replace archive')
     out = child(root, '.publishing-'+uuid4().hex)
     out.mkdir()

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from test_uda_evaluation import student
 from uda import baselines as b, checkpoint as ck, comparison, diagnostics as d, ema, evaluation, protocol, reports
+from uda import run_io
 from utils.logging_utils import write_json
 
 
@@ -114,6 +115,19 @@ def reseal(path, lock):
 
 class AdmissionTests(unittest.TestCase):
     def test_lock_from_log_files_without_training_or_target_access(self):
+        old = self.lock_from_logs(flat=False)
+        new = self.lock_from_logs(flat=True)
+        for name, run in old['runs'].items():
+            current = new['runs'][name]
+            for k in ('best', 'diagnostic', 'source_identity', 'adaptation_identity'):
+                self.assertEqual(current[k], run[k])
+            segment = current['chain'][0]
+            self.assertIn('config.json', segment['evidence'])
+            self.assertNotIn('logs/events.jsonl', segment['evidence'])
+            if run['mode'] == 'ema':
+                self.assertEqual(current['best_evidence']['events_sha256'], segment['evidence'][segment['events_path']])
+
+    def lock_from_logs(self, flat):
         m = schedule('--group', 'isprs')
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -133,20 +147,34 @@ class AdmissionTests(unittest.TestCase):
                 state.update(task_id=cfg['task_id'], mode=cfg['mode'], parent=None)
                 identity = dict(source=src, mode=cfg['mode'], task_id=cfg['task_id'], direction=cfg['name_dataset'],
                                 stream=dict(source=src['input']), log_interval=3)
-                (run/'configs').mkdir(parents=True)
-                (run/'logs').mkdir()
+                run.mkdir(parents=True)
+                details = dict(initialization=payload['initialization'], environment={},
+                               source=dict(src['protocol'], **src['input']['policy']))
                 if cfg['mode'] == 'ema':
                     state['run_purpose'] = 'train'
                     adaptation = payload['adaptation_identity']
                     identity.update(adaptation=adaptation, run_purpose='train')
                     identity['stream']['target'] = adaptation['target']
-                    write_json(run/'configs/adaptation_identity.json', adaptation)
-                for field, value in [('effective_config', cfg), ('source_identity', src),
-                                     ('resume_identity', identity), ('initialization', payload['initialization'])]:
-                    write_json(run/'configs'/(field+'.json'), value)
+                    if flat:
+                        t = adaptation['target']
+                        details['comparison_identity'] = dict(version=comparison.SPACE_VERSION, run_id=name,
+                            task_id=cfg['task_id'], domain=t['domain'], view=t['view'], target_size=7,
+                            records_sha256=t['records_sha256'], spatial_sha256='a'*64)
+                if flat:
+                    state.update(run_io.new_logs())
+                    write_json(run/'config.json', run_io.snapshot(cfg, identity, **details))
+                else:
+                    (run/'configs').mkdir()
+                    (run/'logs').mkdir()
+                    if cfg['mode'] == 'ema':
+                        write_json(run/'configs/adaptation_identity.json', adaptation)
+                    for field, value in [('effective_config', cfg), ('source_identity', src),
+                                         ('resume_identity', identity), ('initialization', payload['initialization'])]:
+                        write_json(run/'configs'/(field+'.json'), value)
                 write_json(run/'run_state.json', state)
-                (run/'logs/events.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows), encoding='utf-8')
-                (run/'logs/train.log').write_text('six updates', encoding='utf-8')
+                log, events = run_io.logs(state)
+                (run/events).write_text(''.join(json.dumps(r)+'\n' for r in rows), encoding='utf-8')
+                (run/log).write_text('six updates', encoding='utf-8')
             original = ck.file_digest
             def file_hash(path):
                 return protocol.digest(str(path)) if path in payloads else original(path)
@@ -157,6 +185,8 @@ class AdmissionTests(unittest.TestCase):
             lock = protocol.load_lock(root/'protocol.lock.json')
             self.assertEqual(len(lock['runs']), 7)
             self.assertEqual(lock['runs']['A1/ema/seed_2026']['diagnostic']['best_target_updates'], 3)
+
+        return lock
 
     def test_best_not_final(self):
         cfg = schedule()['training']['A1/ema/seed_2026']['settings']

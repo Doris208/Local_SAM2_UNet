@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import random
 import unittest
 from unittest.mock import patch
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import numpy as np
@@ -18,10 +19,24 @@ from tools import prepare_potsdam as pots
 from tools.prepare_rs_datasets import ADAPTERS, arguments, deployment_root, require_absent
 from argparse import ArgumentTypeError
 from tools.prepare_vaihingen import colorize_labels, label_colors, patch_rows, window_starts
-from tools.rs_preparation import Product, check_geo, training_path
+from tools.rs_preparation import Product, audit_product, check_geo, training_path
 
 
 class PreparationTests(unittest.TestCase):
+    def test_read_only_loader_audit(self):
+        import os
+        with TemporaryDirectory() as tmp, patch('sys.addaudithook') as install:
+            mount = Path(tmp).resolve()
+            root = mount/'product'
+            counts = audit_product(root, mount)
+            hook = install.call_args.args[0]
+            file = str(root/'img_dir/train/img.tif')
+            hook('open', (file, 'rb', os.O_RDONLY))
+            self.assertEqual(counts, {'img_dir': 1})
+            for path, flags in [(file, os.O_CREAT), (str(mount/'other'), os.O_RDONLY)]:
+                with self.assertRaises(ValueError):
+                    hook('open', (path, None, flags))
+
     def test_portable_views(self):
         mount = '/root/shared-nvme/datasets'
         for invalid in ('relative', 'D:/datasets', '/root/../tmp', '/root\\datasets'):

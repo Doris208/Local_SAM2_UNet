@@ -49,7 +49,7 @@ class DirectionTests(unittest.TestCase):
                         self.assertTrue(spec['root'].startswith('/root/shared-nvme/datasets/'))
                         self.assertNotIn('\\', spec['root'])
                     self.assertEqual(info['target']['active'], mode == 'ema')
-                    self.assertTrue(info['work_dir'].endswith(f'/{name}/{name}_sam2_unet_{mode}/seed_2026'))
+                    self.assertTrue(info['work_dir'].endswith(f'/work_dirs/{name}/{name}_sam2_unet_{mode}'))
 
     def test_one_entry_no_data_or_other_configs(self):
         allowed = {PROJECT / filename('C3'), BASES / 'uda_goji.py'}

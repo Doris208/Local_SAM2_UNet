@@ -4,12 +4,12 @@ from datetime import datetime
 import math
 from pathlib import Path
 
-from uda import checkpoint as ck, ema
+from uda import checkpoint as ck, ema, run_io
 from uda.config import load_config, require
 from uda.protocol import SOURCE_FIELDS, best_path, check_best, check_source, decode, metrics, read
 
 
-def log_rows(path):
+def log_rows(path, until=None):
     rows = []
     with path.open(encoding='utf-8') as stream:
         for i, line in enumerate(stream, 1):
@@ -17,6 +17,8 @@ def log_rows(path):
                 row = decode(line)
                 require(line.endswith('\n') and isinstance(row, dict), 'Uncommitted or invalid event')
                 rows.append(row)
+                if until is not None and row.get('event') == 'checkpoint' and row.get('iter') == until:
+                    break
             except ValueError as exc:
                 raise ValueError(f'{path}:{i}: {exc}') from exc
     return rows
@@ -31,29 +33,36 @@ def committed(rows, parent):
     raise ValueError('Missing committed parent checkpoint')
 
 
-def history(root, seen=()):
+def history(root, seen=(), *, until=None):
     root = Path(root).resolve()
     state = read(root/'run_state.json')
-    cfg = read(root/'configs/effective_config.json')
-    identity = read(root/'configs/resume_identity.json')
+    log, events = run_io.logs(state)
+    data = run_io.configuration(root, state, 'effective_config', 'resume_identity', reader=read)
+    cfg, identity = data['effective_config'], data['resume_identity']
     owner = state['run_id']
     require(owner and owner not in seen and state['task_id'] == cfg['task_id']
             and state.get('mode', cfg['mode']) == cfg['mode']
             and Path(cfg['work_dir']).resolve() == root, f'{root}: cyclic or incorrect training directory')
-    rows = log_rows(root/'logs/events.jsonl')
+    rows = log_rows(root/events, until)
     require(rows and all(e['run_id'] == owner and e.get('mode', cfg['mode']) == cfg['mode']
                          and e.get('task_id', cfg['task_id']) == cfg['task_id'] for e in rows),
             f'{root}: incorrect event ownership')
-    files = ['run_state.json', 'logs/events.jsonl', 'logs/train.log', 'configs/effective_config.json',
-             'configs/source_identity.json', 'configs/initialization.json', 'configs/resume_identity.json']
-    if cfg['mode'] == 'ema':
-        files.append('configs/adaptation_identity.json')
-        if (root/'configs/comparison_identity.json').is_file():
-            files.append('configs/comparison_identity.json')
-    if (root/'configs/environment.json').exists():
-        files.append('configs/environment.json')
+    files = ['run_state.json', log, events]
+    if 'layout' in state:
+        files.append('config.json')
+    else:
+        files.extend(['configs/effective_config.json', 'configs/source_identity.json',
+                      'configs/initialization.json', 'configs/resume_identity.json'])
+        if cfg['mode'] == 'ema':
+            files.append('configs/adaptation_identity.json')
+            if (root/'configs/comparison_identity.json').is_file():
+                files.append('configs/comparison_identity.json')
+        if (root/'configs/environment.json').exists():
+            files.append('configs/environment.json')
     chain = [dict(run_id=owner, root=str(root), parent=state['parent'],
                   evidence={f: ck.file_digest(root/f) for f in files})]
+    if 'layout' in state:
+        chain[0]['events_path'] = events
     parent = state['parent']
     resumes = [e for e in rows if e['event'] == 'resume']
     if parent is None:
@@ -63,7 +72,7 @@ def history(root, seen=()):
         path = Path(parent['path'])
         require(path.name == 'latest.pth' and cfg['resume_from'] == state['resume_from'] == str(path)
                 and len(resumes) == 1 and resumes[0]['parent'] == parent, 'Broken parent path or resume event')
-        earlier, previous, _, prior_identity, ancestors = history(path.parent, (*seen, owner))
+        earlier, previous, _, prior_identity, ancestors = history(path.parent, (*seen, owner), until=parent['iter'])
         require(prior_identity == identity and previous['run_id'] == parent['run_id'], 'Wrong parent run or identity')
         earlier = committed(earlier, parent)
         resume, checkpoint = resumes[0], earlier[-1]
@@ -151,7 +160,7 @@ def best_evidence(rows, record):
     owner = next(s for s in record['chain'] if s['run_id'] == val['run_id'])
     event = {k: val[k] for k in ('event', 'run_id', 'iter', 'best', ck.METRIC, 'target_updates', 'lambda_target')}
     return dict(source_val=event, checkpoint_target_updates=best_checkpoint(rows, val)['target_updates'],
-                events_sha256=owner['evidence']['logs/events.jsonl'],
+                events_sha256=owner['evidence'][owner.get('events_path', 'logs/events.jsonl')],
                 student_sha256=record['sha256'], final_target_updates=rows[-1]['target_updates'])
 
 
@@ -272,13 +281,18 @@ def summarize_log(rows, cfg, state, env):
     return report, curves
 
 
-def inspect(root, expected, *, formal=False):
+def inspect(root, expected, *, formal=False, export_csv=None):
     root = Path(root).resolve()
     rows, state, cfg, identity, chain = history(root)
-    src = read(root/'configs/source_identity.json')
-    init = read(root/'configs/initialization.json')
-    env_file = root/'configs/environment.json'
-    env = read(env_file) if env_file.exists() else {}
+    names = ['source_identity', 'initialization']
+    if 'layout' in state or (root/'configs/environment.json').exists():
+        names.append('environment')
+    if cfg['mode'] == 'ema':
+        names.append('adaptation_identity')
+        if 'layout' in state or 'configs/comparison_identity.json' in chain[-1]['evidence']:
+            names.append('comparison_identity')
+    data = run_io.configuration(root, state, *names, reader=read)
+    src, init, env = data['source_identity'], data['initialization'], data.get('environment', {})
     task = load_config(expected['config'])
     mode = cfg['mode']
     fields = (*SOURCE_FIELDS, 'mode', 'task_id', 'name_dataset', 'logging', 'checkpoint')
@@ -291,13 +305,15 @@ def inspect(root, expected, *, formal=False):
             f'{root}: inconsistent source or resume identity')
     adaptation = None
     if mode == 'ema':
-        adaptation = read(root/'configs/adaptation_identity.json')
+        adaptation = data['adaptation_identity']
         require(adaptation == identity['adaptation'] and adaptation['target'] == identity['stream']['target']
                 and cfg['ema'] == expected['ema'] == adaptation['recipe']
                 and state['run_purpose'] == cfg['run_purpose'] == identity['run_purpose'] == 'train',
                 f'{root}: incompatible EMA or non-training run')
     report, curves = summarize_log(rows, cfg, state, env)
     if not formal:
+        if export_csv is not None:
+            run_io.write_history(export_csv, run_io.committed_vals(rows), cfg)
         return report, curves, state['status']
     require(cfg['runner']['max_iters'] > 4 and cfg.get('run_purpose', 'train') == 'train'
             and 'smoke' not in root.parts and 'probe' not in root.parts, f'{root}: short run or diagnostic')
@@ -316,6 +332,6 @@ def inspect(root, expected, *, formal=False):
     check_best(ck.load_file(path, 'best', mode), expected, task, record)
     if adaptation:
         record['best_evidence'] = best_evidence(rows, record)
-        if 'configs/comparison_identity.json' in chain[-1]['evidence']:
-            record['comparison_identity'] = read(root/'configs/comparison_identity.json')
+        if 'comparison_identity' in data:
+            record['comparison_identity'] = data['comparison_identity']
     return record

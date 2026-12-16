@@ -1,12 +1,14 @@
 """Remote-only comparison for the four-update continuous and resumed CUDA runs."""
 
-import json
+import csv
 from hashlib import sha256
 import math
 from pathlib import Path
 import sys
 
-from uda import checkpoint as ck, ema
+from uda import checkpoint as ck, ema, run_io
+from uda.diagnostics import history, log_rows
+from uda.protocol import read
 from uda.config import require
 
 
@@ -17,6 +19,55 @@ COUNTS = ('iter', 'attempted_batches', 'source_samples', 'all_ignore_batches',
           'fp16_overflow_batches', 'consecutive_skips')
 EXACT = (*COUNTS, 'batch_size', 'stems', 'tile_ids', 'windows', 'crops', 'valid_pixels',
          'status', 'lr', 'next_lr', 'scheduler_step')
+
+
+def parameter_groups(model):
+    groups = {
+        'adapter_prompt_learn': [p for wrapper in model.encoder.blocks for p in wrapper.prompt_learn.parameters()],
+        'rfb': [p for module in (model.rfb1, model.rfb2, model.rfb3, model.rfb4) for p in module.parameters()],
+        'decoder': [p for module in (model.up1, model.up2, model.up3) for p in module.parameters()],
+        'main_head': list(model.head.parameters()),
+        'side1': list(model.side1.parameters()),
+        'side2': list(model.side2.parameters()),
+        'up4_unused': list(model.up4.parameters()),
+    }
+    adapter_parameters = {id(p) for p in groups['adapter_prompt_learn']}
+    groups['hiera_original'] = [p for p in model.encoder.parameters() if id(p) not in adapter_parameters]
+    grouped_ids = [id(p) for params in groups.values() for p in params]
+    if len(grouped_ids) != len(set(grouped_ids)) or set(grouped_ids) != {id(p) for p in model.parameters()}:
+        raise RuntimeError('Parameter groups must cover each model parameter exactly once')
+    for name, params in groups.items():
+        expected_trainable = name != 'hiera_original'
+        if not params or any(p.requires_grad != expected_trainable for p in params):
+            raise RuntimeError(f'Parameter freeze policy failed for {name}')
+    if any(p.requires_grad for wrapper in model.encoder.blocks for p in wrapper.block.parameters()):
+        raise RuntimeError('An original Hiera block inside an Adapter is trainable')
+    return groups
+
+
+def check_gradients(model):
+    import torch
+
+    require(not model.encoder.training and all(not b.block.training and b.prompt_learn.training
+                                               for b in model.encoder.blocks), 'Unexpected Hiera/Adapter mode')
+    groups = parameter_groups(model)
+    results = {}
+    for name, params in groups.items():
+        gradients = [p.grad for p in params if p.grad is not None]
+        if name in ('hiera_original', 'up4_unused'):
+            if gradients:
+                raise RuntimeError(f'{name}: unexpected gradients')
+            results[name] = {'tensors_with_gradient': 0}
+            continue
+
+        if len(gradients) != len(params):
+            raise RuntimeError(f'{name}: {len(gradients)}/{len(params)} parameter tensors received gradients')
+        finite = torch.stack([torch.isfinite(grad).all() for grad in gradients]).all().item()
+        nonzero = torch.stack([torch.count_nonzero(grad) for grad in gradients]).any().item()
+        if not finite or not nonzero:
+            raise RuntimeError(f'{name}: expected finite gradients with at least one nonzero value')
+        results[name] = {'tensors_with_gradient': len(gradients), 'finite': finite, 'nonzero': nonzero}
+    return results
 
 
 def state_digest(state):
@@ -31,8 +82,16 @@ def state_digest(state):
 
 
 def inspect_run(root, status, step, purpose=None):
-    summary = json.loads((root / 'run_state.json').read_text(encoding='utf-8'))
-    events = [json.loads(line) for line in (root / 'logs/events.jsonl').read_text(encoding='utf-8').splitlines()]
+    summary = read(root / 'run_state.json')
+    events = log_rows(root / run_io.logs(summary)[1])
+    if 'layout' in summary:
+        require(sum(e['event'] == 'model_check' for e in events) == 1, 'Missing gradient audit')
+        rows, _, cfg, _, _ = history(root)
+        expected = [run_io.val_row(v, cfg) for v in run_io.committed_vals(rows)]
+        with (root/'val_history.csv').open(encoding='utf-8-sig', newline='') as stream:
+            require(list(csv.DictReader(stream)) == [
+                {k: str(v) if v is not None else '' for k, v in row.items()} for row in expected
+            ], 'Validation CSV differs from committed log chain')
     last = ck.load_file(root / 'latest.pth', 'latest', 'ema' if purpose else 'source_only')
     config = last['effective_config']
     ck.validate_latest(last, config, last['resume_identity'], resume=False)
@@ -117,7 +176,7 @@ def check_ema_trace(batches, cfg, last):
         if probe:
             require(stats['n_keep'] == stats['n_valid'] > 0 and gradients, 'Probe has no valid gradient')
         print('EMA', step, 'alpha', b['alpha'], 'accepted', stats['n_keep'], '/', stats['n_valid'],
-              'head gradient norm', b.get('target_grad_norm'), b['teacher_check'])
+              'head gradient norm', b.get('target_grad_norm'), 'EMA error', b['teacher_check']['head_max_error'])
     require(step == last['progress']['iter'] and delivered == last['stream']['delivered']
             and batches[-1]['target_updates'] == last['progress']['target_updates'], 'Missing EMA batches')
     return gradients
@@ -166,14 +225,13 @@ def compare(continuous, first, second):
             continue
         diffs = {k: abs(left['losses'][k] - right['losses'][k])
                  for k in ('loss', 'loss_main', 'loss_aux1', 'loss_aux2')}
-        print('Batch', i, 'iter', left['iter'], left['status'], 'absolute errors', diffs)
+        print('Batch', i, 'iter', left['iter'], left['status'], 'max loss error', max(diffs.values()))
         within &= all(math.isfinite(d) and d <= LOSS_ATOL for d in diffs.values())
     for left, right in zip(continuous['vals'], vals):
         diff = abs(left[ck.METRIC] - right[ck.METRIC])
         print('Val', left['iter'], 'absolute mIoU error', diff)
         within &= math.isfinite(diff) and diff <= MIOU_ATOL
-    print('Exact trace matched:', len(joined), 'batches, 4 updates, Val [2, 4], inherited', first['best'],
-          'final position', second['stream']['positions'])
+    print('Exact trace matched:', len(joined), 'batches, 4 updates, Val [2, 4], inherited', first['best']['iter'])
     return within
 
 

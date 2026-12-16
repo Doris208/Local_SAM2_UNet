@@ -6,9 +6,9 @@ from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
-from uda import checkpoint as ck
+from uda import checkpoint as ck, run_io
 from uda.config import EXPERIMENTS, MODES, PROJECT, load_config, plan, require
-from uda.protocol import (best_path, check_best, child, digest, key, load_lock, metrics, read,
+from uda.protocol import (batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
 from uda.train_config import _MethodOption, _path
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
@@ -121,8 +121,9 @@ def evidence(args, task, info):
     best = ck.load_file(path, 'best', args.mode)
     check_best(best, info, task, record)
     if replay:
-        require(best['best'] == replay['best'] and best['source_identity'] == read(run/'configs/source_identity.json')
-                and (args.mode != 'ema' or best['adaptation_identity'] == read(run/'configs/adaptation_identity.json')),
+        names = ['source_identity'] + (['adaptation_identity'] if args.mode == 'ema' else [])
+        identities = run_io.configuration(run, state, *names, reader=read)
+        require(best['best'] == replay['best'] and all(best[k] == v for k, v in identities.items()),
                 'Student does not belong to replay logs')
     return path, sha, best, protocol, record, replay
 
@@ -282,9 +283,9 @@ def verify_result(root, lock, name):
 def run(args, *, restart=False):
     task, info = options(args)
     if args.plan:
-        root = Path(args.manifest).parent if args.manifest else Path(EXPERIMENTS)/'baselines'/f'seed_{args.seed}'
+        root = Path(args.manifest).parent if args.manifest else batch_dir('all', [args.seed])
         if args.split == 'source_val':
-            root = Path(EXPERIMENTS)/'replays'/'<run_id>'
+            root = Path(EXPERIMENTS)/'replays'
         print(json.dumps(dict(info, runtime_checked=False, action='plan', split=args.split,
                               selected=info['source' if args.split == 'source_val' else 'target'],
                               output=args.show_dir or result_dir(root, info, args.split).as_posix()), allow_nan=False))
@@ -292,8 +293,8 @@ def run(args, *, restart=False):
     evidence_tuple = evidence(args, task, info)
     path, sha, best, lock, record, replay = evidence_tuple
     name = key(info['task_id'], args.mode, args.seed)
-    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'replays'/uuid4().hex
-    dest = result_dir(base, info, args.split)
+    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'replays'
+    dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
     if args.show_dir:
         dest = safe_output(args.show_dir, base if lock else None)
     else:
@@ -319,15 +320,19 @@ def run(args, *, restart=False):
                 line = json.dumps(dict(timestamp=timestamp(), event=kind, task=name, **values), allow_nan=False)
                 log.write(line+'\n')
                 log.flush()
-                logger.info('%s', line)
-                if kind == 'tile':
+                if kind == 'start':
+                    logger.info('%s  %s  %s', name, args.split, path)
+                elif kind == 'completed':
+                    logger.info('Completed  %s', run_io.score_line(values))
+                elif kind == 'tile':
+                    logger.info('Tile [%d]  %s  patches %d', state['tiles']+1, values.get('tile_id', ''), values['patches'])
                     state['tiles'] += 1
                     state['patches'] += values['patches']
                     write_json(output/'run_state.json', state)
             try:
                 event('start', sha256=sha, split=args.split)
                 result = _evaluate(args, task, info, output, evidence_tuple, event)
-                event('completed', mIoU=result['metrics']['mIoU'], **result['resources'])
+                event('completed', **{k: result['metrics'][k] for k in run_io.SCORES}, **result['resources'])
             except BaseException:
                 logger.exception('Evaluation failed')
                 raise
