@@ -27,7 +27,7 @@ python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py -
 
 数据挂载默认为 `/root/shared-nvme/datasets`。显式 `--datasets-root` 或 Python 参数 `datasets_root` 同时覆盖两侧，优先于基文件和成品 JSON 的部署根。可改为 `/shared-nvme/datasets`，不混用挂载。相对成品路径如下。
 
-| 域 | 成品根 | 源配置 | 作为目标时的唯一索引来源 |
+| 域 | 成品根 | 有标签视图配置 | 仅 EMA 目标 Train 的索引来源 |
 |---|---|---|---|
 | vaihingen | `vaihingen/processed` | 工程内 `configs/datasets/vaihingen.json` | 从 `img_dir/train` 文件名和影像头在内存派生 |
 | potsdam | `potsdam/processed` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
@@ -36,14 +36,15 @@ python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py -
 
 - IRRG 为 NIR、Red、Green，目录为 `img_dir`。RGB 为 Red、Green、Blue，目录为 `rgb_dir`。保持原始存储顺序。Vaihingen 仅 IRRG。
 - ISPRS 五类依次为 impervious_surface、building、low_vegetation、tree、car。NGMSeg 五类依次为 goji、vegetation、building、water、road。各组独立，源监督 ID 为 0–4 或 255。源标签映射和尺寸来自选定配置。NGMSeg 使用成品确认的 raw 或 reduced 编码。
-- 源端只构建 Train 和 Val。读取所选影像目录与 `ann_dir` 下的 train、val，使用 `metadata/patch_metadata.csv` 和 `metadata/split_manifest.json`。源 Val 原生大小，按 Tile 和 stem 排序，batch 为 1。
-- `source_only` 只保留目标名称和静态路径信息，不访问目标目录。`ema` 的目标只读上表中的清单来源及选中 Train 影像。不会访问标签、统计、监督配置、其他视图、指数、Val、Test 或原始资料。目标缺清单就报错。源域 Train 仍须提供标签。
+- 源域使用有标签 Train。源 Val 可以通过 `source_val` 单独诊断。Source Only 不加载目标 Train，EMA 只用上表的纯影像清单和对应 Train 影像。两种方法均禁止使用目标 Train 人工 GT 做优化、裁剪、筛选或混合。
+- 所有方向均单独解析目标有标签视图。A1 读取 Potsdam 的 `metadata/irrg.json`、`img_dir/val` 和 `ann_dir/val`。目标 Val 使用原生窗口，按 tile 和 stem 排序，batch 为 1。仅按该方向 Target Val 全图全局 mIoU 选学生。目标 Val 人工标注参与模型选择。独立 Target Test 仅在完整组锁定后用于最终评价。
+- 允许通过公共 patch_metadata、tile_manifest 和 split_manifest 核验 Train、Val、Test 原图或场景互斥。训练与选权不枚举或打开 Test 影像和 GT。验证与测试均不得进入训练统计、伪标签、混合或采样。缺失、跨划分冲突或视图不符时停止，不自动回退或重新划分。
 - 每次目标取样解码一次。ISPRS 共享均匀随机 512×512 裁剪，NGMSeg 使用清单原生尺寸。尺寸须满足 Hiera 的 `ceil(H/4)` 和 `ceil(W/4)` 均可被 8 整除。裁剪超过影像范围时只在右下填充，归一化后的填充值为零。真实像元包括黑色均有效，只有填充区为 False。
 - `weak` 保持几何结果，`strong` 在归一化前以 0.25 概率对三通道共用一个对比度和亮度。两者幅度均为 0.1。未触发时 strong 复制 weak。两路各除以 255，再以均值 [0.485, 0.456, 0.406] 和标准差 [0.229, 0.224, 0.225] 归一化一次。EMA 教师使用 weak，学生使用 strong。几何掩膜与教师置信度共同筛选像元，类别 0 有效。
 
 ### 批次与恢复
 
-`uda.data.build_train_stream` 返回独立采样的训练流和 `source_val_loader`。由训练器负责恢复学生、教师、优化器和随机状态。
+`uda.data.build_train_stream` 返回独立采样的训练流，训练器另建 `target_val_loader`。由训练器负责恢复学生、教师、优化器和随机状态。
 
 | 字段 | 批次内容 |
 |---|---|
@@ -54,9 +55,9 @@ python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py -
 | `target.valid_mask` | bool [Bt,Ht,Wt] |
 | `target.meta` | dataset、domain、view、sample_id、tile_id、source_window、crop_bbox、pad_bottom_right 和光度参数 |
 
-两侧分别组批，保留尾批。每次调用各取一批，用尽的一侧独立换轮。排列由角色、种子、轮次决定，按排列位置派生样本随机种子。源 Val 使用独立生成器。worker 返回 CPU 张量，调用端可启用 `pin_memory=True` 并在主进程执行 `.to(device, non_blocking=True)`。
+两侧分别组批，保留尾批。每次调用各取一批，用尽的一侧独立换轮。排列由角色、种子、轮次决定，按排列位置派生样本随机种子。Target Val 使用独立生成器。worker 返回 CPU 张量，调用端可启用 `pin_memory=True` 并在主进程执行 `.to(device, non_blocking=True)`。
 
-`state_dict()` 返回 identity、delivered 和各角色下一批的 epoch、batch。只记录已交付批数，预取不会提前推进。源身份保留标签映射、输入策略、空间记录哈希、种子、批量和 worker 数。A1/A3、C2/C3 在其余参数相同时分别共享源身份。双域另含排序后的目标纯影像记录哈希与增强策略。完整状态还校验方向与模式，不能把仅源状态直接恢复成双域状态。迁移挂载目录不改变数据身份。
+`state_dict()` 返回 identity、delivered 和各角色下一批的 epoch、batch。只记录已交付批数，预取不会提前推进。源身份保留标签映射、输入策略、空间记录哈希、种子、批量和 worker 数。A1/A3、C2/C3 在其余参数相同时可以具有相同源身份，但每个目标视图必须独立训练和选权，不能复用 best。双域另含排序后的目标纯影像记录哈希与增强策略。完整状态还校验方向与模式，不能把仅源状态直接恢复成双域状态。迁移挂载目录不改变数据身份。
 
 ## Vaihingen
 

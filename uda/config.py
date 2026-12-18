@@ -8,7 +8,9 @@ import re
 PROJECT = Path(__file__).resolve().parents[1]
 DIRECTIONS = PROJECT / 'configs/sam2_unet'
 BASES = PROJECT / 'configs/_base_/datasets'
-EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet/uda'
+EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet/uda/target_val'
+SELECTION = 'target_val/global_tile_mIoU/strict_max'
+EVAL_SPLITS = {'source_val': ('source', 'val'), 'target_val': ('target', 'val'), 'target_test': ('target', 'test')}
 MODES = ('source_only', 'ema')
 CLASSES = {
     'isprs': ['impervious_surface', 'building', 'low_vegetation', 'tree', 'car'],
@@ -133,4 +135,16 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None):
         spec = task['domains'][selected['domain']]
         result[role] = dict(selected, dataset=spec['dataset'], root=(mount / spec['root']).as_posix(),
                             channel_order=CHANNELS[selected['view']], active=role == 'source' or mode == 'ema')
+    result.update(selection=SELECTION, target_val=eval_paths(result, 'target_val'), target_test_enabled=False)
     return result
+
+
+def eval_paths(info, split):
+    role, part = EVAL_SPLITS[split]
+    spec = info[role]
+    root, view = spec['root'], spec['view']
+    folder = 'img_dir' if view == 'irrg' else 'rgb_dir'
+    config = 'configs/datasets/vaihingen.json' if spec['domain'] == 'vaihingen' else f'{root}/metadata/{view}.json'
+    return dict(role=role, split=part, eval_split=split, domain=spec['domain'], view=view, root=root,
+                channel_order=spec['channel_order'], config=config, images=f'{root}/{folder}/{part}',
+                labels=f'{root}/ann_dir/{part}')

@@ -5,17 +5,22 @@ import math
 from pathlib import Path
 
 from uda import checkpoint as ck, ema, run_io
-from uda.config import load_config, require
-from uda.protocol import SOURCE_FIELDS, best_path, check_best, check_source, decode, metrics, read
+from uda.config import SELECTION, load_config, require
+from uda.protocol import (SCORES, SOURCE_FIELDS, best_path, check_best, check_selection, check_source, decode,
+                          metrics, read)
 
 
-def log_rows(path, until=None):
+def log_rows(path, until=None, *, live_notes=None):
     rows = []
-    with path.open(encoding='utf-8') as stream:
+    # Frame bytes first: an active writer can be halfway through a UTF-8 character.
+    with path.open('rb') as stream:
         for i, line in enumerate(stream, 1):
+            if live_notes is not None and not line.endswith(b'\n'):
+                live_notes.append(f'{path}:{i}: ignored incomplete last line, retry for a newer snapshot')
+                break
             try:
-                row = decode(line)
-                require(line.endswith('\n') and isinstance(row, dict), 'Uncommitted or invalid event')
+                row = decode(line.decode('utf-8'))
+                require(line.endswith(b'\n') and isinstance(row, dict), 'Uncommitted or invalid event')
                 rows.append(row)
                 if until is not None and row.get('event') == 'checkpoint' and row.get('iter') == until:
                     break
@@ -33,19 +38,31 @@ def committed(rows, parent):
     raise ValueError('Missing committed parent checkpoint')
 
 
-def history(root, seen=(), *, until=None):
+def history(root, seen=(), *, until=None, snapshot_notes=None):
     root = Path(root).resolve()
     state = read(root/'run_state.json')
     log, events = run_io.logs(state)
     data = run_io.configuration(root, state, 'effective_config', 'resume_identity', reader=read)
     cfg, identity = data['effective_config'], data['resume_identity']
+    if cfg['selection'] == SELECTION:
+        selected = identity['selection_identity']
+        check_selection(selected, cfg, load_config(cfg['config']))
+        require(state['selection'] == SELECTION and state['selection_sha256'] == selected['sha256'],
+                f'{root}: Target Val state differs from configuration')
+    else:
+        require(snapshot_notes is not None and cfg['selection'] == 'source_val/global_tile_mIoU/strict_max',
+                f'{root}: legacy source-selected run, only historical val-history is allowed')
     owner = state['run_id']
     require(owner and owner not in seen and state['task_id'] == cfg['task_id']
             and state.get('mode', cfg['mode']) == cfg['mode']
             and Path(cfg['work_dir']).resolve() == root, f'{root}: cyclic or incorrect training directory')
-    rows = log_rows(root/events, until)
+    live = snapshot_notes if state['status'] == 'running' and until is None else None
+    rows = log_rows(root/events, until, live_notes=live)
+    if live is not None and not rows:
+        raise ValueError(f'{root/events}: no complete events or committed validation yet, retry later')
     require(rows and all(e['run_id'] == owner and e.get('mode', cfg['mode']) == cfg['mode']
-                         and e.get('task_id', cfg['task_id']) == cfg['task_id'] for e in rows),
+                         and e.get('task_id', cfg['task_id']) == cfg['task_id']
+                         and e.get('direction', cfg['name_dataset']) == cfg['name_dataset'] for e in rows),
             f'{root}: incorrect event ownership')
     files = ['run_state.json', log, events]
     if 'layout' in state:
@@ -59,8 +76,10 @@ def history(root, seen=(), *, until=None):
                 files.append('configs/comparison_identity.json')
         if (root/'configs/environment.json').exists():
             files.append('configs/environment.json')
-    chain = [dict(run_id=owner, root=str(root), parent=state['parent'],
-                  evidence={f: ck.file_digest(root/f) for f in files})]
+    chain = [dict(run_id=owner, root=str(root), parent=state['parent'])]
+    # A read-only live snapshot is not lock evidence. Never hash a moving stream as a snapshot.
+    if snapshot_notes is None:
+        chain[0]['evidence'] = {f: ck.file_digest(root/f) for f in files}
     if 'layout' in state:
         chain[0]['events_path'] = events
     parent = state['parent']
@@ -72,7 +91,8 @@ def history(root, seen=(), *, until=None):
         path = Path(parent['path'])
         require(path.name == 'latest.pth' and cfg['resume_from'] == state['resume_from'] == str(path)
                 and len(resumes) == 1 and resumes[0]['parent'] == parent, 'Broken parent path or resume event')
-        earlier, previous, _, prior_identity, ancestors = history(path.parent, (*seen, owner), until=parent['iter'])
+        earlier, previous, _, prior_identity, ancestors = history(
+            path.parent, (*seen, owner), until=parent['iter'], snapshot_notes=snapshot_notes)
         require(prior_identity == identity and previous['run_id'] == parent['run_id'], 'Wrong parent run or identity')
         earlier = committed(earlier, parent)
         resume, checkpoint = resumes[0], earlier[-1]
@@ -83,20 +103,22 @@ def history(root, seen=(), *, until=None):
     return rows, state, cfg, identity, chain
 
 
-def selection(rows, ref):
+def selection(rows, ref, identity):
+    """Replay only committed student validations, with the original strict comparison."""
     chosen = None
     progress = dict(best=None)
-    last = 0
-    for row in rows:
-        if row['event'] != 'source_val':
-            continue
-        require(row['iter'] > last, 'Duplicate or unordered validation')
-        progress['iter'] = last = row['iter']
-        improved = ck.select_best(progress, row, row['run_id'])
-        require(row['improved'] == improved and row['best'] == progress['best'], 'Wrong strict source best')
+    for row in run_io.committed_vals(rows):
+        progress['iter'] = row['iter']
+        improved = ck.select_best(progress, row, row['run_id'], identity)
+        require(row['improved'] is improved and row['best'] == progress['best'], 'Wrong strict Target Val best')
+        m = metrics(row['metrics']['confusion_matrix'], identity['classes'], identity['group'])
+        require(all(row['metrics'][k] == m[k] for k in (*SCORES, 'valid_pixels', 'per_class'))
+                and m['mIoU'] == row[ck.METRIC] and m['valid_pixels'] == row['val_tile_valid_pixels'],
+                'Target Val score or confusion matrix differs')
         if improved:
             chosen = row
-    require(chosen and progress['best'] == ref, 'No matching strict source Val maximum')
+        require(row['best_sha256'] == chosen['best_sha256'], 'Selected student digest changed without improvement')
+    require(chosen and progress['best'] == ref, 'No matching committed Target Val maximum')
     return chosen
 
 
@@ -113,7 +135,7 @@ def aggregate(windows, weight):
     return report
 
 
-def contribution_at_best(rows, state, cfg):
+def contribution_at_best(rows, state, cfg, identity):
     """Check the committed cumulative counter, including steps between log windows."""
     weight = cfg['ema']['lambda_target']
     require(type(weight) in (int, float) and math.isfinite(weight) and weight >= 0, 'Invalid lambda_target')
@@ -140,8 +162,8 @@ def contribution_at_best(rows, state, cfg):
                 and total == p['target_updates'] == window_total and step == p['iter'] == window_step,
                 'Final progress disagrees with target_updates')
     ref = state.get('best')
-    require(ref, 'No committed source Val best')
-    chosen = selection(rows, ref)
+    require(ref, 'No committed Target Val best')
+    chosen = selection(rows, ref, identity)
     if state['status'] == 'completed':
         best_checkpoint(rows, chosen)
     return chosen
@@ -156,15 +178,22 @@ def best_checkpoint(rows, chosen):
 
 
 def best_evidence(rows, record):
-    val = selection(rows, record['best'])
+    identity = record['selection_identity']
+    val = selection(rows, record['best'], identity)
+    require(val['best_sha256'] == record['sha256'], 'Selected student differs from original checkpoint commit')
     owner = next(s for s in record['chain'] if s['run_id'] == val['run_id'])
-    event = {k: val[k] for k in ('event', 'run_id', 'iter', 'best', ck.METRIC, 'target_updates', 'lambda_target')}
-    return dict(source_val=event, checkpoint_target_updates=best_checkpoint(rows, val)['target_updates'],
-                events_sha256=owner['evidence'][owner.get('events_path', 'logs/events.jsonl')],
-                student_sha256=record['sha256'], final_target_updates=rows[-1]['target_updates'])
+    event = {k: val[k] for k in (*ck.selection_fields(identity), 'run_id', 'iter', 'best', ck.METRIC,
+                                  'val_tiles', 'val_samples', 'val_tile_valid_pixels')}
+    proof = dict(target_val=event, events_sha256=owner['evidence'][owner['events_path']],
+                 student_sha256=val['best_sha256'])
+    if record['mode'] == 'ema':
+        event.update(target_updates=val['target_updates'], lambda_target=val['lambda_target'])
+        proof.update(checkpoint_target_updates=best_checkpoint(rows, val)['target_updates'],
+                     final_target_updates=rows[-1]['target_updates'])
+    return proof
 
 
-def check_events(rows, state, cfg, src, adaptation):
+def check_events(rows, state, cfg, src, adaptation, identity):
     p = state['progress']
     limit = cfg['runner']['max_iters']
     require(state['status'] == rows[-1]['event'] == 'completed' and p['iter'] == limit
@@ -174,10 +203,13 @@ def check_events(rows, state, cfg, src, adaptation):
     ck.check_counts(p, p['attempted_batches'])
     def schedule(step):
         return list(range(step, limit, step)) + [limit]
-    for kind, step in [('source_val', cfg['evaluation']['interval']), ('source_train', cfg['logging']['interval'])]:
+    for kind, step in [('target_val', cfg['evaluation']['interval']), ('source_train', cfg['logging']['interval'])]:
         require([r['iter'] for r in rows if r['event'] == kind] == schedule(step), f'Missing or repeated {kind}')
+    require(not any(r['event'] == 'source_val' for r in rows)
+            and [r['iter'] for r in run_io.committed_vals(rows, mode=cfg['mode'])] == schedule(cfg['evaluation']['interval'])
+            and rows[-2]['best_sha256'] == state['best_sha256'], 'Incomplete Target Val checkpoint history')
     if adaptation:
-        contribution_at_best(rows, state, cfg)
+        contribution_at_best(rows, state, cfg, identity)
         require([r['iter'] for r in rows if r['event'] == 'target_unlabeled'] == schedule(cfg['logging']['interval']),
                 'Incomplete EMA windows')
     positions = dict(source=(src['train_samples'], cfg['data']['train_batch_size']))
@@ -205,24 +237,23 @@ def check_events(rows, state, cfg, src, adaptation):
         elif event == 'target_unlabeled':
             w = r['window']
             require(w['updates'] == window_updates and step == prev, 'Bad target window position')
-        elif event == 'source_val':
-            m = metrics(r['metrics']['confusion_matrix'], cfg['classes'], cfg['group'])
-            require(m['mIoU'] == r[ck.METRIC] and m['valid_pixels'] == r['val_tile_valid_pixels']
-                    and r['val_samples'] == src['val_samples'] and r['val_tiles'] > 0, 'Invalid source Val evidence')
     if not adaptation:
-        selection(rows, state['best'])
+        selection(rows, state['best'], identity)
 
 
-def summarize_log(rows, cfg, state, env):
+def summarize_log(rows, cfg, state, env, identity):
     train = [r for r in rows if r['event'] == 'source_train']
-    val = [r for r in rows if r['event'] == 'source_val']
+    val = run_io.committed_vals(rows, mode=cfg['mode'])
+    best = val[-1]['best'] if val else None
     target = [r for r in rows if r['event'] == 'target_unlabeled']
     warnings = {v for r in target for v in r.get('warnings', [])}
     p = state['progress']
+    if val:
+        selection(rows, best, identity)
     if p['fp16_overflow_batches']:
         warnings.add('overflow')
     if val and val[-1][ck.METRIC] < max(r[ck.METRIC] for r in val):
-        warnings.add('source_val_below_peak')
+        warnings.add('target_val_below_peak')
     seconds = sum(r['seconds'] for r in train)
     valid = sum(r['valid_pixels'] for r in train)
     def peak(events, field):
@@ -238,8 +269,8 @@ def summarize_log(rows, cfg, state, env):
                   peak_allocated_mib=peak(train, 'peak_allocated_mib'), peak_reserved_mib=peak(train, 'peak_reserved_mib'),
                   val_peak_allocated_mib=peak(val, 'val_peak_allocated_mib'),
                   val_peak_reserved_mib=peak(val, 'val_peak_reserved_mib'),
-                  best_iter=(state['best'] or {}).get('iter'), source_best_mIoU=(state['best'] or {}).get('score'),
-                  best_run_id=(state['best'] or {}).get('run_id'), best_target_updates=None,
+                  best_iter=(best or {}).get('iter'), target_val_best_mIoU=(best or {}).get('score'),
+                  best_run_id=(best or {}).get('run_id'), best_target_updates=None,
                   best_effective_ema=None, best_ema_reason='not_applicable')
     for k in ('total_parameters', 'trainable_parameters', 'gpu_name'):
         report[k] = env.get(k)
@@ -263,7 +294,7 @@ def summarize_log(rows, cfg, state, env):
             warnings.add('ineffective_ema')
         try:
             require(not error, error)
-            chosen = contribution_at_best(rows, state, cfg)
+            chosen = contribution_at_best(rows, state, cfg, identity)
             n = chosen['target_updates']
             report.update(best_target_updates=n, best_effective_ema=weight > 0 and n > 0,
                           best_ema_reason='lambda_target=0' if not weight else
@@ -273,9 +304,9 @@ def summarize_log(rows, cfg, state, env):
         if report['best_effective_ema'] is not True:
             warnings.add('best_ema_ineligible')
     report.update(warnings=sorted(warnings), unknown=[k for k, v in report.items() if v is None])
-    curves = {kind: [{k: r.get(k) for k in fields} for r in rows if r['event'] == kind]
+    curves = {kind: [{k: r.get(k) for k in fields} for r in (val if kind == 'target_val' else rows) if r['event'] == kind]
               for kind, fields in [('source_train', ('iter', 'loss', 'loss_main', 'loss_aux1', 'loss_aux2', 'lr')),
-                                   ('source_val', ('iter', ck.METRIC)), ('target_unlabeled', ('iter', 'window'))]}
+                                   ('target_val', ('iter', ck.METRIC)), ('target_unlabeled', ('iter', 'window'))]}
     if cfg['mode'] == 'ema' and error:
         curves['target_unlabeled'] = []
     return report, curves
@@ -310,7 +341,9 @@ def inspect(root, expected, *, formal=False, export_csv=None):
                 and cfg['ema'] == expected['ema'] == adaptation['recipe']
                 and state['run_purpose'] == cfg['run_purpose'] == identity['run_purpose'] == 'train',
                 f'{root}: incompatible EMA or non-training run')
-    report, curves = summarize_log(rows, cfg, state, env)
+    selected = identity['selection_identity']
+    check_selection(selected, expected, task)
+    report, curves = summarize_log(rows, cfg, state, env, selected)
     if not formal:
         if export_csv is not None:
             run_io.write_history(export_csv, run_io.committed_vals(rows), cfg)
@@ -318,7 +351,7 @@ def inspect(root, expected, *, formal=False, export_csv=None):
     require(cfg['runner']['max_iters'] > 4 and cfg.get('run_purpose', 'train') == 'train'
             and 'smoke' not in root.parts and 'probe' not in root.parts, f'{root}: short run or diagnostic')
     try:
-        check_events(rows, state, cfg, src, adaptation)
+        check_events(rows, state, cfg, src, adaptation, selected)
     except (ValueError, TypeError, KeyError) as exc:
         raise ValueError(f"{cfg['task_id']}/{mode}/seed_{cfg['seed']} best={state.get('best')} "
                          f"target_updates={report['best_target_updates']}/{report.get('target_updates')}. "
@@ -328,10 +361,9 @@ def inspect(root, expected, *, formal=False, export_csv=None):
                   purpose_evidence='registered schedule and complete event chain', seed=cfg['seed'],
                   final_run_id=state['run_id'], best=state['best'], sha256=ck.file_digest(path), chain=chain,
                   source_identity=src, adaptation_identity=adaptation, initialization=init, environment=env,
-                  diagnostic=report)
+                  selection_identity=selected, diagnostic=report)
     check_best(ck.load_file(path, 'best', mode), expected, task, record)
-    if adaptation:
-        record['best_evidence'] = best_evidence(rows, record)
-        if 'comparison_identity' in data:
-            record['comparison_identity'] = data['comparison_identity']
+    record['best_evidence'] = best_evidence(rows, record)
+    if adaptation and 'comparison_identity' in data:
+        record['comparison_identity'] = data['comparison_identity']
     return record

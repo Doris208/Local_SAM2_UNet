@@ -4,9 +4,14 @@ import csv
 from datetime import datetime, timedelta
 import re
 
-from uda.config import require
+from uda import checkpoint as ck
+from uda.config import SELECTION, require
 from uda.protocol import SCORES, SOURCE_FIELDS, metrics, read
 from utils.logging_utils import atomic_file, format_log_value
+
+
+GROUP_SCORES = ('Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU')
+CLASS_SCORES = ('IoU', 'F1', 'Precision', 'Recall')
 
 
 def new_logs():
@@ -50,6 +55,8 @@ def configuration(root, state, *names, reader=read):
             obj[key] = {k: data['source'][k] for k in obj.pop(key+'_keys')}
     identity['stream']['source'] = identity['source']['input']
     data['source_identity'] = identity['source']
+    if 'selection_identity' in identity:
+        data['selection_identity'] = identity['selection_identity']
     if cfg['mode'] == 'ema':
         adaptation = data['adaptation_identity'] = identity['adaptation']
         adaptation['recipe'] = cfg['ema']
@@ -57,25 +64,123 @@ def configuration(root, state, *names, reader=read):
     return {name: data[name] for name in names}
 
 
-def committed_vals(rows):
+def committed_vals(rows, *, mode=None, legacy=False):
+    kind = 'source_val' if legacy else 'target_val'
     pending, saved = {}, {}
     for row in rows:
-        if row['event'] not in ('source_val', 'checkpoint'):
+        if row['event'] not in (kind, 'checkpoint'):
             continue
         step = row['iter']
         key = row['run_id'], step
-        if row['event'] == 'source_val':
+        if row['event'] == kind:
+            require(key not in pending and step not in saved, 'Duplicate validation')
             pending[key] = row
         elif row['event'] == 'checkpoint' and key in pending:
             val = pending.pop(key)
             require(row['latest'] == dict(iter=step, path='latest.pth') and row['best'] == val['best']
                     and row.get('target_updates') == val.get('target_updates'), 'Inconsistent validation commit')
+            if (mode or val.get('mode')) == 'ema':
+                require(all(type(e.get('target_updates')) is int for e in (val, row)),
+                        'Missing or invalid EMA target_updates at validation commit')
+            if not legacy:
+                require(ck.valid_digest(row['best_sha256']) and val['eval_split'] == kind
+                        and row['selection_sha256'] == val['selection_sha256'] == val['best']['selection_sha256'],
+                        'Invalid Target Val checkpoint evidence')
+                val = dict(val, best_sha256=row['best_sha256'])
             saved[step] = val
     return [saved[i] for i in sorted(saved)]
 
 
 def pct(x, digits=8):
     return '' if x is None else f'{100*x:.{digits}f}'
+
+
+def class_rows(m, cfg):
+    classes, rows = cfg['classes'], m['per_class']
+    require(len(classes) == len(rows) == 5 and len(set(classes)) == 5
+            and all(type(r.get('class_id')) is int and r['class_id'] == i for i, r in enumerate(rows)),
+            'Invalid validation class order')
+    return zip(classes, rows)
+
+
+def grouped_scores(m, cfg):
+    if cfg['group'] != 'ngmseg':
+        return {}
+    grouped = metrics(m['confusion_matrix'], cfg['classes'], cfg['group'], allow_empty=True)
+    return {k: grouped[k] for k in GROUP_SCORES}
+
+
+def compact_row(event, cfg):
+    m, best = event['metrics'], event['best']
+    if cfg['selection'] == SELECTION:
+        require(event['event'] == 'target_val', 'Expected Target Val history')
+        row = dict(iter=event['iter'], mIoU_pct=pct(m['mIoU'], 2), best_mIoU_pct=pct(best['score'], 2),
+                   best_iter=best['iter'], is_best=int(event['improved']))
+        row.update({f'IoU_{name}_pct': pct(r['iou'], 2) for name, r in class_rows(m, cfg)})
+        row.update({k+'_pct': pct(m[k], 2) for k in SCORES[1:]})
+        row.update(eval_split=event['eval_split'], domain=event['domain'], view=event['view'], mode=cfg['mode'],
+                   direction=cfg['name_dataset'], seed=cfg['seed'], run_id=event['run_id'], tiles=event['val_tiles'],
+                   patches=event['val_samples'], valid_pixels=m['valid_pixels'])
+        row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
+        return row
+    # Historical source-only selection logs retain their original projection.
+    row = dict(iter=event['iter'])
+    row.update({k+'_pct': pct(m[k], 2) for k in SCORES})
+    row.update({f'IoU_{name}_pct': pct(r['iou'], 2) for name, r in class_rows(m, cfg)})
+    row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
+    row.update(is_best=int(event['improved']), best_iter=best['iter'], best_mIoU_pct=pct(best['score'], 2))
+    if cfg['mode'] == 'ema':
+        row['target_updates'] = event['target_updates']
+    return row
+
+
+def text_table(headers, rows, *, labels=False):
+    lines = [list(headers), *rows]
+    widths = [max(map(len, col)) for col in zip(*lines)]
+    return '\n'.join('  '.join(cell.ljust(w) if labels and i == 0 else cell.rjust(w)
+                               for i, (cell, w) in enumerate(zip(line, widths))) for line in lines)
+
+
+def history_table(records, cfg):
+    rows = [compact_row(r, cfg) for r in records]
+    if cfg['selection'] == SELECTION:
+        rows = [{k: v for k, v in row.items() if k.endswith('_pct') or k in ('iter', 'best_iter', 'is_best')}
+                for row in rows]
+    headers = [k.removesuffix('_pct').removeprefix('IoU_') for k in rows[0]]
+    values = [[str(v) if v != '' else 'N/A' for v in r.values()] for r in rows]
+    label = 'Target Val' if cfg['selection'] == SELECTION else 'Legacy Source Val'
+    return label+' history (%, class columns show IoU)\n'+text_table(headers, values)
+
+
+def validation_block(event, cfg):
+    """Render committed student metrics without inferring current file availability."""
+    m, best = event['metrics'], event['best']
+
+    def display(value):
+        return pct(value, 2) or 'N/A'
+
+    target = cfg['selection'] == SELECTION
+    spec = cfg['target' if target else 'source']
+    label = 'Target Val' if target else 'Legacy Source Val'
+    domain = spec['domain'].capitalize() if cfg['group'] == 'isprs' else spec['domain']
+    rows = [[name, *(display(r[k.lower()]) for k in CLASS_SCORES), str(r['support_pixels'])]
+            for name, r in class_rows(m, cfg)]
+    lines = [f"Iter(val) [{event['iter']}/{cfg['runner']['max_iters']}] | {label} | {domain} "
+             f"{spec['view'].upper()} | Student | {cfg['task_id']} {cfg['mode']}",
+             'per class results (%)', text_table(('Class', *CLASS_SCORES, 'Support'), rows, labels=True),
+             '', 'Summary (%)', text_table(SCORES, [[display(m[k]) for k in SCORES]])]
+    grouped = grouped_scores(m, cfg)
+    if grouped:
+        lines.append('  '.join(f'{k} {display(v)}' for k, v in grouped.items()))
+    details = [('val_patch_loss', 'Val patch loss {:.4f}'), ('val_tiles', '{} tiles'),
+               ('val_samples', '{} patches'), ('val_time_s', '{:.2f} s')]
+    info = [fmt.format(event[k]) for k, fmt in details if event.get(k) is not None]
+    if info:
+        lines.append('  |  '.join(info))
+    status = 'New best' if event['improved'] else 'Best retained'
+    lines.append(f"Best mIoU {display(best['score'])}% @ {best['iter']}  |  {status}  |  "
+                 f"{best['path']} from {best['run_id']}")
+    return '\n'.join(lines)
 
 
 def val_row(event, cfg):
@@ -85,12 +190,12 @@ def val_row(event, cfg):
     row.update({k+'_pct': pct(m[k]) for k in SCORES})
     row.update(is_best=int(event['improved']), best_iter=best['iter'], best_mIoU_pct=pct(best['score']))
     for name, scores in zip(classes, m['per_class']):
-        for label in ('IoU', 'F1', 'Precision', 'Recall'):
+        for label in CLASS_SCORES:
             row[f'{label}_{name}_pct'] = pct(scores[label.lower()])
         row['Support_'+name] = scores['support_pixels']
     if cfg['group'] == 'ngmseg':
         grouped = metrics(m['confusion_matrix'], classes, cfg['group'], allow_empty=True)
-        for key in ('Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU'):
+        for key in GROUP_SCORES:
             row[key+'_pct'] = pct(grouped[key])
             row[key+'_classes'] = '|'.join(grouped['included_classes'][key])
     for field in ('val_patch_loss', 'val_patch_loss_main', 'val_patch_loss_aux1', 'val_patch_loss_aux2',
@@ -100,13 +205,16 @@ def val_row(event, cfg):
                target_updates=event.get('target_updates') if cfg['mode'] == 'ema' else None,
                mode=cfg['mode'], seed=cfg['seed'], direction=cfg['name_dataset'],
                run_id=event['run_id'], timestamp=event['timestamp'])
+    if cfg['selection'] == SELECTION:
+        row.update(eval_split=event['eval_split'], domain=event['domain'], view=event['view'])
     return row
 
 
-def write_history(path, records, cfg):
+def write_history(path, records, cfg, *, compact=False):
     if not records:
         return
-    rows = [val_row(r, cfg) for r in records]
+    project = compact_row if compact else val_row
+    rows = [project(r, cfg) for r in records]
     with atomic_file(path, 'w') as stream:
         stream.write('\ufeff')
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator='\n')
@@ -132,4 +240,4 @@ def window_line(source, target=None):
 
 
 def score_line(m):
-    return '  '.join(k+' '+(pct(m[k], 2)+'%' if m[k] is not None else 'N/A') for k in SCORES[:4])
+    return '  '.join(k+' '+(pct(m[k], 2)+'%' if m[k] is not None else 'N/A') for k in SCORES)

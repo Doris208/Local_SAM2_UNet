@@ -5,13 +5,13 @@ import math
 from pathlib import Path
 
 from uda import ema
-from uda.config import ALIASES, CLASSES, require
+from uda.config import ALIASES, CLASSES, SELECTION, require
 
 
 FORMAT = 'sam2_unet.source_only'
 FORMATS = {'source_only': FORMAT, 'ema': 'sam2_unet.ema'}
 EMA_FIELDS = ('mode', 'adaptation_identity', 'inference_role', 'run_purpose')
-VERSION = 1
+VERSION = 2
 METRIC = 'val_tile_mIoU'
 
 
@@ -23,7 +23,7 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def identities(cfg, stream, init_sha256):
+def identities(cfg, stream, init_sha256, selection_identity):
     require(isinstance(init_sha256, str) and len(init_sha256) == 64
             and all(c in '0123456789abcdef' for c in init_sha256), 'Invalid initial weight digest')
     settings = ('group', 'model', 'seed', 'precision', 'deterministic', 'cudnn_benchmark', 'data',
@@ -34,8 +34,8 @@ def identities(cfg, stream, init_sha256):
                   protocol={k: ds[k] for k in ('dataset_name', 'domain', 'view', 'channel_order', 'classes',
                                                 'palette', 'num_classes', 'ignore_index', 'ignore_color',
                                                 'source_labels', 'loader', 'clip_size', 'stride_size')},
-                  train_samples=len(stream.source_train), val_samples=len(stream.source_val))
-    resume = dict(source=source, mode=cfg['mode'], task_id=cfg['task_id'], direction=cfg['name_dataset'],
+                  train_samples=len(stream.source_train))
+    resume = dict(source=source, selection_identity=selection_identity, mode=cfg['mode'], task_id=cfg['task_id'], direction=cfg['name_dataset'],
                   stream=stream.state_dict()['identity'], log_interval=cfg['logging']['interval'])
     if cfg['mode'] == 'ema':
         adaptation = dict(method='ema', task_id=cfg['task_id'], direction=cfg['name_dataset'], group=cfg['group'],
@@ -64,19 +64,37 @@ def valid_score(score):
     return type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 1
 
 
-def best_record(step, score, run_id):
-    require(valid_score(score), 'Invalid source Val tile mIoU')
-    return dict(iter=step, score=score, run_id=run_id, metric=METRIC, path=f'best_mIoU_iter_{step}.pth')
+def valid_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
 
-def select_best(progress, validation, run_id):
+def best_record(step, score, run_id, selection_sha256):
+    require(valid_score(score) and valid_digest(selection_sha256), 'Invalid Target Val score or identity')
+    return dict(iter=step, score=score, run_id=run_id, metric=METRIC, path=f'best_mIoU_iter_{step}.pth',
+                eval_split='target_val', selection_sha256=selection_sha256, student=True)
+
+
+def selection_fields(identity):
+    return dict(event='target_val', eval_split='target_val', role='target', split='val',
+                domain=identity['domain'], view=identity['view'], selection_sha256=identity['sha256'])
+
+
+def select_best(progress, validation, run_id, identity):
+    require(identity['selection'] == SELECTION and identity['split'] == 'val' and identity['role'] == 'target'
+            and all(validation.get(k) == v for k, v in selection_fields(identity).items())
+            and validation['val_tiles'] == identity['tiles'] and validation['val_samples'] == identity['patches'],
+            'Expected the registered target domain, view and Val split')
     score = validation[METRIC]
-    require(validation['val_tile_valid_pixels'] > 0 and valid_score(score),
-            'Source Val requires valid pixels and a finite global tile mIoU in [0, 1]')
+    require(type(validation['val_tile_valid_pixels']) is int and validation['val_tile_valid_pixels'] > 0
+            and valid_score(score),
+            'Target Val requires valid pixels and a finite global tile mIoU in [0, 1]')
     step, prior = progress['iter'], progress['best']
+    require(type(step) is int and step > 0 and (prior is None or
+            (prior['iter'] < step and prior == best_record(prior['iter'], prior['score'], prior['run_id'],
+                                                          identity['sha256']))), 'Incompatible previous best')
     progress['last_val_iter'] = step
     if prior is None or score > prior['score']:
-        progress['best'] = best_record(step, score, run_id)
+        progress['best'] = best_record(step, score, run_id, identity['sha256'])
         return True
     return False
 
@@ -122,7 +140,7 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
         k = best['iter']
         require(type(k) is int and 0 < k <= last and (k == total or k % interval == 0)
                 and isinstance(best['run_id'], str) and best['run_id']
-                and best == best_record(k, best['score'], best['run_id']), 'Bad best reference')
+                and best == best_record(k, best['score'], best['run_id'], best['selection_sha256']), 'Bad best reference')
     minimum, start = cfg['lr_scheduler']['eta_min'], cfg['optimizer']['lr']
     for key, step in [('lr', n - 1), ('next_lr', n)]:
         expected = minimum + (start - minimum) * (1 + math.cos(math.pi*step/total)) / 2
@@ -133,9 +151,9 @@ def validate_header(payload, kind, mode='source_only'):
     require(mode in FORMATS and isinstance(payload, dict) and payload.get('format') == FORMATS[mode]
             and type(payload.get('version')) is int and payload['version'] == VERSION and payload.get('kind') == kind
             and kind in ('best', 'latest'), f'Expected {mode} v{VERSION} {kind}')
-    required = {'run_id', 'model_state_dict', 'source_identity', 'initialization', 'best'}
+    required = {'run_id', 'model_state_dict', 'source_identity', 'selection_identity', 'initialization', 'best'}
     if kind == 'latest':
-        required.update(('resume_identity', 'effective_config', 'parent', 'progress', 'optimizer', 'scheduler',
+        required.update(('best_sha256', 'resume_identity', 'effective_config', 'parent', 'progress', 'optimizer', 'scheduler',
                          'scaler', 'stream', 'window', 'rng'))
     if mode == 'ema':
         required.update(EMA_FIELDS)
@@ -146,6 +164,14 @@ def validate_header(payload, kind, mode='source_only'):
             f'Incomplete {kind} checkpoint')
     require(payload['initialization']['sha256'] == payload['source_identity']['initialization_sha256']
             and payload['initialization']['path'], 'Missing or inconsistent initialization provenance')
+    selection = payload['selection_identity']
+    source = payload['source_identity']
+    require(selection['selection'] == source['selection'] == SELECTION and selection['split'] == 'val'
+            and selection['role'] == 'target' and selection['classes'] == source['protocol']['classes']
+            and selection['direction'] == '2'.join(ALIASES[s['domain']] + s['view'].upper()
+                                                    for s in (source['protocol'], selection))
+            and (payload['best'] is None or payload['best']['selection_sha256'] == selection['sha256']),
+            'Invalid Target Val checkpoint identity')
     if mode == 'ema':
         a, src = payload['adaptation_identity'], payload['source_identity']
         protocol = src['protocol']
@@ -155,7 +181,8 @@ def validate_header(payload, kind, mode='source_only'):
                 and payload['inference_role'] == a['inference_role'] == 'student'
                 and a['group'] == src['group'] and a['classes'] == protocol['classes'] == CLASSES[a['group']]
                 and protocol['num_classes'] == 5 and a['source'] == {k: protocol[k] for k in ('domain', 'view')}
-                and a['direction'] == direction and a['task_id'] and target['batch_size'] == a['recipe']['target_batch_size']
+                and a['direction'] == direction == selection['direction'] and a['task_id'] == selection['task_id']
+                and target['batch_size'] == a['recipe']['target_batch_size']
                 and {'geometry', 'photo', 'normalization'} <= target.keys()
                 and len(target['records_sha256']) == 64, 'Invalid EMA provenance')
         if kind == 'latest':
@@ -170,7 +197,7 @@ def validate_header(payload, kind, mode='source_only'):
     if kind == 'best':
         ref = payload['best']
         require(isinstance(ref, dict) and type(ref['iter']) is int and ref['iter'] > 0
-                and ref == best_record(ref['iter'], ref['score'], payload['run_id']), 'Invalid best provenance')
+                and ref == best_record(ref['iter'], ref['score'], payload['run_id'], selection['sha256']), 'Invalid best provenance')
 
 
 def load_file(path, kind, mode='source_only'):
@@ -192,6 +219,8 @@ def validate_latest(payload, cfg, identity, *, resume=True):
     source = identity['source']
     p, stream = payload['progress'], payload['stream']
     require(payload['resume_identity'] == identity and payload['source_identity'] == source
+            and payload['selection_identity'] == identity['selection_identity']
+            and (not resume or (valid_digest(payload['best_sha256']) if p['best'] else payload['best_sha256'] is None))
             and stream['identity'] == identity['stream'] and payload['best'] == p['best'],
             'Direction, data or source training identity mismatch')
     parent = payload['parent']
@@ -201,7 +230,7 @@ def validate_latest(payload, cfg, identity, *, resume=True):
                 'Invalid parent run or restart position')
     original = payload['effective_config']
     for field in ('mode', 'task_id', 'name_dataset', 'runner', 'optimizer', 'lr_scheduler', 'seed',
-                  'data', 'precision', 'loss', 'evaluation', 'model'):
+                  'data', 'precision', 'loss', 'evaluation', 'model', 'selection', 'checkpoint', 'logging'):
         require(original[field] == cfg[field], f'Changed training field: {field}')
     adaptation = identity.get('adaptation', {})
     if cfg['mode'] == 'ema':
@@ -230,7 +259,7 @@ def validate_latest(payload, cfg, identity, *, resume=True):
             'Incompatible scaler state')
     rng = payload['rng']
     require({'python', 'numpy', 'torch', 'cuda', 'loaders'} <= rng.keys() and rng['cuda'] is not None
-            and set(rng['loaders']) == {'source_val'}, 'Incomplete RNG state')
+            and set(rng['loaders']) == {'target_val'}, 'Incomplete RNG state')
     window = payload['window']
     pending = 0 if p['iter'] == cfg['runner']['max_iters'] else p['iter'] % cfg['logging']['interval']
     require(type(window['updates']) is int and window['updates'] == pending
@@ -261,10 +290,11 @@ def referenced_best(latest, parent, load=load_file):
     if ref is None:
         return None
     require(type(ref['iter']) is int and ref['iter'] > 0
-            and ref == best_record(ref['iter'], ref['score'], ref['run_id']), 'Unsafe best path')
+            and ref == best_record(ref['iter'], ref['score'], ref['run_id'], latest['selection_identity']['sha256']), 'Unsafe best path')
     path = parent / ref['path']
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f'Missing or linked best: {path}')
+    require(file_digest(path) == latest['best_sha256'], f'Best digest mismatch: {path}')
     mode = latest['effective_config']['mode']
     payload = load(path, 'best', mode) if mode == 'ema' else load(path, 'best')
     validate_header(payload, 'best', mode)
@@ -272,8 +302,22 @@ def referenced_best(latest, parent, load=load_file):
         require(all(payload[k] == latest[k] for k in EMA_FIELDS), 'Incompatible EMA best identity')
     require(payload['run_id'] == ref['run_id'] and payload['best'] == ref
             and payload['source_identity'] == latest['source_identity']
+            and payload['selection_identity'] == latest['selection_identity']
             and payload['initialization'] == latest['initialization'], f'Incompatible best: {path}')
     return payload
+
+
+def inherit_best(path, source, expected):
+    # Preserve the exact serialized student bytes referenced by the parent event.
+    from shutil import copyfileobj
+    from utils.checkpoint import _file_identity
+    from utils.logging_utils import atomic_file
+
+    require(not path.exists() and not path.is_symlink(), f'Refusing to replace best: {path}')
+    with source.open('rb') as stream, atomic_file(path, 'wb') as output:
+        copyfileobj(stream, output)
+    require(file_digest(path) == expected, 'Parent best changed while copying')
+    return path, _file_identity(path)
 
 
 def write_best(path, payload):
@@ -292,13 +336,16 @@ def publish(work, payload, improved, previous):
     current = previous
     if improved:
         best = {k: payload[k] for k in ('format', 'version', 'run_id', 'source_identity',
-                                        'model_state_dict', 'best', 'initialization')}
+                                        'model_state_dict', 'best', 'initialization', 'selection_identity')}
         mode = payload['effective_config']['mode']
         if mode == 'ema':
             best.update({k: payload[k] for k in EMA_FIELDS})
         best['kind'] = 'best'
         validate_header(best, 'best', mode)
         current = write_best(work / best['best']['path'], best)
+        payload['best_sha256'] = file_digest(current[0])
+    require(valid_digest(payload['best_sha256']) if payload['best'] else payload['best_sha256'] is None,
+            'Missing committed best digest')
     save_checkpoint(work / 'latest.pth', payload)
     if improved and previous is not None:
         remove_previous_best(previous)

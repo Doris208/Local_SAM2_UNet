@@ -1,4 +1,4 @@
-"""One source replay or one explicitly locked target Test. Heavy imports are runtime-only."""
+"""Replay Target Val, diagnose Source Val or evaluate locked Target Test. Heavy imports are runtime-only."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from uda import checkpoint as ck, run_io
-from uda.config import EXPERIMENTS, MODES, PROJECT, load_config, plan, require
+from uda.config import EVAL_SPLITS, EXPERIMENTS, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
 from uda.protocol import (batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
 from uda.train_config import _MethodOption, _path
@@ -19,7 +19,7 @@ def parser():
     cli.add_argument('config')
     cli.add_argument('checkpoint', nargs='?')
     cli.add_argument('--mode', required=True, choices=MODES, action=_MethodOption)
-    cli.add_argument('--split', required=True, choices=('source_val', 'target_test'), action=_MethodOption)
+    cli.add_argument('--split', required=True, choices=tuple(EVAL_SPLITS), action=_MethodOption)
     for name in ('run-dir', 'manifest', 'datasets-root', 'show-dir'):
         cli.add_argument('--'+name)
     cli.add_argument('--seed', type=int, default=2026)
@@ -33,13 +33,17 @@ def parser():
 def options(args):
     source = args.split == 'source_val'
     require(not (args.checkpoint and args.run_dir), 'Choose a best file or --run-dir')
-    require(not args.manifest or not source, 'Manifest only applies to target_test')
+    require(not args.manifest or args.split == 'target_test', 'Manifest only applies to target_test')
     require(not args.audit_source or (source and (args.plan or args.run_dir)), 'Source audit needs --run-dir')
     require(args.num_workers is None or args.num_workers >= 0, 'Negative workers')
     require(0 <= args.seed < 2**32, 'Invalid seed')
     if not args.plan:
-        require((args.checkpoint or args.run_dir) if source else args.manifest,
-                'source_val requires best or run directory. target_test requires a locked manifest.')
+        if args.split == 'target_test':
+            require(args.manifest, 'target_test requires a locked manifest')
+        elif source:
+            require(args.checkpoint or args.run_dir, 'source_val requires a best or run directory')
+        else:
+            require(args.run_dir, 'target_val requires --run-dir for committed selection evidence')
     task = load_config(args.config)
     info = plan(task, args.mode, args.seed, args.datasets_root)
     for path in (args.run_dir, args.checkpoint, args.manifest, args.show_dir, info['datasets_root']):
@@ -53,27 +57,78 @@ def options(args):
     return task, info
 
 
-def selected_data(task, info, split, factory=None, resolver=None):
-    if factory is None:
-        from datasets import build_dataset as factory
-    if resolver is None:
-        from uda.data import labeled_config as resolver
-    role, part = {'source_val': ('source', 'val'), 'target_test': ('target', 'test')}[split]
-    cfg = resolver(task, info, role)
-    root = Path(info[role]['root'])
-    base = read(PROJECT / 'configs/datasets' / (info[role]['dataset'] + '.json'))
-    require(all(cfg[k] == base[k] for k in ('palette', 'ignore_color', 'reduce_zero_label')),
-            f'{root}: evaluation palette or label convention differs from project config')
-    spec = cfg['loader'][part]
-    require(spec['spatial_mode'] == 'native' and not any(v for k, v in spec.items() if k != 'spatial_mode'),
-            f'{root}: evaluation requires unaugmented native windows')
-    ds = factory(cfg, split=part, data_root=root, with_labels=True)
-    if part == 'test' and task['group'] == 'ngmseg':
-        area = cfg['domain'][-2:]
-        prefix = base['test_prefix'][area]
-        require(all(s.startswith(prefix) and ds.patch_metadata[s]['tile_id'] == prefix.rstrip('_') for s in ds.stems),
-                f'{root}: expected only {prefix} test windows')
-    return cfg, ds
+def selected_data(task, info, split):
+    """Resolve exactly one labeled split. Training and independent evaluation share these checks."""
+    from datasets import build_dataset
+    from datasets.uda_dataset import checked_path
+    from uda.data import labeled_config
+
+    role, part = EVAL_SPLITS[split]
+    spec = info[role]
+    root = Path(spec['root'])
+    context = f"{info['task_id']}/{split}/{spec['domain']}/{spec['view']} at {root}"
+    try:
+        cfg = labeled_config(task, info, role)
+        base = read(PROJECT / 'configs/datasets' / (spec['dataset'] + '.json'))
+        require(cfg['loader']['patch_stem_template'] == base['loader']['patch_stem_template']
+                and all(cfg[k] == base[k] for k in ('palette', 'ignore_color', 'reduce_zero_label'))
+                and cfg['channel_order'] == spec['channel_order'], 'Unexpected palette, channels or label convention')
+        policy = cfg['loader'][part]
+        require(policy['spatial_mode'] == 'native' and not any(v for k, v in policy.items() if k != 'spatial_mode'),
+                'Evaluation requires unaugmented native windows')
+        for name in ('tile_manifest.csv', 'patch_metadata.csv', 'split_manifest.json'):
+            checked_path(info['datasets_root'], root/'metadata'/name)
+        for folder in ('img_dir', 'ann_dir'):
+            checked_path(info['datasets_root'], root/cfg[folder]/part, directory=True)
+        ds = build_dataset(cfg, split=part, data_root=root, with_labels=True)
+        for paths in (ds.images, ds.labels):
+            for path in paths.values():
+                checked_path(Path(info['datasets_root']).resolve(), path)
+        if part == 'test' and task['group'] == 'ngmseg':
+            prefix = base['test_prefix'][cfg['domain'][-2:]]
+            require(all(s.startswith(prefix) and ds.patch_metadata[s]['tile_id'] == prefix.rstrip('_') for s in ds.stems),
+                    f'Expected only {prefix} test windows')
+        return cfg, ds
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise ValueError(f'{context}: {exc}') from exc
+
+
+def split_identity(ds, cfg):
+    root = ds.data_root
+    splits = read(root/cfg['split_manifest'])['splits']
+    return dict(splits={k: sorted(map(str, v)) for k, v in splits.items()},
+                manifest_sha256=digest({k: ck.file_digest(root/'metadata'/k)
+                                        for k in ('tile_manifest.csv', 'patch_metadata.csv', 'split_manifest.json')}),
+                classes=cfg['classes'], source_labels=cfg['source_labels'], label_remap=cfg['loader']['label_remap'],
+                palette=cfg['palette'], ignore_index=cfg['ignore_index'], normalization=cfg['loader']['normalization'])
+
+
+def selection_identity(task, info, cfg, ds):
+    from uda.exports import read_extents
+    from uda.protocol import check_selection
+
+    def files(paths):
+        return digest({p.relative_to(ds.data_root).as_posix(): ck.file_digest(p) for p in paths.values()})
+
+    extents = read_extents(ds.data_root/'metadata/tile_manifest.csv', ds)
+    context = f"{info['task_id']}/target_val {ds.data_root}"
+    require(ds.split == 'val' and ds.data_root == Path(info['target']['root']).resolve()
+            and len(ds) == sum(t['patch_count'] for t in extents.values()), f'{context}: wrong split or patch count')
+    counts = {tile: 0 for tile in extents}
+    for patch in ds.patch_metadata.values():
+        tile = patch['tile_id']
+        counts[tile] += 1
+        require(patch['tile_shape'] == (extents[tile]['height'], extents[tile]['width']),
+                f'{context}: inconsistent tile shape for {tile}')
+    require(all(counts[t] == e['patch_count'] for t, e in extents.items()), f'{context}: wrong tile patch count')
+    identity = dict(version=1, selection=SELECTION, group=info['group'], task_id=info['task_id'], direction=info['name_dataset'],
+                    role='target', split=ds.split, domain=cfg['domain'], view=cfg['view'],
+                    channel_order=cfg['channel_order'], patches=len(ds), tiles=len(extents), extents=extents,
+                    spatial_sha256=digest(ds.patch_metadata), input_sha256=files(ds.images), gt_sha256=files(ds.labels),
+                    **split_identity(ds, cfg))
+    identity['sha256'] = digest(identity)
+    check_selection(identity, info, task)
+    return identity
 
 
 def fingerprint(ds, cfg):
@@ -96,7 +151,7 @@ def evidence(args, task, info):
         origin = protocol['matrix']['evaluations'].get(entry)
         require(origin is not None, f'{entry} is not registered')
         record = protocol['runs'][origin]
-        registered = protocol['matrix']['training'][key(info['task_id'], 'ema', args.seed)]['settings']
+        registered = protocol['matrix']['training'][entry]['settings']
         require(all(info[role][k] == registered[role][k] for role in ('source', 'target')
                     for k in ('domain', 'view', 'channel_order', 'dataset')), 'Direction changed after lock')
         require(not run or run == Path(record['run_dir']), 'Run differs from lock')
@@ -110,20 +165,26 @@ def evidence(args, task, info):
             path = best_path(run, record['best'])
     elif run:
         from uda.diagnostics import history, selection
-        events, state, cfg, _, _ = history(run)
+        events, state, cfg, identity, _ = history(run)
         require(cfg['task_id'] == info['task_id'] and cfg['mode'] == args.mode and cfg['seed'] == args.seed
                 and cfg.get('run_purpose') != 'probe', 'Wrong replay run')
-        replay = selection(events, state['best'])
+        require(cfg['selection'] == SELECTION, 'Legacy source selection cannot be replayed as Target Val')
+        if not args.datasets_root:
+            info.update(plan(task, args.mode, args.seed, cfg['datasets_root']))
+        chosen = selection(events, state['best'], identity['selection_identity'])
+        if args.split == 'target_val':
+            replay = chosen
         path = best_path(run, state['best'])
     require(path.is_file() and not path.is_symlink(), f'Invalid best: {path}')
     sha = ck.file_digest(path)
     require(not record or sha == record['sha256'], 'Best digest differs from lock')
     best = ck.load_file(path, 'best', args.mode)
     check_best(best, info, task, record)
-    if replay:
-        names = ['source_identity'] + (['adaptation_identity'] if args.mode == 'ema' else [])
+    if not record and run:
+        require(sha == chosen['best_sha256'] == state['best_sha256'], 'Student digest differs from selection commit')
+        names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'ema' else [])
         identities = run_io.configuration(run, state, *names, reader=read)
-        require(best['best'] == replay['best'] and all(best[k] == v for k, v in identities.items()),
+        require(best['best'] == chosen['best'] and all(best[k] == v for k, v in identities.items()),
                 'Student does not belong to replay logs')
     return path, sha, best, protocol, record, replay
 
@@ -154,7 +215,7 @@ def validate_replay(replay, tiles, m):
     error = abs(replay[ck.METRIC] - m['mIoU'])
     require(replay['val_tiles'] == tiles and replay['val_tile_valid_pixels'] == m['valid_pixels']
             and replay['metrics']['confusion_matrix'] == m['confusion_matrix'] and error <= 1e-5,
-            f"Replay differs from source validation, mIoU error={error}, tiles={tiles}, valid={m['valid_pixels']}")
+            f"Replay differs from Target Val, mIoU error={error}, tiles={tiles}, valid={m['valid_pixels']}")
     return dict(miou_error=error, tolerance=1e-5, confusion_exact=True, best_iter=replay['iter'])
 
 
@@ -180,9 +241,17 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
         cfg['data']['num_workers'] = args.num_workers
     ds_cfg, ds = selected_data(task, info, args.split)
     if args.split == 'source_val':
-        require(all(ds_cfg[k] == v for k, v in src['protocol'].items()) and len(ds) == src['val_samples'],
+        require(all(ds_cfg[k] == v for k, v in src['protocol'].items()),
                 'Source Val protocol changed')
-    files_sha = fingerprint(ds, ds_cfg)
+    elif args.split == 'target_val':
+        observed = selection_identity(task, info, ds_cfg, ds)
+        require(observed == best['selection_identity'], 'Target Val data or label protocol changed since selection')
+    else:
+        identity = best['selection_identity']
+        require(all(identity[k] == v for k, v in split_identity(ds, ds_cfg).items())
+                and {p['tile_id'] for p in ds.patch_metadata.values()} == set(identity['splits']['test']),
+                'Target Test must use the registered independent split, view and label policy')
+    files_sha = observed['sha256'] if args.split == 'target_val' else fingerprint(ds, ds_cfg)
     loader = runtime.prepare_tile_loader(cfg, ds, torch.Generator().manual_seed(args.seed))
     criterion = DeepSupervisionCE(ds.num_classes, ds.ignore_index, src['loss']['head_weights'])
     env = environment_info(torch, device)
@@ -205,7 +274,9 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
     losses, pixels, counts, tiles = runtime.evaluate_tiles(model, loader, criterion, device, cfg, on_input=writer.on_input,
                                                         on_fused=writer.on_fused, on_progress=progress)
     m, data = writer.finish(counts)
+    data['split'] = ds.split
     if replay:
+        require(len(ds) == replay['val_samples'], 'Target Val replay patch count differs')
         audit.update(validate_replay(replay, tiles, m))
     if args.audit_source:
         audit.update(exports_verified=True, excluded=['M2', 'target_test', 'training'])
@@ -214,8 +285,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
     timing.update(end_to_end_s=perf_counter()-start, includes_export=True, warmup='source audit only' if args.audit_source else 'none',
                   gpu=env['gpu_name'], precision=cfg['precision'], patch_wh=ds_cfg['clip_size'], **runtime.cuda_memory(device))
     result = dict(mode=args.mode, split=args.split, seed=args.seed, group=info['group'], direction=info['name_dataset'],
-                  train_task_id=record['train_task_id'] if record else (
-                      info['task_id'] if replay or args.mode == 'ema' else None), eval_task_id=info['task_id'],
+                  train_task_id=info['task_id'], selection_sha256=best['selection_identity']['sha256'], eval_task_id=info['task_id'],
                   source=info['source'], target=info['target'], checkpoint=str(path), sha256=sha, best=best['best'],
                   protocol_id=protocol['protocol_id'] if protocol else None, data_identity=data, files_sha256=files_sha,
                   metrics=m, tiles=writer.tiles, tile_count=tiles, patch_count=len(ds), patch_ce=losses,
@@ -244,10 +314,12 @@ def verify_result(root, lock, name):
     r = read(root/'metrics.json')
     origin = lock['matrix']['evaluations'][name]
     run = lock['runs'][origin]
-    task = load_config(lock['matrix']['training'][key(r['eval_task_id'], 'ema', r['seed'])]['config'])
+    task = load_config(lock['matrix']['training'][name]['config'])
     info = plan(task, r['mode'], r['seed'])
     require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
             and key(r['eval_task_id'], r['mode'], r['seed']) == name and r['train_task_id'] == run['train_task_id']
+            and r['selection_sha256'] == run['selection_identity']['sha256'] and r['data_identity']['split'] == 'test'
+            and {t['tile_id'] for t in r['tiles']} == set(run['selection_identity']['splits']['test'])
             and r['sha256'] == run['sha256'] and r['best'] == run['best'] and r['direction'] == info['name_dataset']
             and r['group'] == task['group'] and r['data_identity']['classes'] == info['classes']
             and all(r['data_identity'][k] == info['target'][k] for k in ('domain', 'view')),
@@ -282,11 +354,12 @@ def verify_result(root, lock, name):
 def run(args, *, restart=False):
     task, info = options(args)
     if args.plan:
-        root = Path(args.manifest).parent if args.manifest else batch_dir('all', [args.seed])
-        if args.split == 'source_val':
+        root = Path(args.manifest).parent if args.manifest else batch_dir('isprs' if info['group'] == 'isprs' else 'goji', [args.seed])
+        if args.split != 'target_test':
             root = Path(EXPERIMENTS)/'replays'
-        print(json.dumps(dict(info, runtime_checked=False, action='plan', split=args.split,
-                              selected=info['source' if args.split == 'source_val' else 'target'],
+        print(json.dumps(dict(info, target_test_enabled=args.split == 'target_test', runtime_checked=False, action='plan', split=args.split,
+                              selected=eval_paths(info, args.split), formal=False,
+                              requires_manifest=args.split == 'target_test',
                               output=args.show_dir or result_dir(root, info, args.split).as_posix()), allow_nan=False))
         return
     evidence_tuple = evidence(args, task, info)

@@ -6,10 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from uda import checkpoint as ck, diagnostics, evaluation, train_config
+from uda import checkpoint as ck, diagnostics, evaluation, run_io, train_config
 from uda.comparison import recover_space
-from uda.config import MODES, PROJECT, list_configs, require
-from uda.protocol import (batch_dir, fresh_dir, GROUPS, REUSE, SOURCE_FIELDS, best_path, check_matrix, child, digest, key,
+from uda.config import MODES, PROJECT, SELECTION, list_configs, require
+from uda.protocol import (batch_dir, fresh_dir, GROUPS, best_path, check_matrix, child, digest, key,
                           load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
 
@@ -21,7 +21,11 @@ METHOD = ('target_batch_size', 'ema_alpha_max', 'pseudo_threshold', 'lambda_targ
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'lock', 'test', 'summarize', 'freeze'))
+    cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'val-history', 'lock', 'test', 'summarize', 'freeze'))
+    view = cli.add_argument_group('val-history (read one training run without a protocol or GPU)')
+    view.add_argument('--run-dir', help='required for val-history, exact training work_dir')
+    view.add_argument('--out-dir', help='optional new or empty directory outside the run and its parents')
+    view.add_argument('--full', action='store_true', help='also export high-precision details with --out-dir')
     cli.add_argument('--group', choices=tuple(GROUPS), default='all')
     cli.add_argument('--seed', type=int, nargs='+', action='append')
     for opt in ('protocol-dir', 'datasets-root', 'run-map', 'write-run-map', 'revision-note'):
@@ -54,17 +58,11 @@ def make_matrix(args, seeds):
                 cmd = arguments(args, task, mode, seed)
                 _, cfg = train_config.resolve(train_config.parser().parse_args(cmd))
                 tid = task['task_id']
-                origin = REUSE.get(tid, tid) if mode == 'source_only' and not args.all_directions else tid
-                name, source = key(tid, mode, seed), key(origin, mode, seed)
-                evaluations[name] = source
+                name = key(tid, mode, seed)
+                evaluations[name] = name
                 paths[name] = str(result_dir(args.protocol_dir, cfg).as_posix())
-                if name == source:
-                    training[name] = dict(config=task['config'], command=cmd, settings=cfg, run_dir=cfg['work_dir'])
-                else:
-                    other = training[source]['settings']
-                    require(cfg['source'] == other['source'] and all(cfg[k] == other[k] for k in SOURCE_FIELDS),
-                            f'{name}: invalid source reuse, use --all-directions')
-    return dict(group=args.group, seeds=seeds, result_layout="flat", all_directions=args.all_directions, training=training,
+                training[name] = dict(config=task['config'], command=cmd, settings=cfg, run_dir=cfg['work_dir'])
+    return dict(group=args.group, seeds=seeds, result_layout="flat", all_directions=True, training=training,
                 datasets_root=cfg['datasets_root'], evaluations=evaluations, result_paths=paths,
                 train_count=len(training), evaluation_count=len(evaluations), pairs=len(evaluations)//2)
 
@@ -188,11 +186,11 @@ def lock_runs(root, matrix, args):
         records[name] = record
         print('Checked', name, record['best']['path'], flush=True)
     require(len({r['final_run_id'] for r in records.values()}) == len(records), 'Duplicate training run')
-    rule = dict(split='target_test', labels='independent only', ignore=255, undefined='null, omit in mean',
-                merge='whole / FP32 main logits / coverage mean / argmax', selection='strict source_val tile mIoU',
+    rule = dict(split='target_test', labels='Target Val for student selection, Target Test for final evaluation only', ignore=255, undefined='null, omit in mean',
+                merge='whole / FP32 main logits / coverage mean / argmax', selection=SELECTION,
                 relocation='Only dataset mount prefix may change. Preserve relative paths and byte identity.')
-    rule['ema'] = 'lambda_target > 0 and committed target_updates > 0 at strict source Val best'
-    data = dict(version=2, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
+    rule['ema'] = 'lambda_target > 0 and committed target_updates > 0 at strict Target Val best'
+    data = dict(version=3, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
                 test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
     data['not_verified'] = validate_registration(data)
     if data['not_verified']:
@@ -211,12 +209,12 @@ def describe(lock):
     m = lock['matrix']
     lines = ['# UDA 基线协议', '', f"协议 {lock['protocol_id']}，组别 {m['group']}，种子 {m['seeds']}。",
              f"登记 {len(lock['runs'])} 次训练，{len(m['evaluations'])} 项目标 Test。", '',
-             '只按源 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
+             '只按独立目标 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
              '只允许重定位数据挂载前缀。实际配置、类别和摘要见 protocol.lock.json。',
              'EMA 要求最佳步及以前已提交目标反传且目标系数为正。计数依次为最佳步和全程。',
              f"尚未核实的光谱对照 {lock['not_verified']}。",
              '已披露目标测试参与设计。' if lock.get('test_informed_design') else '',
-             lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|最佳来源|目标贡献步|源 mIoU|SHA-256|',
+             lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|最佳来源|目标贡献步|Target Val mIoU|SHA-256|',
              '|---|---|---:|---|---|---:|---|']
     for name, origin in m['evaluations'].items():
         r = lock['runs'][origin]
@@ -230,7 +228,7 @@ def evaluate_all(path, lock, args):
     check_matrix(lock)
     for name in lock['matrix']['evaluations']:
         tid, mode, seed = name.split('/')
-        config = lock['matrix']['training'][f'{tid}/ema/{seed}']['config']
+        config = lock['matrix']['training'][name]['config']
         cli = [config, '--mode', mode, '--seed', seed[5:], '--manifest', str(path), '--split', 'target_test']
         for k in ('datasets_root', 'num_workers'):
             if getattr(args, k) is not None:
@@ -240,8 +238,68 @@ def evaluate_all(path, lock, args):
         evaluation.run(evaluation.parser().parse_args(cli), restart=True)
 
 
+def val_history(root, out_dir=None, full=False):
+    notes = []
+    rows, state, cfg, identity, chain = diagnostics.history(root, snapshot_notes=notes)
+    legacy = cfg['selection'] != SELECTION
+    kind = 'source_val' if legacy else 'target_val'
+    if legacy:
+        notes.append('Legacy Source Val only. Ineligible for Target Val selection, resume or lock.')
+    records = run_io.committed_vals(rows, mode=cfg['mode'], legacy=legacy)
+    if records and not legacy:
+        diagnostics.selection(rows, records[-1]['best'], identity['selection_identity'])
+    steps = {v['iter'] for v in records}
+    for row in rows:
+        if row['event'] == kind and row['iter'] not in steps:
+            notes.append(f"Uncommitted {kind} at {row['iter']} excluded (no matching checkpoint)")
+    limit = cfg['runner']['max_iters']
+    end = limit if state['status'] == 'completed' else rows[-1]['iter']
+    interval = cfg['evaluation']['interval']
+    expected = set(range(interval, end+1, interval))
+    if end == limit:
+        expected.add(limit)
+    missing = expected - steps
+    if missing:
+        notes.append(f'Missing committed {kind} steps: {sorted(missing)}')
+    for note in notes:
+        print('Warning:', note, file=sys.stderr)
+    if not records:
+        print(f'No committed {kind} records. No files written.')
+        return
+
+    table_text = run_io.history_table(records, cfg)
+    print(table_text, run_io.validation_block(records[-1], cfg), sep='\n\n')
+    if out_dir is None:
+        return
+    out = safe_output(out_dir, *(segment['root'] for segment in chain))
+    require(not out.exists() or out.is_dir() and not any(out.iterdir()), f'Expected an empty export directory: {out}')
+    blocks = [run_io.validation_block(v, cfg) for v in records]
+    out.mkdir(parents=True, exist_ok=True)
+    with (out/'val_history.log').open('x', encoding='utf-8') as stream:
+        for note in notes:
+            print('Warning:', note, file=stream)
+        print(table_text, *blocks, sep='\n\n', file=stream)
+    run_io.write_history(out/'val_history.csv', records, cfg, compact=True)
+    if full:
+        run_io.write_history(out/'val_history_full.csv', records, cfg)
+    print('Exported', kind, 'history to', out)
+
+
 def main(argv=None):
-    args = parser().parse_args(argv)
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.action == 'val-history':
+        if not args.run_dir or args.full and args.out_dir is None:
+            cli.error('val-history requires --run-dir and --full requires --out-dir')
+        if any(v != cli.get_default(k) for k, v in vars(args).items()
+               if k not in ('action', 'run_dir', 'out_dir', 'full')):
+            cli.error('val-history only accepts --run-dir, --out-dir and --full')
+        try:
+            return val_history(args.run_dir, args.out_dir, args.full)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            cli.error(f'Cannot read or export validation history: {exc}')
+    if args.run_dir is not None or args.out_dir is not None or args.full:
+        cli.error('--run-dir, --out-dir and --full are only for val-history')
     seeds = [s for group in args.seed for s in group] if args.seed else [2026]
     require(len(set(seeds)) == len(seeds), 'Duplicate seed')
     args.protocol_dir = args.protocol_dir or batch_dir(args.group, seeds).as_posix()

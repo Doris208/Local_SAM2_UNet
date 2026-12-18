@@ -28,7 +28,7 @@ def save(fig, path):
 
 def diagnostic_plots(out, curves, matrix):
     for name, series in curves.items():
-        tr, val, target = (series[k] for k in ('source_train', 'source_val', 'target_unlabeled'))
+        tr, val, target = (series[k] for k in ('source_train', 'target_val', 'target_unlabeled'))
         if not tr:
             continue
         fig = figure(12, 9)
@@ -49,7 +49,7 @@ def diagnostic_plots(out, curves, matrix):
             classes.set_visible(False)
         loss.legend(fontsize=8)
         for ax, title in zip((loss, score, coverage, classes),
-                             ('Loss', 'Source Val tile mIoU (%)', 'Acceptance fraction', 'Accepted class fractions')):
+                             ('Loss', 'Target Val tile mIoU (%)', 'Acceptance fraction', 'Accepted class fractions')):
             ax.set(xlabel='Successful step', title=title)
         fig.suptitle(name)
         save(fig, out/(name.replace('/', '_')+'.png'))
@@ -100,7 +100,7 @@ def collect(root, lock):
     m = lock['matrix']
     for name in m['evaluations']:
         tid, mode, seed = name.split('/')
-        task = load_config(m['training'][f'{tid}/ema/{seed}']['config'])
+        task = load_config(m['training'][name]['config'])
         info = plan(task, mode, int(seed[5:]))
         path = result_dir(root, info, matrix=m)
         path = child(root, path.relative_to(root))
@@ -141,10 +141,11 @@ def rows_for(records):
         m = r['metrics']
         ctx = dict(group=r['group'], task=r['eval_task_id'], mode=r['mode'], seed=r['seed'],
                    train_task_id=r['train_task_id'], direction=r['direction'], target_view=r['target']['view'],
-                   best_iter=r['best']['iter'], source_val_mIoU=r['best']['score'], best_run_id=r['best']['run_id'],
+                   best_iter=r['best']['iter'], target_val_best_mIoU=r['best']['score'], target_test_mIoU=m['mIoU'], best_run_id=r['best']['run_id'],
                    valid_pixels=m['valid_pixels'], tiles=r['tile_count'], patches=r['patch_count'],
-                   protocol_id=r['protocol_id'], sha256=r['sha256'])
-        overall.append(dict(ctx, **{k: m[k] for k in (*SCORES, 'Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU') if k in m}))
+                   protocol_id=r['protocol_id'], sha256=r['sha256'], selection_sha256=r['selection_sha256'])
+        class_iou = {'target_test_IoU_'+c: v['iou'] for c, v in zip(r['data_identity']['classes'], m['per_class'])}
+        overall.append(dict(ctx, **class_iou, **{k: m[k] for k in (*SCORES[1:], 'Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU') if k in m}))
         resources.append(dict(ctx, **r['resources']))
         for label, values in zip(r['data_identity']['classes'], m['per_class']):
             per_class.append(dict(ctx, class_name=label, **values))
@@ -196,7 +197,7 @@ def gain_plot(path, group, rows):
     bar.barh(labels, values, color=['#b34839' if v < 0 else '#24796e' for v in values])
     bar.invert_yaxis()
     bar.axvline(0, color='black', linewidth=.6)
-    bar.set_xlabel('mIoU gain (pp)')
+    bar.set_xlabel('Target Test mIoU gain (pp)')
     names = CLASSES[group]
     matrix = np.asarray([[r[k+'_IoU_pp'] for k in names] for r in rows], dtype=float)
     scale = max(.01, np.nanmax(abs(matrix)) if np.isfinite(matrix).any() else 0)
@@ -214,7 +215,7 @@ def group_summary(out, group, overall, gains, spectra, status):
     spect = [r for r in spectra if r['group'] == group and r['status'] == 'verified']
     if pairs:
         gain_plot(out/(group+'_gains.png'), group, pairs)
-    fields = list(SCORES) + (['Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU'] if group == 'ngmseg' else [])
+    fields = ['target_test_mIoU', *SCORES[1:]] + (['Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU'] if group == 'ngmseg' else [])
     tasks = sorted({r['task'] for r in base})
     by_task, changes, spectral = {}, {}, {}
     for task in tasks:
@@ -230,14 +231,14 @@ def group_summary(out, group, overall, gains, spectra, status):
         spectral[name] = {k: stats(s[k] for s in hits) for k in r if k.endswith('_pp')}
     macro = {mode: {k: mean(by_task[t+'/'+mode][k]['mean'] for t in tasks) for k in fields} for mode in MODES}
     macro_gain = {k: mean(v[k]['mean'] for v in changes.values()) for k in next(iter(changes.values()), {})}
-    lines = [f'# {group} 基线结果（{status}）', '', '全图指标以百分数表示，缺失用 —。训练来源列给出真实方向。',
-             '', '|方向|种子|方法|训练来源|图幅数|'+'|'.join(fields)+'|', '|---|'+'---:|'*(4+len(fields))]
+    lines = [f'# {group} 基线结果（{status}）', '', 'Target Val 只用于选学生。最佳步和 Val mIoU 后的列均为独立 Target Test 全图指标。比率用百分数，缺失用 —。',
+             '', '|方向|种子|方法|最佳步|Val mIoU|Test 图幅数|'+'|'.join(fields)+'|', '|---|'+'---:|'*(5+len(fields))]
     for r in base:
         numbers = ['—' if r[k] is None else f"{100*r[k]:.2f}" for k in fields]
-        lines.append(f"|{r['task']}|{r['seed']}|{r['mode']}|{r['train_task_id']}|{r['tiles']}|"+'|'.join(numbers)+'|')
+        lines.append(f"|{r['task']}|{r['seed']}|{r['mode']}|{r['best_iter']}|{100*r['target_val_best_mIoU']:.2f}|{r['tiles']}|"+'|'.join(numbers)+'|')
     for mode, values in macro.items():
         numbers = ['—' if values[k] is None else f'{100*values[k]:.2f}' for k in fields]
-        lines.append(f'|方向宏均值|—|{mode}|—|—|'+'|'.join(numbers)+'|')
+        lines.append(f'|方向宏均值|—|{mode}|—|—|—|'+'|'.join(numbers)+'|')
     lines.extend(['', '## 同种子配对增益', '', '|方向|种子|ΔmIoU（百分点）|ΔmF1|ΔOA|判定|', '|---|---:|---:|---:|---:|---|'])
     for r in pairs:
         label = {'negative': '负迁移', 'positive': '提升', 'tie': '持平'}[r['transfer']]
@@ -309,7 +310,7 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
                    results_index={k: str(v) for k, v in paths.items()}))
         write_text(out/'protocol.md', describe(lock))
         write_text(out/'handover_04.md', '\n'.join(notes+['', '沿用登记协议。M1 接四尺度特征，M2 接教师筛选。'
-                    '开发只用源 Val 与无标签目标 Train。任何协议变更请使用新版本并记录差异。'])+'\n')
+                    '独立 Target Val 选学生，目标 Train 只使用无标签影像，Target Test 仅用于最终报告。任何协议变更请使用新版本并记录差异。'])+'\n')
         lines = [f'{ck.file_digest(p)}  {p.relative_to(out).as_posix()}' for p in sorted(out.rglob('*')) if p.is_file()]
         lines.append(f"{ck.file_digest(root/'protocol.lock.json')}  {root/'protocol.lock.json'}")
         for run in lock['runs'].values():

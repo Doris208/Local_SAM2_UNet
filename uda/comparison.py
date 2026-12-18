@@ -106,6 +106,13 @@ def compare_training(matrix, runs):
         left, right = runs[a], runs[b]
         same(a, b, comparable_source(left['source_identity'], change),
              comparable_source(right['source_identity'], change), 'source_identity')
+        # Across spectral directions, task names change but scene geometry and labels must agree.
+        omit = {'sha256', 'task_id', 'direction'}
+        if change == 'target':
+            omit.update(('view', 'channel_order', 'input_sha256'))
+        left_val, right_val = ({k: v for k, v in r['selection_identity'].items() if k not in omit}
+                               for r in (left, right))
+        same(a, b, left_val, right_val, 'selection_identity')
         cfg, other = (matrix['training'][k]['settings'] for k in (a, b))
         for k in ('logging', 'checkpoint'):
             same(a, b, cfg[k], other[k], k)
@@ -120,7 +127,7 @@ def compare_training(matrix, runs):
         if a in spaces and b in spaces:
             same(a, b, spaces[a], spaces[b], 'target.spatial_sha256')
 
-    # Each (possibly reused) Source Only identity already equals its paired EMA source.
+    # Source Only and EMA have already been paired within each direction.
     seeds = matrix['seeds']
     for name, run in runs.items():
         if run['mode'] == 'ema' and run['seed'] != seeds[0]:

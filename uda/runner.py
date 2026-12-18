@@ -93,9 +93,9 @@ def run_updates(cfg, stream, p, session):
             session.log_window()
         improved = False
         if 'val' in events:
-            validation, metrics = session.validate(stream.source_val_loader)
-            improved = ck.select_best(p, validation, session.run_id)
-            session.event('source_val', **validation, metrics=metrics, improved=improved, best=p['best'])
+            validation, metrics = session.validate(session.target_val_loader)
+            improved = ck.select_best(p, validation, session.run_id, session.selection_identity)
+            session.event(**validation, metrics=metrics, improved=improved, best=p['best'])
         if 'save' in events:
             session.save(improved)
         if 'pause' in events:
@@ -153,15 +153,15 @@ class Session:
         self.managed_best = None
         self.validations = []
         self.pending_val = None
+        self.history_status = 'pending'
         self.source_sum = 0.
         self.audit_model = cfg['trace_batches'] and cfg['runner']['max_iters'] <= 4
-        self.generators = {'source_val': stream.source_val_loader.generator}
+        self.generators = {'target_val': torch.Generator().manual_seed(cfg['seed'])}
         dataset = stream.source_train
         self.criterion = DeepSupervisionCE(dataset.num_classes, dataset.ignore_index, cfg['loss']['head_weights'])
         self.totals = PixelLossTotals(self.criterion, device)
         self.confusion = MulticlassConfusion(dataset.num_classes, dataset.ignore_index, device)
         self.updates, self.seconds = 0, 0.
-        self.colors = baseline.label_colors(stream.source_config)
         self.data_wait_s = 0.
         if cfg['mode'] == 'ema':
             self.target_totals, self.target_window = ema.empty_stats(), ema.empty_stats()
@@ -196,22 +196,29 @@ class Session:
                 self.logger.warning('One class has >=95% of accepted pixels. Check target views and class counts.')
         elif event == 'skip':
             self.logger.warning('Skipped batch %d (%s)', record['attempted_batches'], record['status'])
-        elif event == 'source_val':
+        elif event == 'target_val':
             self.pending_val = record
-        elif event == 'checkpoint' and self.pending_val:
-            val = run_io.committed_vals([self.pending_val, record])[0]
+        elif event == 'checkpoint':
+            if self.pending_val is None:
+                self.logger.info('Checkpoint [%d]  latest.pth updated', record['iter'])
+                return
+            matches = run_io.committed_vals([self.pending_val, record], mode=self.cfg['mode'])
+            require(len(matches) == 1, 'Checkpoint does not match pending Target Val')
+            val = matches[0]
             self.pending_val = None
             self.validations.append(val)
-            best = val['best']
-            self.logger.info('Iter(val) [%d]  source  %s  best %.2f%% @ %d', val['iter'],
-                             run_io.score_line(val['metrics']), 100*best['score'], best['iter'])
-            if val['improved']:
-                self.logger.info('Saved %s', best['path'])
             self.export_history()
+            status = [f"{self.work / 'latest.pth'} updated", 'val_history.csv '+self.history_status]
+            if self.cfg['logging']['vis_num_samples']:
+                vis = self.work / 'vis' / 'target_val' / f"iter_{val['iter']}"
+                status.append(f'vis {vis}' if vis.is_dir() else f'vis missing: {vis}')
+            self.logger.info('%s  |  %s', run_io.validation_block(val, self.cfg), '  |  '.join(status))
         elif event in ('completed', 'paused'):
             best = record['best']
-            self.logger.info('%s at %d  best %s  from %s', event, record['iter'],
-                             self.work / best['path'] if best else 'pending', best['run_id'] if best else '-')
+            last = self.validations[-1] if self.validations else None
+            summary = f"{100*last['metrics']['mIoU']:.2f}% @ {last['iter']}" if last else 'unavailable'
+            self.logger.info('%s at %d  last Target Val mIoU %s  |  Target Test not run  |  %s',
+                             event, record['iter'], summary, self.artifacts())
             if self.cfg['mode'] == 'ema':
                 chosen = next((v for v in self.validations if v['improved'] and v['best'] == best), {})
                 count = chosen.get('target_updates')
@@ -219,33 +226,65 @@ class Session:
                 self.logger.info('target_updates %d  at_best %s  best_effective_ema %s (formal admission at lock)',
                                  record['target_updates'], count if count is not None else 'unknown', effective)
 
+    def artifacts(self):
+        best = self.p['best']
+        chosen = (f"{100*best['score']:.2f}% @ {best['iter']} {self.work / best['path']} from {best['run_id']}"
+                  if best else 'pending')
+        latest = self.work / 'latest.pth' if self.state['latest'] else 'pending'
+        return (f"output {self.work}\n  log {self.work / self.state['log']}\n"
+                f"  validation {self.work / 'val_history.csv'} ({self.history_status})\n"
+                f"  latest {latest}\n  best Target Val mIoU {chosen}")
+
     def export_history(self):
+        if not self.validations:
+            return
         try:
-            run_io.write_history(self.work / 'val_history.csv', self.validations, self.cfg)
+            run_io.write_history(self.work / 'val_history.csv', self.validations, self.cfg, compact=True)
+            self.history_status = 'updated'
         except OSError as error:
-            self.logger.warning('Cannot update val_history.csv (%s). Close Excel. Retry at next Val or export via diagnose.',
-                                error)
+            self.history_status = 'update failed'
+            self.logger.warning('Cannot update val_history.csv (%s). Close Excel for next Val or export with '
+                                'python -B tools/run_uda_baselines.py val-history --run-dir "%s" --out-dir NEW_DIR',
+                                error, self.work)
 
     def inherit_history(self):
-        from uda.diagnostics import committed, history
+        from uda.diagnostics import committed, history, selection
 
         parent = self.state['parent']
-        try:
-            rows, _, _, identity, _ = history(Path(parent['path']).parent, until=parent['iter'])
-            require(identity == self.resume_id, 'Parent identity differs')
-            rows = committed(rows, parent)
-            require(rows[-1]['best'] == self.p['best'], 'Parent best differs')
-            self.validations = run_io.committed_vals(rows)
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-            self.logger.warning('Cannot rebuild parent validation history (%s). Preserve parent evidence for lock.', exc)
-            return
+        rows, _, _, identity, _ = history(Path(parent['path']).parent, until=parent['iter'])
+        require(identity == self.resume_id, 'Parent identity differs')
+        rows = committed(rows, parent)
+        require(all(rows[-1][k] == v for k, v in self.p.items())
+                and rows[-1]['best_sha256'] == self.state['best_sha256'], 'Parent progress or student digest differs')
+        self.validations = run_io.committed_vals(rows, mode=self.cfg['mode'])
+        expected = list(range(self.cfg['evaluation']['interval'], parent['iter']+1, self.cfg['evaluation']['interval']))
+        require([r['iter'] for r in self.validations] == expected, 'Incomplete parent Target Val commits')
+        if self.p['best']:
+            chosen = selection(rows, self.p['best'], self.selection_identity)
+            require(chosen['best_sha256'] == self.state['best_sha256'], 'Parent best is not the selected student')
         self.export_history()
 
     def prepare(self, task):
         from SAM2UNet import SAM2UNet
         from utils.checkpoint import restore_rng
 
+        from uda.evaluation import selected_data, selection_identity
+
         torch, cfg = self.torch, self.cfg
+        val_cfg, val = selected_data(task, cfg, 'target_val')
+        self.selection_identity = selection_identity(task, cfg, val_cfg, val)
+        if cfg['mode'] == 'ema':
+            require({r['tile_id'] for r in self.stream.target_records} == set(self.selection_identity['splits']['train']),
+                    f"{cfg['task_id']}: target Train index differs from split manifest at {val.data_root}")
+        self.state.update(selection=cfg['selection'], selection_sha256=self.selection_identity['sha256'])
+        self.target_val_loader = self.baseline.prepare_tile_loader(cfg, val, self.generators['target_val'])
+        self.colors = self.baseline.label_colors(val_cfg)
+        first = val.stems[0]
+        self.logger.info('%s %s | supervised Train %s/%s | unlabeled target Train %s | Target Test disabled\n'
+                         'Target Val %s/%s split=val root=%s | %d tiles | %d patches\n  image %s\n  GT %s',
+                         cfg['task_id'], cfg['mode'], cfg['source']['domain'], cfg['source']['view'],
+                         cfg['target']['active'], val_cfg['domain'], val_cfg['view'], val.data_root,
+                         self.selection_identity['tiles'], len(val), val.images[first], val.labels[first])
         resume = None
         if cfg['resume_from']:
             resume = ck.load_file(cfg['resume_from'], 'latest', cfg['mode'])
@@ -253,7 +292,8 @@ class Session:
         else:
             path = cfg['hiera_checkpoint']
             self.initialization = dict(path=path, sha256=ck.file_digest(path))
-        self.source_id, self.resume_id = ck.identities(cfg, self.stream, self.initialization['sha256'])
+        self.source_id, self.resume_id = ck.identities(cfg, self.stream, self.initialization['sha256'],
+                                                       self.selection_identity)
         if resume is not None:
             ck.validate_latest(resume, cfg, self.resume_id)
             self.stream.load_state_dict(resume['stream'])
@@ -280,7 +320,7 @@ class Session:
             self.restore(resume)
         self.baseline.set_train_mode(self.model, self.pretrained_eval)
         self.snapshot(task, params)
-        self.logger.info('%s  %s  seed %d  batch %d  updates %d  source Val every %d  %s %s',
+        self.logger.info('%s  %s  seed %d  batch %d  updates %d  Target Val every %d  %s %s',
                          cfg['name_dataset'], cfg['mode'], cfg['seed'], cfg['data']['train_batch_size'],
                          cfg['runner']['max_iters'], cfg['evaluation']['interval'], self.device, cfg['precision'])
         if cfg['mode'] == 'ema':
@@ -288,11 +328,10 @@ class Session:
             self.logger.info('target batch %d  alpha_max %g  threshold %g  lambda_target %g',
                              recipe['target_batch_size'], recipe['alpha_max'], recipe['pseudo_threshold'],
                              recipe['lambda_target'])
-        self.logger.info('Init %s  output %s  validation %s', self.initialization['path'], self.work,
-                         self.work / 'val_history.csv')
         if resume is not None:
             self.logger.info('Resume %s at %d', cfg['resume_from'], self.p['iter'])
             self.inherit_history()
+        self.logger.info('Init %s  %s', self.initialization['path'], self.artifacts())
         torch.cuda.reset_peak_memory_stats(self.device)
         if resume is not None:
             restore_rng(resume['rng'], self.generators, self.device)
@@ -338,7 +377,10 @@ class Session:
         best = ck.referenced_best(resume, Path(self.cfg['resume_from']).parent)
         if best is not None:
             ck.check_parameters(self.model.state_dict(), best['model_state_dict'])
-            self.managed_best = ck.write_best(self.work / best['best']['path'], best)
+            self.state['best_sha256'] = resume['best_sha256']
+            name = best['best']['path']
+            self.managed_best = ck.inherit_best(self.work/name, Path(self.cfg['resume_from']).parent/name,
+                                                resume['best_sha256'])
             self.state['best'] = best['best']
 
     def snapshot(self, task, params):
@@ -470,14 +512,20 @@ class Session:
         self.torch.cuda.reset_peak_memory_stats(self.device)
 
     def validate(self, loader):
+        from utils.checkpoint import capture_rng, restore_rng
+
+        require(loader is self.target_val_loader and loader.dataset.split == 'val', 'Expected Target Val loader')
+        rng = capture_rng(self.generators, self.device)
         try:
             result, metrics = self.baseline.validate(self.model, loader, self.criterion, self.device, self.cfg,
-                                                     self.work / 'vis' / f"iter_{self.p['iter']}", self.colors)
+                                                     self.work / 'vis' / 'target_val' / f"iter_{self.p['iter']}", self.colors)
             if any(not math.isfinite(value) for key, value in result.items()
                    if key.startswith('val_patch_loss') and value is not None):
-                raise FloatingPointError('Non-finite source Val patch loss')
+                raise FloatingPointError('Non-finite Target Val patch loss')
+            result.update(ck.selection_fields(self.selection_identity))
             return result, metrics
         finally:
+            restore_rng(rng, self.generators, self.device)
             self.baseline.set_train_mode(self.model, self.pretrained_eval)
             if self.cfg['mode'] == 'ema':
                 ema.check_teacher(self.teacher)
@@ -493,6 +541,7 @@ class Session:
             window['source_sum'] = self.source_sum
         payload = dict(format=ck.FORMATS[self.cfg['mode']], version=ck.VERSION, kind='latest', run_id=self.run_id,
                        parent=self.state['parent'], effective_config=self.cfg, initialization=self.initialization,
+                       selection_identity=self.selection_identity, best_sha256=self.state['best_sha256'],
                        source_identity=self.source_id, resume_identity=self.resume_id, progress=self.p,
                        best=self.p['best'], model_state_dict=self.model.state_dict(), optimizer=self.optimizer.state_dict(),
                        scheduler=self.scheduler.state_dict(), scaler=self.scaler.state_dict() if self.scaler else None,
@@ -504,9 +553,11 @@ class Session:
                            target_totals=self.target_totals, diagnostics=self.diagnostics)
         ck.validate_latest(payload, self.cfg, self.resume_id, resume=False)
         self.managed_best = ck.publish(self.work, payload, improved, self.managed_best)
-        self.state.update(latest=dict(path='latest.pth', iter=self.p['iter']), best=self.p['best'])
+        self.state.update(best_sha256=payload['best_sha256'], best=self.p['best'],
+                          latest=dict(path='latest.pth', iter=self.p['iter']))
         write_json(self.work / 'run_state.json', self.state)
-        self.event('checkpoint', latest=self.state['latest'])
+        self.event('checkpoint', latest=self.state['latest'], best_sha256=payload['best_sha256'],
+                   selection_sha256=self.selection_identity['sha256'])
 
 
 def claim_work(cfg):
@@ -525,7 +576,7 @@ def run(task, cfg):
     work = claim_work(cfg)
     state = dict(run_id=uuid4().hex, parent=None, resume_from=cfg['resume_from'], status='running',
                  mode=cfg['mode'], task_id=cfg['task_id'], progress=ck.initial_progress(cfg['mode']),
-                 latest=None, best=None, failure=None, **run_io.new_logs())
+                 latest=None, best=None, best_sha256=None, failure=None, **run_io.new_logs())
     if cfg['mode'] == 'ema':
         state.update(run_purpose=cfg['run_purpose'], direction=cfg['name_dataset'])
     state_path = work / 'run_state.json'

@@ -8,12 +8,11 @@ from pathlib import Path
 import re
 
 from uda import checkpoint as ck
-from uda.config import EXPERIMENTS, PROJECT, MODES, list_configs, plan, require
+from uda.config import EXPERIMENTS, PROJECT, MODES, SELECTION, list_configs, plan, require
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
 
 
-REUSE = {'A3': 'A1', 'C3': 'C2'}
 GROUPS = {'isprs': ('isprs',), 'goji': ('ngmseg',), 'all': ('isprs', 'ngmseg')}
 SCORES = ('mIoU', 'mF1', 'OA', 'mAcc', 'mPrecision')
 SOURCE_FIELDS = ('group', 'model', 'seed', 'precision', 'deterministic', 'cudnn_benchmark', 'data',
@@ -96,8 +95,8 @@ def fresh_dir(root, name):
 
 def result_dir(root, info, split='target_test', matrix=None, replay_id=None):
     direction, mode, seed = info['name_dataset'], info['mode'], info['seed']
-    if split == 'source_val':
-        return Path(root)/direction/(mode+'_'+(replay_id or '<run_id>'))
+    if split in ('source_val', 'target_val'):
+        return Path(root)/split/direction/(mode+'_'+(replay_id or '<run_id>'))
     if matrix is not None and 'result_layout' not in matrix:
         return Path(root)/'evaluations'/info['group']/direction/mode/f'seed_{seed}'/split
     return Path(root)/direction/f'{mode}_seed_{seed}'
@@ -105,7 +104,8 @@ def result_dir(root, info, split='target_test', matrix=None, replay_id=None):
 
 def best_path(root, ref):
     require(isinstance(ref, dict) and type(ref['iter']) is int and ref['iter'] > 0
-            and ref['run_id'] and ref == ck.best_record(ref['iter'], ref['score'], ref['run_id']), 'Invalid best record')
+            and ref['run_id'] and ref == ck.best_record(ref['iter'], ref['score'], ref['run_id'], ref['selection_sha256']),
+            'Invalid best record')
     p = child(root, ref['path'])
     require(p.is_file(), f'Missing best: {p}')
     return p
@@ -136,9 +136,39 @@ def check_source(src, info, task):
             and src['precision'] in ('bf16', 'fp16', 'fp32') and src['data']['val_batch_size'] == 1
             and src['evaluation']['inference_mode'] == 'whole' and src['evaluation']['tile_fusion']
             and src['evaluation']['save_best'] == ck.METRIC and src['loss']['head_weights'] == [1., .4, .4]
-            and src['train_samples'] > 0 and src['val_samples'] > 0
+            and src['train_samples'] > 0 and src['selection'] == SELECTION
             and all(re.fullmatch('[0-9a-f]{64}', h) for h in (src['initialization_sha256'], src['input']['spatial_sha256'])),
             'Invalid source identity or initialization')
+
+
+def check_selection(identity, info, task):
+    name = f"{info['task_id']}/target_val/{info['target']['root']}"
+    spec = info['target']
+    base = read(PROJECT / 'configs/datasets' / (spec['dataset']+'.json'))
+    reduced = task['group'] == 'ngmseg' and identity['source_labels']['classes'] == base['classes']
+    labels = {k: base[k] for k in ('classes', 'palette', 'ignore_index', 'ignore_color')} if reduced else base['source_labels']
+    require(identity['version'] == 1 and identity['selection'] == info['selection'] == SELECTION
+            and identity['group'] == info['group'] and identity['task_id'] == info['task_id'] and identity['direction'] == info['name_dataset']
+            and identity['role'] == 'target' and identity['split'] == 'val'
+            and all(identity[k] == spec[k] for k in ('domain', 'view', 'channel_order'))
+            and identity['normalization'] == task['normalization'] and identity['source_labels'] == labels
+            and identity['label_remap'] == ({} if reduced else base['loader']['label_remap'])
+            and all(identity[k] == base[k] for k in ('classes', 'palette', 'ignore_index'))
+            and identity['classes'] == info['classes'], f'{name}: wrong selection protocol, view or labels')
+    splits = identity['splits']
+    tiles = [x for values in splits.values() for x in values]
+    extents = identity['extents']
+    require(set(splits) == {'train', 'val', 'test'} and all(splits.values()) and len(tiles) == len(set(tiles))
+            and set(splits['val']) == set(extents) and len(extents) == identity['tiles']
+            and identity['patches'] == sum(t['patch_count'] for t in extents.values()) > 0
+            and all(ck.valid_digest(identity[k+'_sha256']) for k in ('input', 'gt', 'manifest', 'spatial'))
+            and identity['sha256'] == digest({k: v for k, v in identity.items() if k != 'sha256'}),
+            f'{name}: overlapping splits or invalid selection inventory')
+    if spec['dataset'] == 'potsdam':
+        require(not {'6_7', '4_12'}.intersection(tiles), f'{name}: excluded Potsdam tile')
+    elif task['group'] == 'ngmseg':
+        require(splits['test'] == [base['test_prefix'][spec['domain'][-2:]].rstrip('_')],
+                f'{name}: NGMSeg Test scene mismatch')
 
 
 def check_adaptation(a, info, task):
@@ -163,6 +193,7 @@ def check_best(best, info, task, record=None):
     ck.validate_header(best, 'best', mode)
     src = best['source_identity']
     check_source(src, info, task)
+    check_selection(best['selection_identity'], info, task)
     step = best['best']['iter']
     require(step <= src['runner']['max_iters'] and
             (step == src['runner']['max_iters'] or step % src['evaluation']['interval'] == 0),
@@ -173,7 +204,8 @@ def check_best(best, info, task, record=None):
     else:
         require(not set(ck.EMA_FIELDS).intersection(best) and 'teacher_state_dict' not in best, 'Unexpected EMA fields')
     if record:
-        require(src == record['source_identity'] and best['best'] == record['best']
+        require(best['selection_identity'] == record['selection_identity'] and src == record['source_identity']
+                and best['best'] == record['best']
                 and best['initialization'] == record['initialization']
                 and best.get('adaptation_identity') == record['adaptation_identity'], 'Best differs from locked evidence')
 
@@ -207,7 +239,7 @@ def check_ema_best(name, run):
            f"reason={d.get('best_ema_reason')}. Check original events and parent chain with diagnose. "
            "Do not substitute another checkpoint.")
     proof = run.get('best_evidence') or {}
-    val = proof.get('source_val') or {}
+    val = proof.get('target_val') or {}
     step, last = ref.get('iter'), d.get('iter')
     n, total = val.get('target_updates'), proof.get('final_target_updates')
     weight = run['adaptation_identity']['recipe']['lambda_target']
@@ -228,8 +260,8 @@ def check_ema_best(name, run):
             and 0 < n <= step <= last and 0 <= total-n <= last-step
             and type(weight) in (int, float) and weight > 0
             and type(val.get('lambda_target')) in (int, float) and val['lambda_target'] == weight
-            and val.get('event') == 'source_val' and val.get('best') == ref
-            and val.get(ck.METRIC) == ref['score'] == d.get('source_best_mIoU')
+            and val.get('event') == 'target_val' and val.get('best') == ref
+            and val.get(ck.METRIC) == ref['score'] == d.get('target_val_best_mIoU')
             and val.get('run_id') == ref['run_id'] == d.get('best_run_id')
             and val['iter'] == step == d['best_iter'] and n == d['best_target_updates']
             and total == d['target_updates'] and d.get('effective_ema') is True
@@ -254,9 +286,11 @@ def check_matrix(manifest):
             for seed in seeds:
                 for mode in MODES:
                     tid = t['task_id']
-                    origin = tid if mode == 'ema' or matrix['all_directions'] else REUSE.get(tid, tid)
-                    expected[key(tid, mode, seed)] = key(origin, mode, seed)
-    require(matrix['evaluations'] == expected and set(runs) == set(matrix['training']) == set(expected.values())
+                    expected[key(tid, mode, seed)] = key(tid, mode, seed)
+    require(manifest.get('version') == 3 and manifest['rules']['selection'] == SELECTION
+            and manifest['rules']['split'] == 'target_test' and matrix['all_directions']
+            and len({r['final_run_id'] for r in runs.values()}) == len(expected)
+            and matrix['evaluations'] == expected and set(runs) == set(matrix['training']) == set(expected.values())
             and matrix['train_count'] == len(runs) and matrix['evaluation_count'] == len(expected)
             and matrix['pairs']*2 == len(expected),
             'Missing, duplicate or substituted tasks')
@@ -267,6 +301,7 @@ def check_matrix(manifest):
                 and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid reuse')
         if mode == 'source_only':
             paired = f'{tid}/ema/{seed}'
+            same(origin, paired, r['selection_identity'], runs[paired]['selection_identity'], 'selection_identity')
             same(origin, paired, r['source_identity'], runs[paired]['source_identity'], 'source_identity')
             for field in ('logging', 'checkpoint'):
                 same(origin, paired, matrix['training'][origin]['settings'][field],
@@ -286,10 +321,26 @@ def validate_registration(data):
         task = tasks[run['train_task_id']]
         info = plan(task, run['mode'], run['seed'])
         check_source(run['source_identity'], info, task)
+        identity = run['selection_identity']
+        check_selection(identity, info, task)
+        require(cfg['selection'] == SELECTION and cfg['name_dataset'] == info['name_dataset']
+                and all(cfg['target'][k] == info['target'][k] for k in ('view', 'domain', 'channel_order', 'active'))
+                and run['run_dir'] == str(Path(job['run_dir']).resolve()), f'{name}: wrong registration direction')
         if run['mode'] == 'ema':
             check_adaptation(run['adaptation_identity'], info, task)
         ref = run['best']
-        require(ref == ck.best_record(ref['iter'], ref['score'], ref['run_id'])
+        proof = run['best_evidence']
+        val = proof['target_val']
+        owner = next((s for s in run['chain'] if s['run_id'] == ref['run_id']), None)
+        require(owner and all(val[k] == v for k, v in ck.selection_fields(identity).items())
+                and val['run_id'] == ref['run_id'] == run['diagnostic']['best_run_id']
+                and val['iter'] == ref['iter'] and val['best'] == ref and val[ck.METRIC] == ref['score']
+                and val['val_tiles'] == identity['tiles'] and val['val_samples'] == identity['patches']
+                and val['val_tile_valid_pixels'] > 0 and ref['selection_sha256'] == identity['sha256']
+                and proof['student_sha256'] == run['sha256'] and ck.valid_digest(run['sha256'])
+                and proof['events_sha256'] == owner['evidence'][owner['events_path']]
+                and ck.valid_digest(proof['events_sha256']), f'{name}: invalid Target Val best evidence')
+        require(ref == ck.best_record(ref['iter'], ref['score'], ref['run_id'], ref['selection_sha256'])
                 and type(ref['iter']) is int and 0 < ref['iter'] <= cfg['runner']['max_iters']
                 and (ref['iter'] == cfg['runner']['max_iters'] or ref['iter'] % cfg['evaluation']['interval'] == 0)
                 and cfg['config'] == task['config']
@@ -300,7 +351,7 @@ def validate_registration(data):
                 and run['chain'][-1]['run_id'] == run['final_run_id']
                 and run['best']['run_id'] in {s['run_id'] for s in run['chain']}
                 and run['diagnostic']['iter'] == cfg['runner']['max_iters'] > 4
-                and run['diagnostic']['source_best_mIoU'] == run['best']['score']
+                and run['diagnostic']['target_val_best_mIoU'] == run['best']['score']
                 and run['diagnostic']['best_iter'] == run['best']['iter']
                 and (cfg['mode'] != 'ema' or run['adaptation_identity']['recipe'] == cfg['ema']),
                 f'{name}: inconsistent registration')
@@ -310,7 +361,7 @@ def validate_registration(data):
 def load_lock(path):
     path = Path(path)
     data = read(path)
-    require(data.get('version') == 2, 'Old or unknown lock. Re-lock original runs in a new --protocol-dir with --revision-note.')
+    require(data.get('version') == 3, 'Expected a Target Val v3 lock. Keep legacy locks with their original code.')
     identity = data.pop('protocol_id')
     require(path.name == 'protocol.lock.json' and data['status'] == 'locked'
             and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},

@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import PurePosixPath, PureWindowsPath
 
-from uda.config import PROJECT, _fields, _read, load_config, plan, require
+from uda.config import PROJECT, SELECTION, _fields, _read, load_config, plan, require
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
@@ -38,7 +38,7 @@ class _MethodOption(argparse.Action):
 
 
 def parser():
-    cli = argparse.ArgumentParser(description='Train one Source Only or EMA student.', allow_abbrev=False)
+    cli = argparse.ArgumentParser(description='Train one student and select by independent Target Val global tile mIoU.', allow_abbrev=False)
     cli.add_argument('config')
     cli.add_argument('--mode', choices=('source_only', 'ema'), default='source_only', action=_MethodOption)
     cli.add_argument('--run-purpose', choices=('train', 'smoke', 'probe'), action=_MethodOption)
@@ -69,8 +69,8 @@ def _validate(cfg):
     require(all(type(b) is bool for b in (cfg['deterministic'], cfg['cudnn_benchmark'], data['pin_memory']))
             and not (cfg['deterministic'] and cfg['cudnn_benchmark']), 'Invalid runtime flags')
     require(data['drop_last'] is False and data['val_batch_size'] == 1 and ev['tile_fusion'] is True
-            and ev['inference_mode'] == 'whole' and ev['save_best'] == 'val_tile_mIoU',
-            'Requires tail batches and whole source tile mIoU')
+            and ev['inference_mode'] == 'whole' and ev['save_best'] == 'val_tile_mIoU' and cfg['selection'] == SELECTION,
+            'Requires tail batches and whole Target Val tile mIoU')
     for field in ('crop_size', 'stride'):
         require(isinstance(ev[field], list) and len(ev[field]) == 2 and
                 all(type(n) is int and n > 0 for n in ev[field]), f'Invalid evaluation.{field}')
@@ -117,7 +117,7 @@ def _method(args, cfg):
 
 def resolve(args):
     task = load_config(args.config)
-    cfg = _read(RECIPE, 'seed device precision deterministic cudnn_benchmark ' + ' '.join(SECTIONS))
+    cfg = _read(RECIPE, 'seed device precision deterministic cudnn_benchmark selection ' + ' '.join(SECTIONS))
     for key in ('seed', 'precision'):
         if getattr(args, key) is not None:
             cfg[key] = getattr(args, key)
@@ -148,18 +148,6 @@ def resolve(args):
     cfg.update(work_dir=work.as_posix(), resume_from=resume.as_posix() if resume else None,
                hiera_checkpoint=None if resume else weights.as_posix(), model=model,
                stop_after_iters=args.stop_after_iters, trace_batches=args.trace_batches,
-               schedule=RECIPE.relative_to(PROJECT).as_posix(), selection='source_val/global_tile_mIoU/strict_max')
+               schedule=RECIPE.relative_to(PROJECT).as_posix())
     cfg['lr_scheduler']['T_max'] = budget
     return task, cfg
-
-
-def check_shared_source(first, second, *overrides):
-    """The group shortcut is valid only for identical static source plans."""
-    plans = []
-    for file in (first, second):
-        task, cfg = resolve(parser().parse_args([file, *overrides]))
-        require(cfg['mode'] == 'source_only', 'EMA directions cannot share source runs')
-        for key in ('task_id', 'name', 'name_dataset', 'config', 'target', 'work_dir'):
-            del cfg[key]
-        plans.append((cfg, task['normalization']))
-    require(plans[0] == plans[1], 'Source plans differ. Use --all-directions instead of skipping a direction.')

@@ -1,4 +1,4 @@
-"""Resumable independent Train streams and ordered, native source validation."""
+"""Resumable independent Train streams and supervised view resolution."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -46,13 +46,13 @@ def labeled_config(task, info, role):
         cfg.setdefault('domain', 'vaihingen')
         cfg.setdefault('view', 'irrg')
     require((cfg['dataset_name'], cfg['domain'], cfg['view']) == (spec['dataset'], domain, view)
-            and (cfg['img_dir'], cfg['channel_order']) == VIEWS[view], f'{path}: source domain/view mismatch')
+            and (cfg['img_dir'], cfg['channel_order']) == VIEWS[view], f'{path}: labeled domain/view mismatch')
     loader = cfg['loader']
     require(cfg['ann_dir'] == 'ann_dir' and cfg['metadata_dir'] == 'metadata'
             and cfg['split_manifest'] == 'metadata/split_manifest.json'
-            and loader['patch_metadata'] == 'patch_metadata.csv', f'{path}: unexpected source paths')
+            and loader['patch_metadata'] == 'patch_metadata.csv', f'{path}: unexpected labeled paths')
     require(cfg['classes'] == info['classes'] and cfg['num_classes'] == 5 and cfg['ignore_index'] == 255
-            and loader['normalization'] == task['normalization'], f'{path}: incompatible source semantics')
+            and loader['normalization'] == task['normalization'], f'{path}: incompatible labeled semantics')
     if task['group'] == 'isprs':
         require(loader['label_remap'] == {'5': 255} and cfg['source_labels']['classes'] == cfg['classes'] + ['clutter'],
                 f'{path}: incompatible ISPRS labels')
@@ -63,7 +63,7 @@ def labeled_config(task, info, role):
                 and cfg['source_labels']['classes'] == (['void'] if raw else []) + cfg['classes'],
                 f'{path}: incompatible NGMSeg labels')
     require(loader['val']['spatial_mode'] == 'native' and loader['train']['spatial_mode'] ==
-            ('native' if task['group'] == 'ngmseg' else 'random_crop'), f'{path}: invalid source geometry')
+            ('native' if task['group'] == 'ngmseg' else 'random_crop'), f'{path}: invalid labeled geometry')
     check_hiera_size(cfg['clip_size'][::-1])
     check_hiera_size(loader['train'].get('crop_size', cfg['clip_size'][::-1]))
     cfg['data_root'] = str(root)
@@ -73,9 +73,9 @@ def labeled_config(task, info, role):
 def _source(task, info):
     cfg = labeled_config(task, info, 'source')
     root = Path(cfg['data_root'])
-    train, val = [build_dataset(cfg, split=s, data_root=root, with_labels=True) for s in ('train', 'val')]
-    require(train.patch_metadata and val.patch_metadata, 'Source Train and Val require tile metadata')
-    return cfg, train, val
+    train = build_dataset(cfg, split='train', data_root=root, with_labels=True)
+    require(train.patch_metadata, 'Source Train requires tile metadata')
+    return cfg, train
 
 
 class _SourceSamples(Dataset):
@@ -126,18 +126,15 @@ class TrainStream:
         require(type(num_workers) is int and num_workers >= 0, 'Invalid num_workers')
         options = dict(num_workers=num_workers, pin_memory=pin_memory, worker_init_fn=_seed_worker)
         seed = info['seed']
-        self.source_config, self.source_train, self.source_val = _source(task, info)
-        train, val = self.source_train, self.source_val
-        ordered = sorted(range(len(val)), key=lambda i: (val.patch_metadata[val.stems[i]]['tile_id'], val.stems[i]))
-        self.source_val_loader = DataLoader(val, batch_size=1, sampler=ordered,
-                                            generator=torch.Generator().manual_seed(_seed(seed, 'val')), **options)
+        self.source_config, self.source_train = _source(task, info)
+        train = self.source_train
         self._streams = {'source': _Batches(_SourceSamples(train), 'source', source_batch_size, seed, options)}
         cfg = self.source_config
         policy = {key: cfg[key] for key in ('domain', 'view', 'channel_order', 'classes', 'source_labels',
                                             'ignore_index', 'image_suffix', 'label_suffix', 'clip_size',
                                             'reduce_zero_label', 'loader')}
         self.source_identity = dict(policy=deepcopy(policy), seed=seed, batch_size=source_batch_size,
-                                    workers=num_workers, spatial_sha256=_digest([train.patch_metadata, val.patch_metadata]))
+                                    workers=num_workers, spatial_sha256=_digest(train.patch_metadata))
         self._identity = dict(version=1, mode=info['mode'], task_id=info['task_id'], direction=info['name_dataset'],
                               source=self.source_identity)
         if info['mode'] == 'ema':

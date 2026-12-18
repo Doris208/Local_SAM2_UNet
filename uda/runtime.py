@@ -160,6 +160,11 @@ def evaluate_tiles(model, loader, criterion, device, cfg, *, on_patch=None, on_t
 
 
 def validate(model, loader, criterion, device, cfg, vis_dir, colors):
+    spec, data = cfg['target_val'], loader.dataset
+    require(spec['eval_split'] == 'target_val' and data.split == spec['split'] == 'val'
+            and data.data_root == Path(spec['root']).resolve()
+            and data.channel_order == tuple(spec['channel_order']) and data.classes == tuple(cfg['classes']),
+            f"{cfg['task_id']}: expected Target Val {spec['domain']}/{spec['view']} at {spec['root']}")
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     start = perf_counter()
@@ -170,6 +175,8 @@ def validate(model, loader, criterion, device, cfg, vis_dir, colors):
 
     val_losses, valid_pixels, metrics, tile_count = evaluate_tiles(model, loader, criterion, device, cfg, on_patch=visualize)
     torch.cuda.synchronize(device)
+    require(metrics['valid_pixels'] > 0 and all(metrics[k] is not None and 0 <= metrics[k] <= 1 for k in METRICS),
+            f"{cfg['task_id']}: invalid Target Val global metrics at {spec['root']}")
     val_memory = {f'val_{key}': value for key, value in cuda_memory(device).items()}
     return ({**{f'val_patch_{k}': v for k, v in val_losses.items()},
              **{f'val_tile_{k}': metrics[k] for k in METRICS}, 'val_samples': len(loader.dataset),
