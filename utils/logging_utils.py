@@ -29,14 +29,6 @@ def claim_output_dirs(*paths):
             raise FileExistsError(f'Output directory is not empty: {path}. Choose a new path.')
 
 
-class _RunFileFormatter(logging.Formatter):
-    def formatMessage(self, record):
-        message = super().formatMessage(record)
-        if hasattr(record, 'global_iter'):
-            return f'{message}, global_iter: {record.global_iter}'
-        return message
-
-
 @contextmanager
 def run_logger(path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,7 +40,7 @@ def run_logger(path):
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(logging.Formatter(fmt, datefmt))
     file_handler = logging.FileHandler(path, mode='x', encoding='utf-8')
-    file_handler.setFormatter(_RunFileFormatter(fmt, datefmt))
+    file_handler.setFormatter(logging.Formatter(fmt, datefmt))
     handlers = (console_handler, file_handler)
     for handler in handlers:
         logger.addHandler(handler)
@@ -62,10 +54,6 @@ def run_logger(path):
 
 def format_log_value(value):
     return 'N/A' if value is None else f'{value:.4f}'
-
-
-def format_log_values(record, fields, prefix=''):
-    return ', '.join(f'{key}: {format_log_value(record[prefix + key])}' for key in fields)
 
 
 @contextmanager
@@ -107,10 +95,3 @@ def environment_info(torch, device):
 
 def peak_memory_mib(torch, device):
     return torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-
-
-def log_configuration(logger, title, *sections):
-    logger.info('=== %s ===', title)
-    for section in sections:
-        for key, value in section.items():
-            logger.info('  %s = %s', key, value)

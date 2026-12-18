@@ -20,9 +20,7 @@
 `_base_` 只引用同组的 [uda_isprs.py](../configs/_base_/datasets/uda_isprs.py) 或 [uda_goji.py](../configs/_base_/datasets/uda_goji.py)。支持一层 Python 字面量赋值，禁止执行自定义代码。相对配置路径按工程根定位，基文件相对方向文件解析。单项检查只解析指定方向。分组计划见[跨域训练](uda_training.md)。
 
 ```bash
-python tools/inspect_uda.py --list
-python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
-# 远端需要检查真实取批时，把 --plan 换为 --batches 2 --num-workers 0 --device cuda
+python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py --mode ema --plan
 ```
 
 ## 访问范围
@@ -38,8 +36,8 @@ python tools/inspect_uda.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_une
 
 - IRRG 为 NIR、Red、Green，目录为 `img_dir`。RGB 为 Red、Green、Blue，目录为 `rgb_dir`。保持原始存储顺序。Vaihingen 仅 IRRG。
 - ISPRS 五类依次为 impervious_surface、building、low_vegetation、tree、car。NGMSeg 五类依次为 goji、vegetation、building、water、road。各组独立，源监督 ID 为 0–4 或 255。源标签映射和尺寸来自选定配置。NGMSeg 使用成品确认的 raw 或 reduced 编码。
-- 源端只构建 Train 和 Val。读取所选影像目录与 `ann_dir` 下的 train、val，使用 `metadata/patch_metadata.csv` 和 `metadata/split_manifest.json`。沿用 02H 监督变换。源 Val 原生大小，按 Tile 和 stem 排序，batch 为 1。
-- `source_only` 只保留目标名称和静态路径信息，不访问目标目录。`ema` 的目标只读上表中的清单来源及选中 Train 影像。不会访问标签、统计、监督配置、其他视图、指数、Val、Test 或原始资料。目标缺清单就报错。旧监督 Dataset 的 Train 标签要求保留。
+- 源端只构建 Train 和 Val。读取所选影像目录与 `ann_dir` 下的 train、val，使用 `metadata/patch_metadata.csv` 和 `metadata/split_manifest.json`。源 Val 原生大小，按 Tile 和 stem 排序，batch 为 1。
+- `source_only` 只保留目标名称和静态路径信息，不访问目标目录。`ema` 的目标只读上表中的清单来源及选中 Train 影像。不会访问标签、统计、监督配置、其他视图、指数、Val、Test 或原始资料。目标缺清单就报错。源域 Train 仍须提供标签。
 - 每次目标取样解码一次。ISPRS 共享均匀随机 512×512 裁剪，NGMSeg 使用清单原生尺寸。尺寸须满足 Hiera 的 `ceil(H/4)` 和 `ceil(W/4)` 均可被 8 整除。裁剪超过影像范围时只在右下填充，归一化后的填充值为零。真实像元包括黑色均有效，只有填充区为 False。
 - `weak` 保持几何结果，`strong` 在归一化前以 0.25 概率对三通道共用一个对比度和亮度。两者幅度均为 0.1。未触发时 strong 复制 weak。两路各除以 255，再以均值 [0.485, 0.456, 0.406] 和标准差 [0.229, 0.224, 0.225] 归一化一次。EMA 教师使用 weak，学生使用 strong。几何掩膜与教师置信度共同筛选像元，类别 0 有效。
 
@@ -122,7 +120,7 @@ Vaihingen 从 `patch_metadata.csv` 读取文件名、tile ID、尺寸及坐标�
 
 ## Potsdam
 
-从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。共用 R、G 波段分别统计逐像元绝对误差均值、最大值和变化数。任一均值超过 5 个灰度级即暂停检查。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 Vaihingen 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗。按既定协议在分配后整幅排除 6_7、4_12，RGB、IRRG 和 GT 同步排除，其他图幅不重新分配。实际计数以已发布清单为准。监督 Train 保留 02H 的 512 裁剪，Val/Test 为 Whole 原窗。
+从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。共用 R、G 波段分别统计逐像元绝对误差均值、最大值和变化数。任一均值超过 5 个灰度级即暂停检查。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 Vaihingen 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗。按既定协议在分配后整幅排除 6_7、4_12，RGB、IRRG 和 GT 同步排除，其他图幅不重新分配。实际计数以已发布清单为准。源域 Train 使用 512×512 裁剪，Val/Test 为 Whole 原窗。
 
 两城市按完整 GT 处理。Potsdam 的 COMPLETE 源自用户确认，程序单独记录真实文件名、成员、黑色像元、颜色直方图和回读结果。白、蓝、青、绿、黄、红、黑依次是 0–5、255。红色 Clutter 保存在物理 GT，只在读取时把 5 映射到 255。五个有效类别为不透水面、建筑、低矮植被、树、汽车。不做形态学处理或重采样。边界筛查统计每个窗口中宽 1–12 像元、两端为不同类别的水平黑色间隙，达到 100 处列出窗口供复核。该提示不能鉴定 GT 版本。预览并排保存 RGB 影像与原窗 GT，保留黑色不变。
 

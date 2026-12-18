@@ -105,7 +105,7 @@ def run_updates(cfg, stream, p, session):
 
 def source_loss(model, source, valid, criterion, device, cfg):
     """Return a differentiable scalar and detached monitoring values from one forward."""
-    from train import autocast
+    from uda.runtime import autocast
 
     transfer = dict(device=device, non_blocking=cfg['data']['pin_memory'])
     image = source['image'].to(**transfer)
@@ -142,11 +142,10 @@ def optimize(loss, optimizer, scaler):
 class Session:
     def __init__(self, cfg, stream, device, work, state, logger, events):
         import torch
-        import train as baseline
+        from uda import runtime as baseline
         from utils.losses import DeepSupervisionCE, PixelLossTotals
         from utils.metrics import MulticlassConfusion
 
-        require(Path(baseline.__file__).resolve() == PROJECT / 'train.py', 'Incorrect 02H train module')
         self.torch, self.baseline = torch, baseline
         self.cfg, self.stream, self.device = cfg, stream, device
         self.work, self.state, self.logger, self.events = work, state, logger, events
@@ -384,7 +383,7 @@ class Session:
             ema.backward(supervised, self.scaler)
             del supervised
             if self.audit and self.first_prediction:
-                from uda.smoke import state_digest
+                from uda.runtime import state_digest
                 self.event('teacher_before_prediction', digest=state_digest(self.teacher.state_dict()))
                 self.first_prediction = False
             stats, evidence = ema.target_step(self.model, self.teacher, target, self.cfg, self.device,
@@ -416,7 +415,7 @@ class Session:
             require(self.scheduler.last_epoch == self.p['ema_updates'] == self.p['iter'], 'EMA scheduling mismatch')
         self.updates += 1
         if getattr(self, 'audit_model', False):
-            from uda.smoke import check_gradients
+            from uda.runtime import check_gradients
             if self.cfg['mode'] == 'ema':
                 ema.check_teacher(self.teacher)
             self.event('model_check', gradients=check_gradients(self.model))

@@ -139,7 +139,7 @@ def student_from_best(best, device):
 
 def audit_heads(model, image, precision):
     import torch
-    from train import autocast
+    from uda.runtime import autocast
 
     with torch.inference_mode(), autocast(precision):
         original = model(image)
@@ -160,12 +160,11 @@ def validate_replay(replay, tiles, m):
 
 def _evaluate(args, task, info, output, evidence_tuple, event):
     import torch
-    import train
+    from uda import runtime
     from uda.exports import TileWriter
     from utils.losses import DeepSupervisionCE
 
     path, sha, best, protocol, record, replay = evidence_tuple
-    require(Path(train.__file__).resolve() == PROJECT/'train.py', 'Wrong training module')
     start = perf_counter()
     require(torch.cuda.is_available(), 'CUDA required for actual evaluation')
     device = torch.device('cuda', torch.cuda.current_device())
@@ -184,7 +183,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
         require(all(ds_cfg[k] == v for k, v in src['protocol'].items()) and len(ds) == src['val_samples'],
                 'Source Val protocol changed')
     files_sha = fingerprint(ds, ds_cfg)
-    loader = train.prepare_tile_loader(cfg, ds, torch.Generator().manual_seed(args.seed))
+    loader = runtime.prepare_tile_loader(cfg, ds, torch.Generator().manual_seed(args.seed))
     criterion = DeepSupervisionCE(ds.num_classes, ds.ignore_index, src['loss']['head_weights'])
     env = environment_info(torch, device)
     write_json(output/'configs/environment.json', env)
@@ -203,7 +202,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
         timing['forward_s'] += forward
         timing['data_wait_s'] += wait
     torch.cuda.reset_peak_memory_stats(device)
-    losses, pixels, counts, tiles = train.evaluate_tiles(model, loader, criterion, device, cfg, on_input=writer.on_input,
+    losses, pixels, counts, tiles = runtime.evaluate_tiles(model, loader, criterion, device, cfg, on_input=writer.on_input,
                                                         on_fused=writer.on_fused, on_progress=progress)
     m, data = writer.finish(counts)
     if replay:
@@ -213,7 +212,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
         event('source_audit', **audit)
     torch.cuda.synchronize(device)
     timing.update(end_to_end_s=perf_counter()-start, includes_export=True, warmup='source audit only' if args.audit_source else 'none',
-                  gpu=env['gpu_name'], precision=cfg['precision'], patch_wh=ds_cfg['clip_size'], **train.cuda_memory(device))
+                  gpu=env['gpu_name'], precision=cfg['precision'], patch_wh=ds_cfg['clip_size'], **runtime.cuda_memory(device))
     result = dict(mode=args.mode, split=args.split, seed=args.seed, group=info['group'], direction=info['name_dataset'],
                   train_task_id=record['train_task_id'] if record else (
                       info['task_id'] if replay or args.mode == 'ema' else None), eval_task_id=info['task_id'],

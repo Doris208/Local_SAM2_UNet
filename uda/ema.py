@@ -100,7 +100,7 @@ def select_pixels(confidence, classes, valid, threshold, *, mask_hook=None):
 
 def predict(teacher, weak, valid, threshold, precision, *, mask_hook=None, feature_hook=None):
     import torch
-    from train import autocast
+    from uda.runtime import autocast
 
     check_teacher(teacher)
     shape = (weak.shape[0], 5, *weak.shape[2:])
@@ -126,7 +126,7 @@ def predict(teacher, weak, valid, threshold, precision, *, mask_hook=None, featu
 
 def target_loss(student, strong, pseudo, count, precision):
     import torch.nn.functional as F
-    from train import autocast
+    from uda.runtime import autocast
 
     with autocast(precision):
         logits = student(strong)[0]

@@ -316,7 +316,8 @@ def load_lock(path):
             and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},
             f'Not a valid locked protocol: {path}')
     require(validate_registration(data) == data.get('not_verified'), 'Training comparison status changed')
-    require(data['code_sha256'] and all(ck.file_digest(child(PROJECT, k)) == v
-            for k, v in data['code_sha256'].items()), 'Locked code/config changed. Use the matching project version.')
+    locked_files = ((child(PROJECT, k), v) for k, v in data['code_sha256'].items())
+    require(data['code_sha256'] and all(p.is_file() and ck.file_digest(p) == v for p, v in locked_files),
+            'Locked code/config changed. Use the matching project version.')
     data['protocol_id'] = identity
     return data

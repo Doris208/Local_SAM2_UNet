@@ -81,7 +81,8 @@ def apply_map(matrix, mapping):
 
 
 def hashes():
-    paths = ['SAM2UNet.py', 'train.py', 'test.py', 'tools/train.py', 'tools/test.py', 'tools/run_uda_baselines.py',
+    paths = ['SAM2UNet.py', 'tools/train.py', 'tools/test.py', 'tools/run_uda_baselines.py',
+             'tools/prepare_vaihingen.py', 'utils/logging_utils.py',
              'datasets/rs_dataset.py', 'datasets/rs_views.py', 'datasets/transforms.py', 'datasets/uda_dataset.py',
              'utils/metrics.py', 'utils/inference.py', 'utils/losses.py', 'utils/checkpoint.py', 'utils/confusion_plot.py',
              'configs/models/sam2_unet_hiera_large.json', 'configs/_base_/uda/ema.py',

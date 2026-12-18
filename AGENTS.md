@@ -9,7 +9,7 @@
 
 ## 模型基础与工程复用
 
-- 以原版 SAM2-UNet 和原生 PyTorch 为模型与训练基础。保留 02H 全监督入口，主线为无人工提示的遥感五类跨域语义分割，优先保留 Hiera 主干、Adapter、RFB、Decoder、三分支深监督以及已有权重加载和 Checkpoint 接口，仅按当前任务的需要适配。[原版 SAM2-UNet](https://github.com/WZH0120/SAM2-UNet)
+- 以原版 SAM2-UNet 和原生 PyTorch 为模型与训练基础。训练与独立评价统一使用 `tools/train.py` 和 `tools/test.py`，主线为无人工提示的遥感五类跨域语义分割，优先保留 Hiera 主干、Adapter、RFB、Decoder、三分支深监督以及已有权重加载和 Checkpoint 接口，仅按当前任务的需要适配。[原版 SAM2-UNet](https://github.com/WZH0120/SAM2-UNet)
 - 遥感数据接口与实验管理优先参考 PSSAL-DA。先核查 `mmseg/datasets/`、`mmseg/datasets/pipelines/`、`configs/`、`tools/` 和 `scripts/` 中的实际实现与依赖，优先复用成熟的类别映射、预处理、指标、日志、配置、Checkpoint 管理和可视化，保持实验结果组织方式一致。[Doris208/PSSAL-DA](https://github.com/Doris208/PSSAL-DA)
 - 通用实现可直接复用并保留来源与许可证说明。对依赖 MMSegmentation/MMCV 的实现只提取所需逻辑，适配现有接口。保留当前 Source Only 和 EMA Teacher–Student 统一训练入口，禁止整体迁移框架或擅自增加算法分支。主要参考仓库缺少合适实现时，再定向查阅 MMSegmentation、RS2-SAM2 或 PointSAM。
 

@@ -1,6 +1,6 @@
 # Source Only 与 EMA 跨域训练
 
-[数据与方向](rs_domain_protocol.md) · [02H 监督入口](supervised_training.md) · [模型接入边界](#扩展接口)
+[数据与方向](rs_domain_protocol.md) · [模型接入边界](#扩展接口)
 
 ```bash
 conda activate doris
@@ -13,22 +13,6 @@ python tools/test.py "$C3" --mode source_only --split target_test --plan
 ```
 
 计划只解析配置，不访问数据、学生或清单。实际运行需现有 PyTorch、NumPy、Pillow、Matplotlib 和支持 BF16 的 GPU。数据与预训练权重分别在 `/root/shared-nvme/datasets`、`/root/shared-nvme/weights/sam2_hiera_large.pt`。
-
-## 远端短跑
-
-```bash
-S="$ROOT/smoke/$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$ROOT/smoke"
-mkdir "$S"
-SMOKE_DIR="$S/source" bash scripts/train_source_only_smoke.sh "$A1"
-SMOKE_DIR="$S/ema" bash scripts/train_ema_smoke.sh "$A1"
-SMOKE_DIR="$S/c3" bash scripts/train_ema_smoke.sh "$C3"
-SMOKE_DIR="$S/probe" bash scripts/train_ema_smoke.sh "$A1" --probe-target
-cat "$S/ema/part2/val_history.csv"
-bash scripts/test_uda_smoke.sh "$A1" "$S/ema/part2" --mode ema
-```
-
-未指定 SMOKE_DIR 时脚本创建独立临时命名目录并打印路径。每次短跑对照连续 4 步、暂停 2 步和恢复到 4 步，边界使用 part1/latest.pth。核对批次、调度、随机状态、父段最佳及 CSV，损失绝对容差 1e-4、源 mIoU 1e-5、EMA 学生和教师末状态浮点容差 1e-5，整数精确匹配。仅短预算且打开 trace 时检查首个成功步的 Hiera、Adapter、三头、RFB 和解码器梯度，不增加训练前向。教师保持 eval、无梯度且与学生独立。短跑记录主头目标梯度，0.968 下无接收须核对跳过行为。单步 probe 置阈值 0，仅验证目标反传，禁止登记。回放脚本额外比较三头和切片导出，普通回放无需该审计。
 
 ## 单方向与续训
 

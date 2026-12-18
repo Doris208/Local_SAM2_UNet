@@ -137,14 +137,13 @@ class TileWriter:
         if self.audit:
             verify_masks(root, tile, prediction, self.colors, 'tile_prediction_index', 'tile_prediction')
         if self.patches:
-            import test as supervised
-            from uda.config import PROJECT
-            require(Path(supervised.__file__).resolve() == PROJECT/'test.py', 'Wrong supervised export module')
-            supervised.export_patches(prediction, patches, self.colors, root)
-            if self.audit:
-                for stem, (x1, y1, x2, y2) in patches:
-                    verify_masks(root, stem, prediction[y1:y2, x1:x2], self.colors,
-                                 'target_prediction_index', 'target_prediction')
+            for stem, (x1, y1, x2, y2) in patches:
+                index = prediction[y1:y2, x1:x2]
+                rgb = colorize_labels(index, self.colors, stem)
+                save_image(root / 'target_prediction_index' / f'{stem}.tif', Image.fromarray(index))
+                save_image(root / 'target_prediction' / f'{stem}.png', Image.fromarray(rgb))
+                if self.audit:
+                    verify_masks(root, stem, index, self.colors, 'target_prediction_index', 'target_prediction')
         self.event('tile', tile_id=tile, patches=len(patches), valid_pixels=values['valid_pixels'], mIoU=values['mIoU'])
 
     def finish(self, global_metrics):
