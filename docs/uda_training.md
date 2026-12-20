@@ -13,7 +13,7 @@ python tools/run_uda_baselines.py plan --group comparison
 python tools/run_uda_baselines.py verify-source --group comparison
 ```
 
-[历史清单](../configs/source_only_comparison.json)固定 seed 2026 的方向、运行、日志、最佳步、原精度 Target Val mIoU 与摘要，仅供核对。先查 `$ROOT/uda/target_val/work_dirs/<方向>/<方向>_sam2_unet_source_only`，再查 `$ROOT/work_dirs/<方向>_sam2_unet_source_only`。两处都有时必须指定。允许移动目录。使用 `--run-map FILE.json`，例如 `{"A1/source_only/seed_2026":"/mnt/experiments/A1"}`。续训用同格式的 `A1/uda/seed_2026` 指向子运行，诊断和锁定都传相同映射。
+[历史清单](../configs/source_only_comparison.json)固定 seed 2026 的方向、运行、日志、最佳步、原精度 Target Val mIoU 与摘要，仅供核对。先查 `$ROOT/work_dirs/<方向>/<方向>_sam2_unet_source_only`，再查 `$ROOT/work_dirs/<方向>_sam2_unet_source_only`。两处都有时必须指定。允许移动目录。使用 `--run-map FILE.json`，例如 `{"A1/source_only/seed_2026":"/mnt/experiments/A1"}`。续训用同格式的 `A1/uda/seed_2026` 指向子运行，诊断和锁定都传相同映射。
 
 只读核验逐项重放已提交验证事件，重算权重 SHA-256，按键名、形状与 dtype 严格加载学生。缺项写入新报告并返回失败。历史日志可单独查看，缺权重时不可锁定。核验无需新 UDA，也不读取目标训练影像。历史运行始终只读。
 
@@ -50,7 +50,7 @@ python tools/test.py "$A1" --mode uda --split target_val --run-dir "$S/A1_resume
 ### 单次运行历史导出
 
 ```bash
-SO="$ROOT/uda/target_val/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only"
+SO="$ROOT/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only"
 python -B tools/run_uda_baselines.py val-history --run-dir "$SO"
 python -B tools/run_uda_baselines.py val-history --run-dir "$SO" --out-dir "$ROOT/validation_exports/A1_source_only_seed_2026"
 ```
@@ -64,7 +64,7 @@ bash scripts/train_comparison_sam2_unet.sh
 python tools/run_uda_baselines.py diagnose --group comparison
 ```
 
-顺序为 A1、A3、A4、C1、C2、C3。可用 `--from 2 --to 4` 选择闭区间。ISPRS、Goji 脚本各运行三项。所有选中目录预检通过才会启动。已完成目录不能重复使用。输出根为 `$ROOT/work_dirs`，每项一层 `<方向>_sam2_unet_uda`。正式恢复使用原方向和配方，追加 `--resume-from 原目录/latest.pth --work-dir 新目录`。
+顺序为 A1、A3、A4、C1、C2、C3。可用 `--from 2 --to 4` 选择闭区间。ISPRS、Goji 脚本各运行三项。所有选中目录预检通过才会启动。已完成目录不能重复使用。每个方向在 `$ROOT/work_dirs/<方向>/` 下并排保留已有的 `<方向>_sam2_unet_source_only` 和新建的 `<方向>_sam2_unet_uda`。正式恢复使用原方向和配方，追加 `--resume-from 原目录/latest.pth --work-dir 新目录`。
 
 审计、诊断及锁定写入 `$ROOT/results/li_uda/comparison/seed_2026`。target_val_pairs.csv 列出每对来源、最佳步、分数、逐类 IoU 和百分点差。确认六对证据后分别执行以下独立操作。Test 不用于选权。
 

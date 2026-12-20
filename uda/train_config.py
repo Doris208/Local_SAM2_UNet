@@ -150,8 +150,9 @@ def resolve(args):
     if args.mode == 'uda':
         require(weights.as_posix() == default_weights and not (resume and args.hiera_checkpoint),
                 'UDA requires the configured Hiera pretraining or its own latest')
+        formal_root = _path(info['work_dir']).parent.parent
         require(cfg['run_purpose'] != 'smoke' or not (
-                work == _path(info['work_dir']).parent or _path(info['work_dir']).parent in work.parents),
+                work == formal_root or formal_root in work.parents),
                 'Smoke needs an isolated --work-dir')
     for path in (work, resume if resume else weights):
         require(mount != path and mount not in path.parents, 'Training artifacts cannot be inside the data mount')

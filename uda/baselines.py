@@ -67,10 +67,9 @@ def make_matrix(args, seeds):
                 paths[name] = str(result_dir(args.protocol_dir, cfg).as_posix())
                 job = dict(config=task['config'], settings=cfg, run_dir=cfg['work_dir'])
                 if mode == 'source_only':
-                    flat = Path(cfg['work_dir'])
-                    previous = flat.parent.parent/'uda'/'target_val'/'work_dirs'/task['name_dataset']/flat.name
-                    job.update(action='reuse', run_dir=previous.as_posix(),
-                               candidates=[previous.as_posix(), flat.as_posix()])
+                    primary = Path(cfg['work_dir'])
+                    flat = primary.parent.parent / primary.name
+                    job.update(action='reuse', candidates=[cfg['work_dir'], flat.as_posix()])
                 else:
                     job.update(action='train', command=cmd)
                 training[name] = job
