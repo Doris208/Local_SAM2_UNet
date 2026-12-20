@@ -206,6 +206,21 @@ class RemoteSensingDataset(Dataset):
     def __len__(self):
         return len(self.stems)
 
+    def mapped_label(self, key, shape):
+        """Decode once with the same validation for training and pre-augmentation SRCS."""
+        label_path = self.labels[key]
+        label = read_raster(label_path, 'L', shape)
+        if self.label_lookup is not None:
+            invalid = ((label >= len(self.source_labels['classes']))
+                       & (label != self.source_labels['ignore_index']))
+            if invalid.any():
+                raise ValueError(f'{label_path}: illegal source class IDs {np.unique(label[invalid]).tolist()}')
+            label = self.label_lookup[label]
+        invalid = (label >= self.num_classes) & (label != self.ignore_index)
+        if invalid.any():
+            raise ValueError(f'{label_path}: illegal class IDs {np.unique(label[invalid]).tolist()}')
+        return label
+
     def __getitem__(self, index):
         key = self.stems[index]
         image_path = self.images[key]
@@ -214,16 +229,7 @@ class RemoteSensingDataset(Dataset):
         label = None
         if self.labels is not None:
             label_path = self.labels[key]
-            label = read_raster(label_path, 'L', image.shape[:2])
-            if self.label_lookup is not None:
-                invalid = ((label >= len(self.source_labels['classes']))
-                           & (label != self.source_labels['ignore_index']))
-                if invalid.any():
-                    raise ValueError(f'{label_path}: illegal source class IDs {np.unique(label[invalid]).tolist()}')
-                label = self.label_lookup[label]
-            invalid = (label >= self.num_classes) & (label != self.ignore_index)
-            if invalid.any():
-                raise ValueError(f'{label_path}: illegal class IDs {np.unique(label[invalid]).tolist()}')
+            label = self.mapped_label(key, image.shape[:2])
 
         sample = self.transform(image, label, image_path)
         meta = sample['meta']

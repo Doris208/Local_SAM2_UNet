@@ -6,13 +6,12 @@ import random
 import re
 import stat
 
-import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from datasets.rs_dataset import read_raster
 from datasets.rs_views import VIEWS, train_images
-from datasets.transforms import SegmentationTransform, validate_size, validate_unit_interval
+from datasets.transforms import SegmentationTransform, validate_size
 from uda.config import require
 from utils.inference import check_hiera_size
 
@@ -84,17 +83,23 @@ def image_records(mount, spec, task_id):
 
 
 class TargetTrainDataset(Dataset):
-    def __init__(self, task, plan):
+    def __init__(self, task, plan, source_settings):
         self.spec = plan['target']
-        require(self.spec['active'], 'Target data require ema mode')
+        require(self.spec['active'], 'Target data require uda mode')
         self.mount = Path(plan['datasets_root'])
         self.root = Path(self.spec['root'])
         self.context = f"{task['task_id']}/{self.spec['domain']}/{self.spec['view']}"
         geometry = task['target_geometry']
         self.crop = (validate_size(geometry['crop_size'], 'target crop') if
                      geometry['spatial_mode'] == 'random_crop' else None)
-        self.photo = {k: validate_unit_interval(v, k) for k, v in task['target_photometric'].items()}
-        self.normalize = SegmentationTransform({'spatial_mode': 'native'}, task['normalization'], 'train', 255)
+        self.geometry = dict(task['target_geometry'])
+        if self.crop:
+            for key in ('scale_factors', 'horizontal_flip_prob', 'vertical_flip_prob', 'rotate90_prob'):
+                if key in source_settings:
+                    self.geometry[key] = source_settings[key]
+        self.photo = source_settings.get('photometric', {}) if self.crop else {}
+        settings = dict(self.geometry, photometric=self.photo)
+        self.transform = SegmentationTransform(settings, task['normalization'], 'train', 255)
         records = {}
         sample = 'index'
         native = None
@@ -133,31 +138,13 @@ class TargetTrainDataset(Dataset):
             raise ValueError(f"{self.context}/{row['sample_id']}: {error}") from error
 
     def views(self, image, row, rng):
-        h, w = image.shape[:2]
-        ch, cw = self.crop or (h, w)
-        x = rng.randrange(max(0, w-cw) + 1) if self.crop else 0
-        y = rng.randrange(max(0, h-ch) + 1) if self.crop else 0
-        pixels = image[y:y+ch, x:x+cw]
-        real_h, real_w = pixels.shape[:2]
-        valid = torch.zeros((ch, cw), dtype=torch.bool)
-        valid[:real_h, :real_w] = True
-        weak = self.normalize(pixels, None, row['sample_id'])['image']
-        prob = self.photo['prob']
-        applied = prob > 0 and rng.random() < prob
-        contrast, brightness = 1., 0.
-        if applied:
-            c, b = self.photo['contrast_limit'], self.photo['brightness_limit']
-            contrast, brightness = rng.uniform(1-c, 1+c), rng.uniform(-b, b)
-            adjusted = np.rint(np.clip(pixels.astype(np.float32)*contrast + 255*brightness, 0, 255))
-            strong = self.normalize(adjusted.astype(np.uint8), None, row['sample_id'])['image']
-        else:
-            strong = weak.clone()
-        if (real_h, real_w) != (ch, cw):
-            padding = (0, cw-real_w, 0, ch-real_h)
-            weak = torch.nn.functional.pad(weak, padding)
-            strong = torch.nn.functional.pad(strong, padding)
-        meta = {k: row[k] for k in ('dataset', 'domain', 'view', 'sample_id', 'tile_id')}
-        meta.update(source_window=torch.tensor(row['source_window']), crop_bbox=torch.tensor((x, y, x+cw, y+ch)),
-                    pad_bottom_right=torch.tensor((ch-real_h, cw-real_w)), photometric_applied=applied,
-                    contrast_factor=contrast, brightness_factor=brightness)
-        return dict(weak=weak, strong=strong, valid_mask=valid, meta=meta)
+        state = random.getstate()
+        try:
+            random.setstate(rng.getstate())
+            sample = self.transform.weak_view(image, row['sample_id'])
+        finally:
+            random.setstate(state)
+        meta = sample['meta']
+        meta.update({k: row[k] for k in ('dataset', 'domain', 'view', 'sample_id', 'tile_id')})
+        meta['source_window'] = torch.tensor(row['source_window'])
+        return sample

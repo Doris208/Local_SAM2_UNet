@@ -159,6 +159,7 @@ class TileWriter:
                         mapping=self.cfg['loader']['label_remap'], classes=classes, palette=self.cfg['palette'],
                         normalization=self.cfg['loader']['normalization'], ignore_index=255, valid_pixels=m['valid_pixels'])
         context = dict(direction=self.info['name_dataset'], mode=self.info['mode'], seed=self.info['seed'],
+                       inference_role='student', view=self.cfg['view'],
                        split=self.data.split, unit='fraction')
         table(root / 'per_class_metrics.csv', [dict(context, class_name=c, **v) for c, v in zip(classes, m['per_class'])])
         table(root / 'per_tile_metrics.csv', [dict(context, tile_id=t['tile_id'], height=t['height'], width=t['width'],

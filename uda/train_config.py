@@ -9,7 +9,7 @@ from uda.config import PROJECT, SELECTION, _fields, _read, load_config, plan, re
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
-EMA_RECIPE = PROJECT / 'configs/_base_/uda/ema.py'
+UDA_RECIPE = PROJECT / 'configs/_base_/uda/uda.py'
 MODEL = PROJECT / 'configs/models/sam2_unet_hiera_large.json'
 SECTIONS = {
     'runner': 'max_iters max_consecutive_skips',
@@ -40,11 +40,9 @@ class _MethodOption(argparse.Action):
 def parser():
     cli = argparse.ArgumentParser(description='Train one student and select by independent Target Val global tile mIoU.', allow_abbrev=False)
     cli.add_argument('config')
-    cli.add_argument('--mode', choices=('source_only', 'ema'), default='source_only', action=_MethodOption)
-    cli.add_argument('--run-purpose', choices=('train', 'smoke', 'probe'), action=_MethodOption)
+    cli.add_argument('--mode', choices=('source_only', 'uda'), default='source_only', action=_MethodOption)
+    cli.add_argument('--run-purpose', choices=('train', 'smoke'), action=_MethodOption)
     cli.add_argument('--target-batch-size', type=int, action=_MethodOption)
-    for option in ('--ema-alpha-max', '--pseudo-threshold', '--lambda-target'):
-        cli.add_argument(option, type=float, action=_MethodOption)
     cli.add_argument('--plan', action='store_true')
     cli.add_argument('--trace-batches', action='store_true')
     cli.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'))
@@ -91,28 +89,35 @@ def _path(value):
 
 
 def _method(args, cfg):
-    options = dict(alpha_max=args.ema_alpha_max, pseudo_threshold=args.pseudo_threshold,
-                   lambda_target=args.lambda_target, target_batch_size=args.target_batch_size)
     if args.mode == 'source_only':
-        require(args.run_purpose is None and all(v is None for v in options.values()),
-                'EMA options require --mode ema')
+        require(args.run_purpose is None and args.target_batch_size is None, 'UDA options require --mode uda')
         return
-    purpose = args.run_purpose or 'train'
-    method = _read(EMA_RECIPE, 'alpha_max pseudo_threshold lambda_target target_batch_size buffer_policy')
-    method.update({k: v for k, v in options.items() if v is not None})
+    method = _read(UDA_RECIPE, 'teacher_decay diagnostic_threshold target_batch_size buffer_policy srcs '
+                   'mask_probability grid jitter_probability factors blur_probability kernel sigma')
+    size = cfg['data']['train_batch_size']
+    if args.target_batch_size is not None:
+        method['target_batch_size'] = args.target_batch_size
     if method['target_batch_size'] is None:
-        method['target_batch_size'] = cfg['data']['train_batch_size']
-    size = method['target_batch_size']
-    require(type(size) is int and size > 0 and method['buffer_policy'] == 'copy_student',
-            'Expected positive target batch size and copy_student buffers')
-    for key in ('alpha_max', 'pseudo_threshold', 'lambda_target'):
-        v = method[key]
-        require(type(v) in (int, float) and math.isfinite(v) and v >= 0, f'Invalid EMA {key}')
-    require(method['alpha_max'] < 1 and method['pseudo_threshold'] <= 1, 'Invalid EMA decay or threshold')
-    require(method['pseudo_threshold'] > 0 or purpose == 'probe', 'Zero threshold requires --run-purpose probe')
-    method.update(teacher_mode='eval', target_loss='main_ce_sum/batch_n_keep',
-                  alpha_formula='v1:min(alpha_max,1-1/(successful_step+1))')
-    cfg.update(ema=method, run_purpose=purpose, ema_recipe=EMA_RECIPE.relative_to(PROJECT).as_posix())
+        method['target_batch_size'] = size
+    require(type(method['target_batch_size']) is int and method['target_batch_size'] == size, 'Require Bs = Bt')
+    srcs = method['srcs']
+    _fields(srcs, 't r temperature attempts', 'srcs')
+    require(0 < srcs['t'] <= 1 and 0 <= srcs['r'] < 1 and math.isfinite(srcs['temperature'])
+            and srcs['temperature'] > 0 and type(srcs['attempts']) is int and 1 <= srcs['attempts'] <= 10,
+            'Invalid SRCS settings')
+    require(method['teacher_decay'] == .999 and method['buffer_policy'] == 'copy_student'
+            and method['grid'] == 8 and method['kernel'] == 5
+            and all(0 <= method[k] <= 1 for k in ('diagnostic_threshold', 'mask_probability',
+                                                  'jitter_probability', 'blur_probability')), 'Invalid UDA policy')
+    for k in ('sigma', 'factors'):
+        lo, hi = method[k]
+        require(0 < lo <= hi and math.isfinite(hi), 'Invalid augmentation range')
+    method.update(version='li-fig2-v1', teacher_mode='eval', mix_loss='main_ce/all_valid',
+                  classmix='per_image_ceil_half', mask_distribution='uniform', weak='source_without_smartcrop')
+    purpose = args.run_purpose or 'train'
+    if purpose == 'smoke':
+        args.trace_batches = True
+    cfg.update(uda=method, run_purpose=purpose, uda_recipe=UDA_RECIPE.relative_to(PROJECT).as_posix())
 
 
 def resolve(args):
@@ -142,6 +147,12 @@ def resolve(args):
         require(resume.name == 'latest.pth' and resume.parent != work and resume.parent not in work.parents,
                 'Resume requires latest.pth and a work directory outside the parent run')
     weights = _path(default_weights if args.hiera_checkpoint is None else args.hiera_checkpoint)
+    if args.mode == 'uda':
+        require(weights.as_posix() == default_weights and not (resume and args.hiera_checkpoint),
+                'UDA requires the configured Hiera pretraining or its own latest')
+        require(cfg['run_purpose'] != 'smoke' or not (
+                work == _path(info['work_dir']).parent or _path(info['work_dir']).parent in work.parents),
+                'Smoke needs an isolated --work-dir')
     for path in (work, resume if resume else weights):
         require(mount != path and mount not in path.parents, 'Training artifacts cannot be inside the data mount')
     cfg.update(info)

@@ -1,13 +1,13 @@
-"""Audit committed event intervals and aggregate successful windows, without torch."""
+"""Audit committed intervals and successful windows. Formal admission also loads the student."""
 
 from datetime import datetime
 import math
 from pathlib import Path
 
-from uda import checkpoint as ck, ema, run_io
+from uda import checkpoint as ck, mecm, run_io
 from uda.config import SELECTION, load_config, require
 from uda.protocol import (SCORES, SOURCE_FIELDS, best_path, check_best, check_selection, check_source, decode,
-                          metrics, read)
+                          digest, metrics, read)
 
 
 def log_rows(path, until=None, *, live_notes=None):
@@ -44,6 +44,13 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     log, events = run_io.logs(state)
     data = run_io.configuration(root, state, 'effective_config', 'resume_identity', reader=read)
     cfg, identity = data['effective_config'], data['resume_identity']
+    require(cfg['mode'] in ck.FORMATS, f'{root}: unsupported method')
+    if cfg['mode'] == 'uda':
+        require(cfg['uda']['version'] == 'li-fig2-v1' and 'layout' in state, 'Expected Li-UDA run')
+        index = read(root/'config.json')['srcs_index']
+        require(digest(index) == identity['adaptation']['srcs_sha256'] == identity['stream']['srcs_sha256']
+                and index['source_sha256'] == digest(identity['source']['input'])
+                and index['settings'] == cfg['uda']['srcs'], 'Inconsistent SRCS identity')
     if cfg['selection'] == SELECTION:
         selected = identity['selection_identity']
         check_selection(selected, cfg, load_config(cfg['config']))
@@ -55,7 +62,8 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     owner = state['run_id']
     require(owner and owner not in seen and state['task_id'] == cfg['task_id']
             and state.get('mode', cfg['mode']) == cfg['mode']
-            and Path(cfg['work_dir']).resolve() == root, f'{root}: cyclic or incorrect training directory')
+            and (cfg['mode'] == 'source_only' or Path(cfg['work_dir']).resolve() == root),
+            f'{root}: cyclic or incorrect training directory')
     live = snapshot_notes if state['status'] == 'running' and until is None else None
     rows = log_rows(root/events, until, live_notes=live)
     if live is not None and not rows:
@@ -70,18 +78,13 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     else:
         files.extend(['configs/effective_config.json', 'configs/source_identity.json',
                       'configs/initialization.json', 'configs/resume_identity.json'])
-        if cfg['mode'] == 'ema':
-            files.append('configs/adaptation_identity.json')
-            if (root/'configs/comparison_identity.json').is_file():
-                files.append('configs/comparison_identity.json')
         if (root/'configs/environment.json').exists():
             files.append('configs/environment.json')
     chain = [dict(run_id=owner, root=str(root), parent=state['parent'])]
     # A read-only live snapshot is not lock evidence. Never hash a moving stream as a snapshot.
     if snapshot_notes is None:
         chain[0]['evidence'] = {f: ck.file_digest(root/f) for f in files}
-    if 'layout' in state:
-        chain[0]['events_path'] = events
+    chain[0]['events_path'] = events
     parent = state['parent']
     resumes = [e for e in rows if e['event'] == 'resume']
     if parent is None:
@@ -122,57 +125,50 @@ def selection(rows, ref, identity):
     return chosen
 
 
-def aggregate(windows, weight):
-    total = ema.empty_stats()
-    for w in windows:
-        raw = {k: w[k] for k in total}
-        ema.validate_stats(raw, raw['updates'], weight)
-        ema.accumulate(total, raw)
-    report = ema.summarize(total, weight)
-    n = total['updates']
-    report.update(zero_rate=total['zero_accept_batches']/n if n else None,
-                  contribution_rate=total['target_updates']/n if n else None)
-    return report
-
-
-def contribution_at_best(rows, state, cfg, identity):
-    """Check the committed cumulative counter, including steps between log windows."""
-    weight = cfg['ema']['lambda_target']
-    require(type(weight) in (int, float) and math.isfinite(weight) and weight >= 0, 'Invalid lambda_target')
-    step = total = window_step = window_total = 0
+def aggregate(rows, cfg, identity):
+    """Reconcile committed windows with every partial checkpoint, across resumes."""
+    total = mecm.empty_stats()
+    previous = pixels = 0
     for row in rows:
-        i, n = row.get('iter'), row.get('target_updates')
-        where = f"{row.get('run_id')} {row['event']} iter={i}"
-        require(type(i) is int and type(n) is int and 0 <= n-total <= i-step and (weight or not n),
-                f'{where}: missing or inconsistent target_updates={n}, previous={step}/{total}')
-        require(type(row.get('ema_updates')) is int and row['ema_updates'] == i,
-                f'{where}: inconsistent ema_updates')
-        require(type(row.get('lambda_target')) in (int, float) and row['lambda_target'] == weight,
-                f'{where}: inconsistent lambda_target')
-        if row['event'] == 'target_unlabeled':
+        step = row['iter']
+        require(type(step) is int and previous <= step == row['teacher_updates'] == row['mix_updates']
+                and row['mixed_target_pixels'] >= pixels + step-previous
+                and (step != previous or row['mixed_target_pixels'] == pixels)
+                and row['teacher_decay'] == (.999 if step else None), 'Invalid teacher or Mix progress')
+        previous, pixels = step, row['mixed_target_pixels']
+        if row['event'] == 'mix_train':
             w = row['window']
-            require(isinstance(w, dict) and type(w.get('updates')) is int and type(w.get('target_updates')) is int
-                    and w['updates'] == i-window_step > 0 and w['target_updates'] == n-window_total,
-                    f'{where}: target_updates disagree with window')
-            window_step, window_total = i, n
-        step, total = i, n
-    if state['status'] == 'completed':
-        p = state['progress']
-        require(type(p.get('target_updates')) is int and type(p.get('iter')) is int
-                and total == p['target_updates'] == window_total and step == p['iter'] == window_step,
-                'Final progress disagrees with target_updates')
-    ref = state.get('best')
-    require(ref, 'No committed Target Val best')
-    chosen = selection(rows, ref, identity)
-    if state['status'] == 'completed':
-        best_checkpoint(rows, chosen)
-    return chosen
+            raw = {k: w[k] for k in total}
+            mecm.validate_stats(raw, step-total['updates'])
+            require(w == mecm.summarize(raw) and all(row[k] == w[k] for k in ('loss_src', 'loss_mix', 'loss_total')),
+                    'Corrupt Mix window')
+            mecm.accumulate(total, raw)
+            require(pixels == total['mix_tgt_pixels'], 'Window target pixels differ')
+        if row['event'] == 'checkpoint':
+            partial = row['pending_mix']
+            mecm.validate_stats(partial, step-total['updates'])
+            check = {**total}
+            mecm.accumulate(check, partial)
+            saved = row['mix_totals']
+            mecm.validate_stats(saved, step)
+            for key, value in check.items():
+                left, right = (value, saved[key]) if isinstance(value, list) else ([value], [saved[key]])
+                require(all(a == b if type(a) is int else math.isclose(a, b, rel_tol=1e-9)
+                            for a, b in zip(left, right)), f'Checkpoint differs from windows: {key}')
+            require(pixels == saved['mix_tgt_pixels'] and row['stream_sha256'] == digest(identity['stream']),
+                    'Checkpoint input stream or Mix pixels differ')
+            ck.validate_progress(cfg, {k: row[k] for k in ck.initial_progress('uda')},
+                                 dict(delivered=row['attempted_batches'], positions=row['positions']),
+                                 identity['source']['train_samples'], resume=False,
+                                 target_size=identity['adaptation']['target_size'])
+    return mecm.summarize(total)
 
 
 def best_checkpoint(rows, chosen):
     # The runner commits a checkpoint after every validation, including off-window best steps.
     commits = [r for r in rows if r['event'] == 'checkpoint' and r['iter'] == chosen['iter']]
-    require(len(commits) == 1 and all(commits[0].get(k) == chosen[k] for k in ('run_id', 'best', 'target_updates')),
+    require(len(commits) == 1 and all(commits[0].get(k) == chosen[k] for k in
+                                      ('run_id', 'best', 'mix_updates', 'teacher_updates', 'mixed_target_pixels')),
             f"Missing or inconsistent best checkpoint at {chosen['run_id']}/{chosen['iter']}")
     return commits[0]
 
@@ -186,10 +182,10 @@ def best_evidence(rows, record):
                                   'val_tiles', 'val_samples', 'val_tile_valid_pixels')}
     proof = dict(target_val=event, events_sha256=owner['evidence'][owner['events_path']],
                  student_sha256=val['best_sha256'])
-    if record['mode'] == 'ema':
-        event.update(target_updates=val['target_updates'], lambda_target=val['lambda_target'])
-        proof.update(checkpoint_target_updates=best_checkpoint(rows, val)['target_updates'],
-                     final_target_updates=rows[-1]['target_updates'])
+    if record['mode'] == 'uda':
+        event.update({k: val[k] for k in ('mix_updates', 'mixed_target_pixels', 'teacher_updates')})
+        proof.update(checkpoint_mix_updates=best_checkpoint(rows, val)['mix_updates'],
+                     final_mix_updates=rows[-1]['mix_updates'])
     return proof
 
 
@@ -209,13 +205,13 @@ def check_events(rows, state, cfg, src, adaptation, identity):
             and [r['iter'] for r in run_io.committed_vals(rows, mode=cfg['mode'])] == schedule(cfg['evaluation']['interval'])
             and rows[-2]['best_sha256'] == state['best_sha256'], 'Incomplete Target Val checkpoint history')
     if adaptation:
-        contribution_at_best(rows, state, cfg, identity)
-        require([r['iter'] for r in rows if r['event'] == 'target_unlabeled'] == schedule(cfg['logging']['interval']),
-                'Incomplete EMA windows')
+        require([r['iter'] for r in rows if r['event'] == 'mix_train'] == schedule(cfg['logging']['interval']),
+                'Incomplete Mix windows')
     positions = dict(source=(src['train_samples'], cfg['data']['train_batch_size']))
-    if adaptation:
-        positions['target'] = (adaptation['target_size'], cfg['ema']['target_batch_size'])
     skips = dict(all_ignore=0, fp16_overflow=0)
+    if adaptation:
+        positions['target'] = positions['source']
+        skips['no_mix'] = 0
     prev = delivered = window_updates = 0
     for r in rows:
         event, step = r['event'], r['iter']
@@ -228,28 +224,27 @@ def check_events(rows, state, cfg, src, adaptation, identity):
         for role, (size, batch) in positions.items():
             require(ck.position(size, batch, delivered)[1] == r[role+'_samples'], f'{role} tail count mismatch')
         if adaptation:
-            require(r['run_purpose'] == 'train', 'Wrong EMA purpose')
+            require(r['run_purpose'] == 'train', 'Wrong UDA purpose')
         if event == 'source_train':
             require(r['window_updates'] == step-prev and r['valid_pixels'] > 0 and
                     all(math.isfinite(r[k]) and r[k] >= 0 for k in ('loss', 'loss_main', 'loss_aux1', 'loss_aux2',
                                                                     'lr', 'next_lr', 'seconds')), 'Bad training window')
             prev, window_updates = step, r['window_updates']
-        elif event == 'target_unlabeled':
+        elif event == 'mix_train':
             w = r['window']
             require(w['updates'] == window_updates and step == prev, 'Bad target window position')
     if not adaptation:
         selection(rows, state['best'], identity)
 
 
-def summarize_log(rows, cfg, state, env, identity):
+def summarize_log(rows, cfg, state, env, resume):
+    identity = resume['selection_identity']
     train = [r for r in rows if r['event'] == 'source_train']
     val = run_io.committed_vals(rows, mode=cfg['mode'])
     best = val[-1]['best'] if val else None
-    target = [r for r in rows if r['event'] == 'target_unlabeled']
-    warnings = {v for r in target for v in r.get('warnings', [])}
+    warnings = set()
     p = state['progress']
-    if val:
-        selection(rows, best, identity)
+    selected = selection(rows, best, identity) if val else None
     if p['fp16_overflow_batches']:
         warnings.add('overflow')
     if val and val[-1][ck.METRIC] < max(r[ck.METRIC] for r in val):
@@ -270,45 +265,26 @@ def summarize_log(rows, cfg, state, env, identity):
                   val_peak_allocated_mib=peak(val, 'val_peak_allocated_mib'),
                   val_peak_reserved_mib=peak(val, 'val_peak_reserved_mib'),
                   best_iter=(best or {}).get('iter'), target_val_best_mIoU=(best or {}).get('score'),
-                  best_run_id=(best or {}).get('run_id'), best_target_updates=None,
-                  best_effective_ema=None, best_ema_reason='not_applicable')
+                  best_run_id=(best or {}).get('run_id'),
+                  best_class_iou=[c['iou'] for c in selected['metrics']['per_class']] if best else None)
     for k in ('total_parameters', 'trainable_parameters', 'gpu_name'):
         report[k] = env.get(k)
     report['wall_span_s'] = (datetime.fromisoformat(rows[-1]['timestamp']) -
                              datetime.fromisoformat(rows[0]['timestamp'])).total_seconds()
-    if cfg['mode'] == 'ema':
-        weight = cfg['ema']['lambda_target']
-        error = None
-        try:
-            t = aggregate([r['window'] for r in target], weight)
-        except (KeyError, TypeError, ValueError) as exc:
-            error = f'Invalid EMA window: {exc}'
-            t = dict.fromkeys(aggregate([], weight))
-        report.update({k: t[k] for k in ('n_keep', 'n_valid', 'coverage', 'zero_rate', 'class_counts', 'class_ratios',
-                      'zero_accept_batches', 'confidence_valid', 'confidence_keep', 'target_updates',
-                      'contribution_rate', 'loss_target', 'loss_target_weighted', 'loss_total')})
-        report['hook_confirmed_steps'] = sum(1 for r in rows if r['event'] == 'batch' and r['status'] == 'updated'
-                                             and r.get('target_contributed') and r.get('target_grad_finite_nonzero'))
-        report['effective_ema'] = None if error else bool(weight and t['target_updates'])
-        if not report['effective_ema']:
-            warnings.add('ineffective_ema')
-        try:
-            require(not error, error)
-            chosen = contribution_at_best(rows, state, cfg, identity)
-            n = chosen['target_updates']
-            report.update(best_target_updates=n, best_effective_ema=weight > 0 and n > 0,
-                          best_ema_reason='lambda_target=0' if not weight else
-                          ('contributed_by_best' if n else 'no_target_update_by_best'))
-        except (KeyError, TypeError, ValueError) as exc:
-            report['best_ema_reason'] = str(exc)
-        if report['best_effective_ema'] is not True:
-            warnings.add('best_ema_ineligible')
+    if cfg['mode'] == 'uda':
+        stats = aggregate(rows, cfg, resume)
+        report.update(stats, no_mix_batches=p['no_mix_batches'], teacher_updates=p['teacher_updates'])
+        if state['status'] == 'completed':
+            require(stats['updates'] == p['iter'] == p['teacher_updates'] == p['mix_updates']
+                    and stats['mix_tgt_pixels'] == p['mixed_target_pixels'], 'Uncommitted Mix totals')
+        if best:
+            best_checkpoint(rows, selected)
+            report.update(best_mix_updates=selected['mix_updates'],
+                          best_mixed_target_pixels=selected['mixed_target_pixels'])
     report.update(warnings=sorted(warnings), unknown=[k for k, v in report.items() if v is None])
     curves = {kind: [{k: r.get(k) for k in fields} for r in (val if kind == 'target_val' else rows) if r['event'] == kind]
               for kind, fields in [('source_train', ('iter', 'loss', 'loss_main', 'loss_aux1', 'loss_aux2', 'lr')),
-                                   ('target_val', ('iter', ck.METRIC)), ('target_unlabeled', ('iter', 'window'))]}
-    if cfg['mode'] == 'ema' and error:
-        curves['target_unlabeled'] = []
+                                   ('target_val', ('iter', ck.METRIC)), ('mix_train', ('iter', 'window'))]}
     return report, curves
 
 
@@ -316,17 +292,19 @@ def inspect(root, expected, *, formal=False, export_csv=None):
     root = Path(root).resolve()
     rows, state, cfg, identity, chain = history(root)
     names = ['source_identity', 'initialization']
-    if 'layout' in state or (root/'configs/environment.json').exists():
+    if ('layout' in state and 'environment' in read(root/'config.json')) or (root/'configs/environment.json').exists():
         names.append('environment')
-    if cfg['mode'] == 'ema':
+    if cfg['mode'] == 'uda':
         names.append('adaptation_identity')
-        if 'layout' in state or 'configs/comparison_identity.json' in chain[-1]['evidence']:
-            names.append('comparison_identity')
+        names.append('comparison_identity')
     data = run_io.configuration(root, state, *names, reader=read)
     src, init, env = data['source_identity'], data['initialization'], data.get('environment', {})
     task = load_config(expected['config'])
     mode = cfg['mode']
-    fields = (*SOURCE_FIELDS, 'mode', 'task_id', 'name_dataset', 'logging', 'checkpoint')
+    fields = (*SOURCE_FIELDS, 'mode', 'task_id', 'name_dataset', 'checkpoint', 'config', 'classes')
+    require(cfg['logging']['interval'] == expected['logging']['interval'], 'Changed logging schedule')
+    require(all(cfg[role][k] == expected[role][k] for role in ('source', 'target')
+                for k in ('domain', 'view', 'channel_order', 'dataset', 'active')), 'Wrong domain or target view')
     require(all(cfg[k] == expected[k] for k in fields) and all(src[k] == cfg[k] for k in SOURCE_FIELDS),
             f'{root}: training recipe differs from registered plan')
     check_source(src, expected, task)
@@ -335,26 +313,25 @@ def inspect(root, expected, *, formal=False, export_csv=None):
             and identity['log_interval'] == cfg['logging']['interval'] and init['sha256'] == src['initialization_sha256'],
             f'{root}: inconsistent source or resume identity')
     adaptation = None
-    if mode == 'ema':
+    if mode == 'uda':
         adaptation = data['adaptation_identity']
-        require(adaptation == identity['adaptation'] and adaptation['target'] == identity['stream']['target']
-                and cfg['ema'] == expected['ema'] == adaptation['recipe']
+        require(cfg['logging'] == expected['logging'] and adaptation == identity['adaptation'] and adaptation['target'] == identity['stream']['target']
+                and cfg['uda'] == expected['uda'] == adaptation['recipe']
                 and state['run_purpose'] == cfg['run_purpose'] == identity['run_purpose'] == 'train',
-                f'{root}: incompatible EMA or non-training run')
+                f'{root}: incompatible UDA or non-training run')
     selected = identity['selection_identity']
     check_selection(selected, expected, task)
-    report, curves = summarize_log(rows, cfg, state, env, selected)
+    report, curves = summarize_log(rows, cfg, state, env, identity)
     if not formal:
         if export_csv is not None:
             run_io.write_history(export_csv, run_io.committed_vals(rows), cfg)
         return report, curves, state['status']
     require(cfg['runner']['max_iters'] > 4 and cfg.get('run_purpose', 'train') == 'train'
-            and 'smoke' not in root.parts and 'probe' not in root.parts, f'{root}: short run or diagnostic')
+            and 'smoke' not in root.parts, f'{root}: short run or diagnostic')
     try:
         check_events(rows, state, cfg, src, adaptation, selected)
     except (ValueError, TypeError, KeyError) as exc:
         raise ValueError(f"{cfg['task_id']}/{mode}/seed_{cfg['seed']} best={state.get('best')} "
-                         f"target_updates={report['best_target_updates']}/{report.get('target_updates')}. "
                          f"Check original logs and resume chain: {exc}") from exc
     path = best_path(root, state['best'])
     record = dict(mode=mode, train_task_id=cfg['task_id'], run_dir=str(root), status='completed', purpose='train',
@@ -362,8 +339,59 @@ def inspect(root, expected, *, formal=False, export_csv=None):
                   final_run_id=state['run_id'], best=state['best'], sha256=ck.file_digest(path), chain=chain,
                   source_identity=src, adaptation_identity=adaptation, initialization=init, environment=env,
                   selection_identity=selected, diagnostic=report)
-    check_best(ck.load_file(path, 'best', mode), expected, task, record)
+    require(record['sha256'] == state['best_sha256'], f'{path}: file SHA-256 differs from committed best')
+    best = ck.load_file(path, 'best', mode)
+    check_best(best, expected, task, record)
+    from uda.evaluation import student_from_best
+    student_from_best(best, 'cpu')
+    del best
+    if adaptation:
+        latest = ck.load_file(root/'latest.pth', 'latest', mode)
+        ck.validate_latest(latest, cfg, identity, resume=False)
+        require(latest['progress'] == state['progress'] and latest['best_sha256'] == record['sha256']
+                and latest['run_id'] == state['run_id'] and latest['parent'] == state['parent']
+                and latest['mix_totals'] == rows[-2]['mix_totals']
+                and latest['window']['mix'] == rows[-2]['pending_mix'], 'Uncommitted latest state')
     record['best_evidence'] = best_evidence(rows, record)
     if adaptation and 'comparison_identity' in data:
         record['comparison_identity'] = data['comparison_identity']
     return record
+
+
+def verify_resume(direct, resumed):
+    """Compare observed events and tensor digests. No model, data or optimizer is run here."""
+    def collect(root, segments):
+        rows, state, cfg, identity, chain = history(root)
+        require(cfg['mode'] == 'uda' and cfg['task_id'] == 'A1' and cfg['run_purpose'] == 'smoke'
+                and cfg['runner']['max_iters'] == 4 and cfg['evaluation']['interval'] == 2
+                and state['status'] == 'completed' and state['progress']['iter'] == 4
+                and len(chain) == segments and (segments == 1 or chain[-1]['parent']['iter'] == 2),
+                f'{root}: expected A1 direct or 2+2 smoke')
+        selection(rows, state['best'], identity['selection_identity'])
+        aggregate(rows, cfg, identity)
+        fields = {
+            'batch': ('attempted_batches', 'iter', 'status', 'stems', 'target_meta', 'positions', 'crops',
+                      'srcs_class', 'mixed_indices', 'masks_sha256', 'lr', 'next_lr', 'scheduler_step',
+                      'teacher_updates', 'mix_updates', 'mixed_target_pixels', 'mix_committed'),
+            'checkpoint': ('iter', 'teacher_sha256', 'student_sha256', 'optimizer_sha256', 'positions', 'next_lr'),
+            'target_val': ('iter', 'selection_sha256', ck.METRIC, 'metrics', 'improved'),
+        }
+        evidence = {name: [{k: row.get(k) for k in keys} for row in rows if row['event'] == name]
+                    for name, keys in fields.items()}
+        require(len(evidence['batch']) == state['progress']['attempted_batches']
+                and sum(r['mix_committed'] for r in evidence['batch']) == 4
+                and all(ck.valid_digest(r['masks_sha256']) for r in evidence['batch'] if r['mix_committed'])
+                and all([r['iter'] for r in evidence[event]] == [2, 4] for event in ('target_val', 'checkpoint'))
+                and all(ck.valid_digest(row[k]) for row in evidence['checkpoint']
+                        for k in ('teacher_sha256', 'student_sha256', 'optimizer_sha256')), 'Incomplete smoke trace')
+        return identity, evidence
+
+    first, a = collect(direct, 1)
+    second, b = collect(resumed, 2)
+    require(first == second, 'Smoke run identities differ')
+    for kind, rows in a.items():
+        require(len(rows) == len(b[kind]), f'{kind} length mismatch')
+        for i, (x, y) in enumerate(zip(rows, b[kind])):
+            changed = [k for k in x if x[k] != y[k]]
+            require(not changed, f'{kind} #{i+1} differs: {changed}')
+    print('A1 direct and resumed smoke agree on batches, masks, states, LR and Target Val.')

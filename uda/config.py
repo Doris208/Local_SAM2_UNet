@@ -8,10 +8,10 @@ import re
 PROJECT = Path(__file__).resolve().parents[1]
 DIRECTIONS = PROJECT / 'configs/sam2_unet'
 BASES = PROJECT / 'configs/_base_/datasets'
-EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet/uda/target_val'
+EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet'
 SELECTION = 'target_val/global_tile_mIoU/strict_max'
 EVAL_SPLITS = {'source_val': ('source', 'val'), 'target_val': ('target', 'val'), 'target_test': ('target', 'test')}
-MODES = ('source_only', 'ema')
+MODES = ('source_only', 'uda')
 CLASSES = {
     'isprs': ['impervious_surface', 'building', 'low_vegetation', 'tree', 'car'],
     'ngmseg': ['goji', 'vegetation', 'building', 'water', 'road'],
@@ -71,9 +71,6 @@ def _validate_base(base, filename):
                 and all(type(i) is int and i > 0 for i in size), 'Invalid ISPRS crop')
     else:
         require(geometry == {'spatial_mode': 'native'}, 'NGMSeg requires native windows')
-    photo = base['target_photometric']
-    _fields(photo, 'prob brightness_limit contrast_limit', 'target_photometric')
-    require(all(type(v) in (float, int) and 0 <= v <= 1 for v in photo.values()), 'Invalid photometry')
     require(base['normalization'] == dict(pixel_scale=255., mean=[0.485, 0.456, 0.406],
                                            std=[0.229, 0.224, 0.225]), 'Unexpected normalization')
 
@@ -90,7 +87,7 @@ def load_config(config):
     base_path = (path.parent / refs[0]).resolve()
     require(base_path.parent == BASES.resolve() and base_path.name == PurePosixPath(refs[0]).name,
             f'{path}: base escapes datasets')
-    base = _read(base_path, 'exp group datasets_root domains target_geometry target_photometric normalization')
+    base = _read(base_path, 'exp group datasets_root domains target_geometry normalization')
     _validate_base(base, base_path.name)
     prefix = 'A' if base['group'] == 'isprs' else 'C'
     require(isinstance(entry['task_id'], str) and re.fullmatch(prefix + '[1-4]', entry['task_id']),
@@ -128,13 +125,13 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None):
     mount = PureWindowsPath(root) if PureWindowsPath(root).drive else PurePosixPath(root)
     result = {k: task[k] for k in ('task_id', 'config', 'name_dataset', 'name', 'group')}
     suffix = '' if seed == 2026 else f'_seed_{seed}'
-    work = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset'] / (task['name'] + '_' + mode + suffix)
+    work = PurePosixPath(EXPERIMENTS) / 'work_dirs' / (task['name'] + '_' + mode + suffix)
     result.update(mode=mode, seed=seed, datasets_root=mount.as_posix(), work_dir=work.as_posix(),
                   classes=CLASSES[task['group']])
     for role, selected in task['data']['train'].items():
         spec = task['domains'][selected['domain']]
         result[role] = dict(selected, dataset=spec['dataset'], root=(mount / spec['root']).as_posix(),
-                            channel_order=CHANNELS[selected['view']], active=role == 'source' or mode == 'ema')
+                            channel_order=CHANNELS[selected['view']], active=role == 'source' or mode == 'uda')
     result.update(selection=SELECTION, target_val=eval_paths(result, 'target_val'), target_test_enabled=False)
     return result
 

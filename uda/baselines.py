@@ -3,68 +3,81 @@
 import argparse
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
 from uda import checkpoint as ck, diagnostics, evaluation, run_io, train_config
-from uda.comparison import recover_space
+from uda.protocol import REFERENCE, LOCK_VERSION, check_reference, check_output
 from uda.config import MODES, PROJECT, SELECTION, list_configs, require
 from uda.protocol import (batch_dir, fresh_dir, GROUPS, best_path, check_matrix, child, digest, key,
                           load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
 
 
-COMMON = ('precision', 'source_batch_size', 'num_workers', 'max_iters', 'val_interval',
-          'checkpoint_interval', 'log_interval', 'hiera_checkpoint')
-METHOD = ('target_batch_size', 'ema_alpha_max', 'pseudo_threshold', 'lambda_target')
-
-
 def parser():
-    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'val-history', 'lock', 'test', 'summarize', 'freeze'))
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                  epilog='Train order: 1 A1, 2 A3, 3 A4, 4 C1, 5 C2, 6 C3. '
+                                         'Source Only is read-only. Use train --plan to preview commands.')
+    cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'verify-source', 'verify-resume',
+                                        'val-history', 'lock', 'test', 'summarize', 'freeze'))
+    cli.add_argument('--from', dest='start', type=int, default=1, help='first UDA job (1–6 inclusive)')
+    cli.add_argument('--to', dest='end', type=int, help='last UDA job (1–6 inclusive)')
+    cli.add_argument('--direct-run')
+    cli.add_argument('--resumed-run')
     view = cli.add_argument_group('val-history (read one training run without a protocol or GPU)')
     view.add_argument('--run-dir', help='required for val-history, exact training work_dir')
     view.add_argument('--out-dir', help='optional new or empty directory outside the run and its parents')
     view.add_argument('--full', action='store_true', help='also export high-precision details with --out-dir')
-    cli.add_argument('--group', choices=tuple(GROUPS), default='all')
-    cli.add_argument('--seed', type=int, nargs='+', action='append')
+    cli.add_argument('--group', choices=tuple(GROUPS), default='comparison', help='default: comparison')
+    cli.add_argument('--seed', type=int, default=2026)
     for opt in ('protocol-dir', 'datasets-root', 'run-map', 'write-run-map', 'revision-note'):
         cli.add_argument('--'+opt)
-    for opt in (*COMMON, *METHOD):
-        cli.add_argument('--'+opt.replace('_', '-'))
-    for flag in ('plan', 'all-directions', 'export-patches', 'plots', 'export-val-history', 'test-informed-design'):
+    cli.add_argument('--num-workers', type=int, help='locked test only')
+    for flag in ('plan', 'export-patches', 'plots', 'export-val-history', 'test-informed-design'):
         cli.add_argument('--'+flag, action='store_true')
     return cli
 
 
 def arguments(args, task, mode, seed):
-    cmd = [task['config'], '--mode', mode, '--seed', str(seed)]
-    for field in ('datasets_root', *COMMON, *(METHOD if mode == 'ema' else ())):
-        value = getattr(args, field)
-        if value is not None:
-            cmd.extend(['--'+field.replace('_', '-'), value])
+    cmd = [task['config'], '--mode', mode]
+    if seed != 2026:
+        cmd.extend(['--seed', str(seed)])
+    if args.datasets_root:
+        cmd.extend(['--datasets-root', args.datasets_root])
     return cmd
 
 
 def make_matrix(args, seeds):
     training, evaluations, paths = {}, {}, {}
-    tasks = list_configs()
-    require({t['task_id'] for t in tasks} == {c+str(i) for c in 'AC' for i in range(1, 5)}, 'Unexpected tasks')
+    reference = read(REFERENCE)
+    available = {t['task_id']: t for t in list_configs()}
+    require(list(reference) == ['A1', 'A3', 'A4', 'C1', 'C2', 'C3'], 'Invalid comparison roster')
     for seed in seeds:
-        for task in tasks:
+        for tid, row in reference.items():
+            task = available[tid]
+            require(task['name_dataset'] == row['direction'], f'{tid}: direction changed')
             if task['group'] not in GROUPS[args.group]:
                 continue
             for mode in MODES:
                 cmd = arguments(args, task, mode, seed)
                 _, cfg = train_config.resolve(train_config.parser().parse_args(cmd))
-                tid = task['task_id']
                 name = key(tid, mode, seed)
                 evaluations[name] = name
                 paths[name] = str(result_dir(args.protocol_dir, cfg).as_posix())
-                training[name] = dict(config=task['config'], command=cmd, settings=cfg, run_dir=cfg['work_dir'])
-    return dict(group=args.group, seeds=seeds, result_layout="flat", all_directions=True, training=training,
+                job = dict(config=task['config'], settings=cfg, run_dir=cfg['work_dir'])
+                if mode == 'source_only':
+                    flat = Path(cfg['work_dir'])
+                    previous = flat.parent.parent/'uda'/'target_val'/'work_dirs'/task['name_dataset']/flat.name
+                    job.update(action='reuse', run_dir=previous.as_posix(),
+                               candidates=[previous.as_posix(), flat.as_posix()])
+                else:
+                    job.update(action='train', command=cmd)
+                training[name] = job
+    return dict(group=args.group, seeds=seeds, result_layout='flat', protocol='li-fig2-v1', training=training,
                 datasets_root=cfg['datasets_root'], evaluations=evaluations, result_paths=paths,
-                train_count=len(training), evaluation_count=len(evaluations), pairs=len(evaluations)//2)
+                train_count=len(training)//2, reuse_count=len(training)//2,
+                evaluation_count=len(evaluations), pairs=len(evaluations)//2)
 
 
 def apply_map(matrix, mapping):
@@ -72,10 +85,14 @@ def apply_map(matrix, mapping):
     for name, path in mapping.items():
         require(isinstance(path, str) and Path(path).is_absolute() and '..' not in Path(path).parts,
                 f'{name}: expected an absolute run directory')
-        matrix['training'][name]['run_dir'] = path
-    paths = [Path(t['run_dir']).resolve() for t in matrix['training'].values()]
+        job = matrix['training'][name]
+        job['run_dir'] = path
+        if job['action'] == 'reuse':
+            job['candidates'] = [path]
+    paths = [Path(path).resolve() for t in matrix['training'].values()
+             for path in t.get('candidates', [t['run_dir']])]
     require(len(paths) == len(set(paths)) and not any(parent in paths for p in paths for parent in p.parents),
-            'Duplicate or nested training directories')
+            f'Duplicate or nested training directories: {paths}')
 
 
 def hashes():
@@ -83,7 +100,8 @@ def hashes():
              'tools/prepare_vaihingen.py', 'utils/logging_utils.py',
              'datasets/rs_dataset.py', 'datasets/rs_views.py', 'datasets/transforms.py', 'datasets/uda_dataset.py',
              'utils/metrics.py', 'utils/inference.py', 'utils/losses.py', 'utils/checkpoint.py', 'utils/confusion_plot.py',
-             'configs/models/sam2_unet_hiera_large.json', 'configs/_base_/uda/ema.py',
+             'configs/models/sam2_unet_hiera_large.json', 'configs/_base_/uda/uda.py',
+             'configs/source_only_comparison.json',
              'configs/_base_/schedules/adamw_cosine_iter.py']
     for pattern in ('uda/*.py', 'configs/sam2_unet/*_sam2_unet.py', 'configs/_base_/datasets/uda_*.py',
                     'configs/datasets/*.json'):
@@ -105,32 +123,134 @@ def check_evidence(lock):
                 and state['run_id'] == record['final_run_id'], f'{name}: wrong final run')
 
 
-def training(root, matrix):
-    registry = child(root, 'training_plan.json')
-    if not registry.exists():
-        write_json(registry, matrix)
+def jobs(matrix, start=1, end=None):
+    entries = [v for v in matrix['training'].values() if v['action'] == 'train']
+    end = len(entries) if end is None else end
+    require(1 <= start <= end <= len(entries), f'Expected 1 <= from <= to <= {len(entries)}')
+    selected = []
+    for i, job in enumerate(entries, 1):
+        if not start <= i <= end:
+            continue
+        cfg = job['settings']
+        require(cfg['mode'] == 'uda' and cfg['task_id'] in read(REFERENCE), 'Only Li-UDA can be scheduled')
+        cmd = ['python', '-u', 'tools/train.py', *job['command'], '--work-dir', job['run_dir']]
+        _, actual = train_config.resolve(train_config.parser().parse_args(cmd[3:]))
+        require(actual == dict(cfg, work_dir=Path(job['run_dir']).as_posix()), 'Command differs from plan')
+        tag = f"[{i}/{len(entries)}] {cfg['task_id']} {cfg['name_dataset']} uda"
+        selected.append((tag, cmd, job['run_dir']))
+    return selected
+
+
+def training(matrix, start=1, end=None, *, preview=False):
+    selected = jobs(matrix, start, end)
+    if not preview:
+        apply_map(matrix, {})
+        for tag, _, path in selected:
+            try:
+                check_output(path)
+                safe_output(path, matrix['datasets_root'])
+            except (ValueError, OSError) as exc:
+                raise ValueError(f'{tag} {path}: {exc}') from exc
+    for tag, cmd, path in selected:
+        print(tag, shlex.join(cmd), flush=True)
+        if not preview:
+            try:
+                subprocess.run(cmd, cwd=PROJECT, check=True)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise RuntimeError(f'{tag} failed in {path}: {exc}') from exc
+
+
+def source_path(job):
+    paths = [Path(p) for p in job['candidates']]
+    found = [p for p in paths if p.exists() or p.is_symlink()]
+    require(len(found) == 1 and found[0].is_dir() and not found[0].is_symlink(),
+            f"Expected exactly one historical directory, candidates={paths}, found={found}")
+    return found[0]
+
+
+def verified(job):
+    reuse = job['action'] == 'reuse'
+    path = source_path(job) if reuse else Path(job['run_dir'])
+    job['run_dir'] = str(path)
+    require(path.is_dir(), f'Missing run: {path}')
+    state = read(path/'run_state.json')
+    require(state.get('mode', 'source_only') == job['settings']['mode'], f'{path}: method mismatch')
+    if reuse:
+        expected = read(REFERENCE)[job['settings']['task_id']]
+        require(state['run_id'] == expected['run_id'], f'{path}: unexpected historical run_id')
+        log, events = run_io.logs(state)
+        files = [log, events, expected['best_file']]
+        if 'layout' in state:
+            files.append('config.json')
+        missing = [str(path/f) for f in files if not (path/f).is_file()]
+        require(not missing, f'Missing evidence: {missing}')
+    record = diagnostics.inspect(path, job['settings'], formal=True)
+    if reuse:
+        check_reference(record)
+    return record
+
+
+def historical_log(job):
+    """An exact original log can support display only, never registration or testing."""
+    try:
+        ref = read(REFERENCE)[job['settings']['task_id']]
+        path = child(source_path(job), ref['log'])
+        rows = diagnostics.log_rows(path)
+        require(rows and all(row['mode'] == 'source_only' and row['run_id'] == ref['run_id']
+                             and row['direction'] == ref['direction'] for row in rows), 'Unexpected log owner')
+        vals = run_io.committed_vals(rows, mode='source_only')
+        chosen = max(vals, key=lambda row: row[ck.METRIC])
+        require(chosen['iter'] == ref['best_iter'] and chosen[ck.METRIC] == ref['val_tile_mIoU']
+                and chosen['selection_sha256'] == ref['selection_sha256'], 'Unexpected historical validation')
+        return dict(source=str(path), status='log_only', split='target_val', best_iter=chosen['iter'],
+                    mIoU=chosen[ck.METRIC], eligible=False)
+    except (OSError, KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
+def verify_source(root, matrix):
+    out = fresh_dir(root, 'source_audit')
+    records, errors = {}, {}
     for name, job in matrix['training'].items():
-        run = Path(job['run_dir'])
-        location = child(root, 'registered/'+name+'.json')
-        if location.exists():
-            require(run.is_dir() and run.resolve() == Path(read(location)['run_dir']),
-                    f'{name}: registered run missing or redirected. Use a new protocol directory.')
-        if run.exists():
-            require((run/'run_state.json').is_file() and read(run/'run_state.json')['status'] == 'completed',
-                    f'{run} is occupied. Resume tools/train.py with --resume-from {run}/latest.pth '
-                    f'--work-dir NEW, then set {name} in --run-map.')
-        else:
-            safe_output(run, matrix['datasets_root'], root)
-            cmd = [sys.executable, 'tools/train.py', *job['command'], '--work-dir', str(run)]
-            print('Training', name, run, flush=True)
-            subprocess.run(cmd, cwd=PROJECT, check=True)
-        evidence = diagnostics.inspect(run, job['settings'], formal=True)
-        location.parent.mkdir(parents=True, exist_ok=True)
-        if location.exists():
-            require(read(location) == evidence, f'{name}: conflicting completed registration')
-        else:
-            write_json(location, evidence)
-        print('Registered', name, run)
+        if job['action'] != 'reuse':
+            continue
+        try:
+            records[name] = verified(job)
+            print(name, 'verified', job['run_dir'], flush=True)
+        except Exception as exc:
+            errors[name] = dict(candidates=job['candidates'], reason=str(exc), history=historical_log(job))
+            print(name, errors[name], file=sys.stderr)
+    out.mkdir(parents=True)
+    write_json(out/'source_audit.json', dict(verified=records, errors=errors, split='target_val'))
+    print('Source audit', out)
+    require(not errors and len(records) == matrix['reuse_count'], 'Source audit incomplete')
+
+
+def val_pairs(out, matrix, records):
+    pairs = []
+    for name, job in matrix['training'].items():
+        if job['action'] != 'reuse':
+            continue
+        cfg = job['settings']
+        tid = cfg['task_id']
+        row = dict(task=tid, direction=cfg['name_dataset'], seed=cfg['seed'], split='target_val',
+                   selection='Target Val labels select the student')
+        for mode in MODES:
+            run = records.get(key(tid, mode, cfg['seed']))
+            if run:
+                row[mode+'_mIoU'] = run['best']['score']
+                row[mode+'_best_iter'] = run['best']['iter']
+                row[mode+'_path'] = run['run_dir']
+                row[mode+'_run_id'] = run['best']['run_id']
+                for label, iou in zip(cfg['classes'], run['diagnostic']['best_class_iou']):
+                    row[mode+'_'+label+'_IoU'] = iou
+        if all(m+'_mIoU' in row for m in MODES):
+            a, b = (records[key(tid, m, cfg['seed'])] for m in MODES)
+            require(a['source_identity'] == b['source_identity'] and a['selection_identity'] == b['selection_identity'],
+                    f'{tid}: incompatible training or validation identities')
+            row['delta_mIoU_pp'] = 100*(row['uda_mIoU']-row['source_only_mIoU'])
+        pairs.append(row)
+    table(out/'target_val_pairs.csv', pairs)
 
 
 def diagnose(root, matrix, *, plots=False, export_val_history=False):
@@ -138,26 +258,24 @@ def diagnose(root, matrix, *, plots=False, export_val_history=False):
 
     out = fresh_dir(root, 'diagnostics')
     out.mkdir(parents=True)
-    reports, curves = [], {}
+    reports, curves, records = [], {}, {}
     for name, job in matrix['training'].items():
         run = Path(job['run_dir'])
-        row = dict(name=name, run_dir=str(run))
+        row = dict(name=name, action=job['action'], run_dir=str(run))
         try:
-            if not run.exists():
-                row.update(status='missing')
-            else:
-                csv = out/(name.replace('/', '_')+'_val_history.csv') if export_val_history else None
-                data, lines, status = diagnostics.inspect(run, job['settings'], export_csv=csv)
-                row.update(data, status=status)
-                curves[name] = lines
-        except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
+            record = verified(job)
+            records[name] = record
+            run = Path(record['run_dir'])
+            csv = out/(name.replace('/', '_')+'_val_history.csv') if export_val_history else None
+            if plots or csv:
+                _, curves[name], _ = diagnostics.inspect(run, job['settings'], export_csv=csv)
+            row.update(record['diagnostic'], status='verified', run_dir=str(run))
+        except Exception as error:
             row.update(status='incomplete', error=str(error))
+            if job['action'] == 'reuse':
+                row['history'] = historical_log(job)
         reports.append(row)
         print(name, row['status'], row.get('error', ''))
-        if job['settings']['mode'] == 'ema' and row.get('best_effective_ema') is not True:
-            print(f"  best={row.get('best_run_id')} iter={row.get('best_iter')} "
-                  f"target_updates(best/final)={row.get('best_target_updates')}/{row.get('target_updates')} "
-                  f"{row.get('best_ema_reason', 'unknown')}. Check original events and parent chain before lock.")
     write_json(out/'diagnostics.json', dict(runs=reports, curves=curves, sources=matrix['evaluations'],
                unknown_reason='Unavailable in original log, no valid denominator, or not applicable to this method'))
     table(out/'training_diagnostics.csv', reports)
@@ -165,6 +283,11 @@ def diagnose(root, matrix, *, plots=False, export_val_history=False):
     if plots:
         diagnostic_plots(out, curves, matrix)
     print('Diagnostics:', out)
+    val_pairs(out, matrix, records)
+    require(len(records) == matrix['evaluation_count'], 'Incomplete evidence, see diagnostics')
+    if matrix['group'] == 'comparison':
+        check_matrix(dict(version=LOCK_VERSION, rules=dict(selection=SELECTION, split='target_test'),
+                          matrix=matrix, runs=records))
 
 
 def resources(out, reports):
@@ -178,27 +301,25 @@ def resources(out, reports):
 def lock_runs(root, matrix, args):
     records = {}
     for name, job in matrix['training'].items():
-        record = diagnostics.inspect(job['run_dir'], job['settings'], formal=True)
-        registration = child(root, 'registered/'+name+'.json')
-        if registration.exists():
-            require(record == read(registration), f'{name}: registration mismatch')
-        recover_space(record, job['settings'])
+        try:
+            record = verified(job)
+        except Exception as exc:
+            raise ValueError(f"{name} {job['run_dir']}: {exc}") from exc
         records[name] = record
         print('Checked', name, record['best']['path'], flush=True)
     require(len({r['final_run_id'] for r in records.values()}) == len(records), 'Duplicate training run')
     rule = dict(split='target_test', labels='Target Val for student selection, Target Test for final evaluation only', ignore=255, undefined='null, omit in mean',
                 merge='whole / FP32 main logits / coverage mean / argmax', selection=SELECTION,
                 relocation='Only dataset mount prefix may change. Preserve relative paths and byte identity.')
-    rule['ema'] = 'lambda_target > 0 and committed target_updates > 0 at strict Target Val best'
-    data = dict(version=3, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
+    rule['uda'] = 'Committed Mix with target pixels and teacher update at every successful step'
+    data = dict(version=LOCK_VERSION, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
                 test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
     data['not_verified'] = validate_registration(data)
-    if data['not_verified']:
-        print('Incomplete spectral evidence. Freeze blocked:', data['not_verified'])
     data['protocol_id'] = digest(data)
     lock = child(root, 'protocol.lock.json')
-    require(not any((root/p).exists() for p in ('protocol.lock.json', 'protocol.sha256.json', 'protocol.md')),
+    require(not any((root/p).exists() for p in ('protocol.lock.json', 'protocol.sha256.json', 'protocol.md', 'target_val_pairs.csv')),
             'Protocol exists. Use a new --protocol-dir and --revision-note.')
+    val_pairs(root, matrix, records)
     write_text(root/'protocol.md', describe(data))
     write_json(lock, data)
     write_json(root/'protocol.sha256.json', dict(sha256=ck.file_digest(lock)))
@@ -208,10 +329,10 @@ def lock_runs(root, matrix, args):
 def describe(lock):
     m = lock['matrix']
     lines = ['# UDA 基线协议', '', f"协议 {lock['protocol_id']}，组别 {m['group']}，种子 {m['seeds']}。",
-             f"登记 {len(lock['runs'])} 次训练，{len(m['evaluations'])} 项目标 Test。", '',
+             f"复用 {m['reuse_count']} 项，仅训练 {m['train_count']} 项，共 {m['pairs']} 对。", '',
              '只按独立目标 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
              '只允许重定位数据挂载前缀。实际配置、类别和摘要见 protocol.lock.json。',
-             'EMA 要求最佳步及以前已提交目标反传且目标系数为正。计数依次为最佳步和全程。',
+             'UDA 最佳步及以前须有实际混入目标像元的更新，计数依次为最佳步与全程。',
              f"尚未核实的光谱对照 {lock['not_verified']}。",
              '已披露目标测试参与设计。' if lock.get('test_informed_design') else '',
              lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|最佳来源|目标贡献步|Target Val mIoU|SHA-256|',
@@ -219,15 +340,17 @@ def describe(lock):
     for name, origin in m['evaluations'].items():
         r = lock['runs'][origin]
         d = r['diagnostic']
-        counts = f"{d['best_target_updates']}/{d['target_updates']}" if r['mode'] == 'ema' else '—'
+        counts = f"{d['best_mix_updates']}/{d['mix_updates']}" if r['mode'] == 'uda' else '—'
         lines.append(f"|{name}|{origin}|{r['best']['iter']}|{r['best']['run_id']}|{counts}|{r['best']['score']}|{r['sha256']}|")
     return '\n'.join(lines)+'\n'
 
 
 def evaluate_all(path, lock, args):
-    check_matrix(lock)
+    check_evidence(lock)
     for name in lock['matrix']['evaluations']:
         tid, mode, seed = name.split('/')
+        if args.group != 'comparison' and lock['matrix']['training'][name]['settings']['group'] not in GROUPS[args.group]:
+            continue
         config = lock['matrix']['training'][name]['config']
         cli = [config, '--mode', mode, '--seed', seed[5:], '--manifest', str(path), '--split', 'target_test']
         for k in ('datasets_root', 'num_workers'):
@@ -298,18 +421,30 @@ def main(argv=None):
             return val_history(args.run_dir, args.out_dir, args.full)
         except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
             cli.error(f'Cannot read or export validation history: {exc}')
-    if args.run_dir is not None or args.out_dir is not None or args.full:
-        cli.error('--run-dir, --out-dir and --full are only for val-history')
-    seeds = [s for group in args.seed for s in group] if args.seed else [2026]
-    require(len(set(seeds)) == len(seeds), 'Duplicate seed')
-    args.protocol_dir = args.protocol_dir or batch_dir(args.group, seeds).as_posix()
+    if args.action == 'verify-resume':
+        require(args.direct_run and args.resumed_run, 'Specify --direct-run and --resumed-run')
+        return diagnostics.verify_resume(args.direct_run, args.resumed_run)
+    require(not (args.direct_run or args.resumed_run or args.run_dir or args.out_dir or args.full),
+            'Inapplicable run options')
+    seeds = [args.seed]
     action = 'plan' if args.plan else args.action
+    require(args.action == 'train' or (args.start == 1 and args.end is None), 'Ranges apply to train only')
+    require(args.seed == 2026 or args.action == 'train', 'The historical comparison requires seed 2026')
+    group = 'comparison' if args.action == 'test' else args.group
+    args.protocol_dir = args.protocol_dir or batch_dir(group, seeds).as_posix()
     require(not (args.plots or args.export_val_history) or action in ('diagnose', 'plan'), 'Diagnostic options only')
     require(not args.write_run_map or action == 'plan' and not args.plan and not args.run_map,
             'Use plan --write-run-map FILE explicitly, without --plan or --run-map')
     require(not args.export_patches or action in ('test', 'plan'), 'Patch export is a test option')
-    if action in ('plan', 'train', 'diagnose', 'lock'):
+    if action in ('plan', 'train', 'diagnose', 'verify-source', 'lock'):
+        require(args.num_workers is None or args.action == 'test', 'Comparison uses the fixed student recipe')
         matrix = make_matrix(args, seeds)
+        if args.run_map:
+            apply_map(matrix, read(args.run_map))
+        if args.action == 'train':
+            require(not args.write_run_map and not args.export_patches and not args.plots
+                    and not args.export_val_history, 'Training options only')
+            return training(matrix, args.start, args.end, preview=args.plan)
         if action == 'plan':
             if args.write_run_map:
                 path = safe_output(args.write_run_map, matrix['datasets_root'], list_configs()[0]['datasets_root'])
@@ -321,39 +456,28 @@ def main(argv=None):
         mounts = {Path(v).resolve() for v in (matrix['datasets_root'], list_configs()[0]['datasets_root'])}
         root = safe_output(args.protocol_dir, *mounts)
         require(not (root/'frozen').exists(), 'Frozen protocol is read-only')
-        mapping = {}
-        registry = child(root, 'training_plan.json')
-        if registry.exists():
-            saved = read(registry)
-            require(saved['evaluations'] == matrix['evaluations'] and all(
-                    t['settings'] == saved['training'][name]['settings'] for name, t in matrix['training'].items()),
-                    'Training plan changed. Pass the original settings or use a new protocol directory.')
-            mapping = {k: v['run_dir'] for k, v in saved['training'].items()}
-        for name in matrix['training']:
-            registration = child(root, 'registered/'+name+'.json')
-            if registration.exists():
-                mapping[name] = read(registration)['run_dir']
-        if args.run_map:
-            mapping.update(read(args.run_map))
-        apply_map(matrix, mapping)
+        require(action != 'lock' or args.group == 'comparison', 'Only the complete comparison can be locked')
+        require(not (root/'training_plan.json').exists() and not (root/'registered').exists(),
+                'Old registration directory. Choose a separate Li-UDA protocol directory.')
+        apply_map(matrix, {})
         for job in matrix['training'].values():
-            safe_output(root, job['run_dir'])
+            for candidate in job.get('candidates', [job['run_dir']]):
+                safe_output(root, candidate)
             run = Path(job['run_dir']).resolve()
             require(not mounts.intersection((run, *run.parents)), f'Run overlaps data: {run}')
         root.mkdir(parents=True, exist_ok=True)
+        if action == 'verify-source':
+            return verify_source(root, matrix)
         if action == 'diagnose':
             return diagnose(root, matrix, plots=args.plots, export_val_history=args.export_val_history)
         require(not (root/'protocol.lock.json').exists(), 'Protocol already locked')
-        if action == 'train':
-            return training(root, matrix)
         return lock_runs(root, matrix, args)
-    require(not args.run_map and not args.all_directions
-            and all(getattr(args, k) is None for k in (*COMMON, *METHOD) if k != 'num_workers' or action != 'test'),
+    require(not args.run_map and (action == 'test' or args.num_workers is None),
             'Locked actions use the registered configuration')
     root = safe_output(args.protocol_dir, list_configs()[0]['datasets_root'], args.datasets_root)
     path = child(root, 'protocol.lock.json')
     lock = load_lock(path)
-    require(lock['matrix']['group'] == args.group and lock['matrix']['seeds'] == seeds, 'Wrong group or seeds')
+    require(lock['matrix']['group'] == group and lock['matrix']['seeds'] == seeds, 'Wrong group or seeds')
     require(not (root/'frozen').exists(), 'Frozen protocol is read-only')
     if action == 'test':
         return evaluate_all(path, lock, args)

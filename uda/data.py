@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from datasets import build_dataset
 from datasets.rs_views import VIEWS
 from datasets.uda_dataset import TargetTrainDataset, checked_path
+from uda import srcs
 from uda.config import PROJECT, plan, require
 from utils.inference import check_hiera_size
 
@@ -81,16 +82,18 @@ def _source(task, info):
 class _SourceSamples(Dataset):
     """Scope the Python RNG used by the existing 02H transform to one sample."""
 
-    def __init__(self, dataset):
-        self.dataset = dataset
+    def __init__(self, dataset, attempts=1):
+        self.dataset, self.attempts = dataset, attempts
 
     def __len__(self):
         return len(self.dataset)
 
     def __getitem__(self, key):
-        index, seed = key
+        index, seed, *selected = key
         state = random.getstate()
         try:
+            if selected:
+                return srcs.crop(self.dataset, index, seed, selected[0], self.attempts, _seed)
             random.seed(seed)
             return self.dataset[index]
         finally:
@@ -98,7 +101,8 @@ class _SourceSamples(Dataset):
 
 
 class _Batches:
-    def __init__(self, dataset, role, size, seed, options):
+    def __init__(self, dataset, role, size, seed, options, index=None):
+        self.index = index
         require(type(size) is int and size > 0 and len(dataset), f'{role}: invalid batch size or empty split')
         self.dataset, self.size = dataset, size
         self.seed = _seed(seed, role)
@@ -114,15 +118,60 @@ class _Batches:
         epoch, offset = divmod(delivered, self.length)
         if self.iterator is None or not offset:
             generator = torch.Generator().manual_seed(_seed(self.seed, epoch))
-            order = torch.randperm(len(self.dataset), generator=generator).tolist()
-            keys = [(i, _seed(self.seed, epoch, pos)) for pos, i in enumerate(order) if pos >= offset*self.size]
+            if self.index is None:
+                order = torch.randperm(len(self.dataset), generator=generator).tolist()
+                keys = [(i, _seed(self.seed, epoch, pos)) for pos, i in enumerate(order) if pos >= offset*self.size]
+            else:
+                keys = []
+                for pos in range(offset*self.size, len(self.dataset)):
+                    seed = _seed(self.seed, epoch, pos)
+                    index, selected = self.index.draw(_seed(seed, 'draw'))
+                    keys.append((index, seed, selected))
             self.iterator = iter(DataLoader(self.dataset, batch_size=self.size, sampler=keys, drop_last=False,
                                             generator=generator, **self.options))
         return next(self.iterator)
 
 
+class TargetBatches(_Batches):
+    """One source epoch per iterator, continuous target sample cursor across all tails."""
+
+    def __init__(self, dataset, size, seed, options, source_size):
+        super().__init__(dataset, 'target', size, seed, options)
+        self.source_size = source_size
+        self.length = (source_size + size - 1) // size
+
+    def position(self, delivered):
+        epoch, batch = divmod(delivered, self.length)
+        cursor = epoch*self.source_size + batch*self.size
+        cycle, offset = divmod(cursor, len(self.dataset))
+        return dict(epoch=cycle, offset=offset, cursor=cursor)
+
+    def batches(self, delivered):
+        cursor = self.position(delivered)['cursor']
+        remaining = self.source_size - (delivered % self.length)*self.size
+        order = None
+        while remaining:
+            keys = []
+            for _ in range(min(self.size, remaining)):
+                cycle, offset = divmod(cursor, len(self.dataset))
+                if order is None or offset == 0:
+                    order = list(range(len(self.dataset)))
+                    random.Random(_seed(self.seed, 'shuffle', cycle)).shuffle(order)
+                keys.append((order[offset], _seed(self.seed, 'weak', cursor)))
+                cursor += 1
+            remaining -= len(keys)
+            yield keys
+
+    def take(self, delivered):
+        if self.iterator is None or delivered % self.length == 0:
+            generator = torch.Generator().manual_seed(_seed(self.seed, delivered))
+            self.iterator = iter(DataLoader(self.dataset, batch_sampler=self.batches(delivered),
+                                            generator=generator, **self.options))
+        return next(self.iterator)
+
+
 class TrainStream:
-    def __init__(self, task, info, source_batch_size, target_batch_size, num_workers, pin_memory):
+    def __init__(self, task, info, source_batch_size, target_batch_size, num_workers, pin_memory, recipe):
         require(type(num_workers) is int and num_workers >= 0, 'Invalid num_workers')
         options = dict(num_workers=num_workers, pin_memory=pin_memory, worker_init_fn=_seed_worker)
         seed = info['seed']
@@ -137,12 +186,19 @@ class TrainStream:
                                     workers=num_workers, spatial_sha256=_digest(train.patch_metadata))
         self._identity = dict(version=1, mode=info['mode'], task_id=info['task_id'], direction=info['name_dataset'],
                               source=self.source_identity)
-        if info['mode'] == 'ema':
-            target = TargetTrainDataset(task, info)
-            self._streams['target'] = _Batches(target, 'target', target_batch_size, seed, options)
+        if info['mode'] == 'uda':
+            require(source_batch_size == target_batch_size and recipe, 'UDA requires paired streams')
+            index = srcs.SourceIndex(train, _digest(self.source_identity), recipe['srcs'], info['task_id'])
+            self.srcs_identity = index.identity
+            self._identity.update(version=2, srcs_sha256=_digest(index.identity))
+            attempts = recipe['srcs']['attempts'] if task['group'] == 'isprs' else 1
+            self._streams['source'] = _Batches(_SourceSamples(train, attempts), 'source', source_batch_size,
+                                               seed, options, index)
+            target = TargetTrainDataset(task, info, cfg['loader']['train'])
+            self._streams['target'] = TargetBatches(target, target_batch_size, seed, options, len(train))
             self._identity['target'] = dict(domain=target.spec['domain'], view=target.spec['view'],
                                             batch_size=target_batch_size, records_sha256=_digest(target.records),
-                                            geometry=deepcopy(task['target_geometry']), photo=target.photo,
+                                            geometry=target.geometry, photo=target.photo,
                                             normalization=deepcopy(task['normalization']))
         self.delivered = 0
 
@@ -186,6 +242,40 @@ class TrainStream:
 
 
 def build_train_stream(task, mode='source_only', seed=2026, source_batch_size=1, target_batch_size=1,
-                       num_workers=0, pin_memory=False, datasets_root=None):
+                       num_workers=0, pin_memory=False, datasets_root=None, recipe=None):
     info = plan(task, mode, seed, datasets_root)
-    return TrainStream(task, info, source_batch_size, target_batch_size, num_workers, pin_memory)
+    return TrainStream(task, info, source_batch_size, target_batch_size, num_workers, pin_memory, recipe)
+
+
+def guard_target_train(root):
+    """Smoke-only file audit. Linux forked loader workers inherit the same guard."""
+    import os
+    import sys
+
+    root = os.path.abspath(root)
+    forbidden = tuple(os.path.join(root, name, 'train') for name in ('ann_dir', 'ann_dir_rgb'))
+
+    def guard(event, args):
+        if event in ('open', 'os.listdir', 'os.scandir', 'os.walk') and args and isinstance(args[0], (str, bytes)):
+            path = os.path.abspath(os.fsdecode(args[0]))
+            if any(path == p or path.startswith(p+os.sep) for p in forbidden):
+                raise RuntimeError(f'Target Train label access forbidden: {path}')
+    sys.addaudithook(guard)
+
+
+def audit_tail(stream):
+    """Read the actual last source and paired target batch without advancing delivery."""
+    source, target = (stream._streams[k] for k in ('source', 'target'))
+    delivered = source.length - 1
+    before = stream.state_dict()
+    for stream_part in (source, target):
+        require(stream_part.iterator is None, 'Tail audit must precede iteration')
+    try:
+        src, tgt = source.take(delivered), target.take(delivered)
+        size = len(source.dataset) - delivered*source.size
+        require(len(src['image']) == len(tgt['image']) == size and src['image'].shape == tgt['image'].shape
+                and set(tgt) == {'image', 'valid_mask', 'meta'}, 'Tail pairing or target access violation')
+        require(before == stream.state_dict(), 'Tail audit changed delivery')
+        return dict(size=size, source=src['meta']['stem'], target=tgt['meta']['sample_id'])
+    finally:
+        source.iterator = target.iterator = None

@@ -8,7 +8,6 @@ domains = {
 }
 
 target_geometry = {'spatial_mode': 'native'}
-target_photometric = {'prob': 0.25, 'brightness_limit': 0.1, 'contrast_limit': 0.1}
 normalization = {
     'pixel_scale': 255.0,
     'mean': [0.485, 0.456, 0.406],

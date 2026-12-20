@@ -1,4 +1,4 @@
-"""Stateless opt-in contracts. Neither hook is registered on the baseline model."""
+"""Stateless opt-in contracts. The feature hook is registered on the baseline model."""
 
 from uda.config import require
 
@@ -18,19 +18,3 @@ def feature_levels(levels, hook=None, role='student', training=False):
                 and x.requires_grad == y.requires_grad and (not x.requires_grad or y is x or not y.is_leaf),
                 'M1 changed shape, dtype, device or gradient contract')
     return values
-
-
-def filter_pixels(confidence, classes, valid, keep, hook=None):
-    if hook is None:
-        return keep
-    require(valid.ndim == 3 and str(valid.dtype) == str(keep.dtype) == 'torch.bool'
-            and str(classes.dtype) == 'torch.int64' and confidence.is_floating_point()
-            and all(x.shape == valid.shape and x.device == valid.device and not x.requires_grad
-                    for x in (confidence, classes, keep)), 'M2 requires detached matching BHW tensors')
-    counts = dict(n_valid=int(valid.sum().item()), n_keep=int(keep.sum().item()))
-    proposed = hook(confidence, classes, valid.clone(), keep, counts)
-    if proposed is None:
-        proposed = keep
-    require(type(proposed) is type(valid) and proposed.shape == valid.shape and proposed.device == valid.device
-            and proposed.dtype == valid.dtype and not proposed.requires_grad, 'Invalid M2 mask')
-    return proposed & valid

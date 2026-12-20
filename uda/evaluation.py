@@ -167,7 +167,7 @@ def evidence(args, task, info):
         from uda.diagnostics import history, selection
         events, state, cfg, identity, _ = history(run)
         require(cfg['task_id'] == info['task_id'] and cfg['mode'] == args.mode and cfg['seed'] == args.seed
-                and cfg.get('run_purpose') != 'probe', 'Wrong replay run')
+                and cfg.get('run_purpose', 'train') in ('train', 'smoke'), 'Wrong replay run')
         require(cfg['selection'] == SELECTION, 'Legacy source selection cannot be replayed as Target Val')
         if not args.datasets_root:
             info.update(plan(task, args.mode, args.seed, cfg['datasets_root']))
@@ -182,7 +182,7 @@ def evidence(args, task, info):
     check_best(best, info, task, record)
     if not record and run:
         require(sha == chosen['best_sha256'] == state['best_sha256'], 'Student digest differs from selection commit')
-        names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'ema' else [])
+        names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'uda' else [])
         identities = run_io.configuration(run, state, *names, reader=read)
         require(best['best'] == chosen['best'] and all(best[k] == v for k, v in identities.items()),
                 'Student does not belong to replay logs')
@@ -279,7 +279,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
         require(len(ds) == replay['val_samples'], 'Target Val replay patch count differs')
         audit.update(validate_replay(replay, tiles, m))
     if args.audit_source:
-        audit.update(exports_verified=True, excluded=['M2', 'target_test', 'training'])
+        audit.update(exports_verified=True, excluded=['teacher', 'target_test', 'training'])
         event('source_audit', **audit)
     torch.cuda.synchronize(device)
     timing.update(end_to_end_s=perf_counter()-start, includes_export=True, warmup='source audit only' if args.audit_source else 'none',
@@ -354,9 +354,9 @@ def verify_result(root, lock, name):
 def run(args, *, restart=False):
     task, info = options(args)
     if args.plan:
-        root = Path(args.manifest).parent if args.manifest else batch_dir('isprs' if info['group'] == 'isprs' else 'goji', [args.seed])
+        root = Path(args.manifest).parent if args.manifest else batch_dir('comparison', [args.seed])
         if args.split != 'target_test':
-            root = Path(EXPERIMENTS)/'replays'
+            root = Path(EXPERIMENTS)/'results'/'li_uda'/'replays'
         print(json.dumps(dict(info, target_test_enabled=args.split == 'target_test', runtime_checked=False, action='plan', split=args.split,
                               selected=eval_paths(info, args.split), formal=False,
                               requires_manifest=args.split == 'target_test',
@@ -365,7 +365,7 @@ def run(args, *, restart=False):
     evidence_tuple = evidence(args, task, info)
     path, sha, best, lock, record, replay = evidence_tuple
     name = key(info['task_id'], args.mode, args.seed)
-    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'replays'
+    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'results'/'li_uda'/'replays'
     dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
     if args.show_dir:
         dest = safe_output(args.show_dir, base if lock else None)

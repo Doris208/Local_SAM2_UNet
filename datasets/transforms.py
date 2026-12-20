@@ -182,3 +182,15 @@ class SegmentationTransform:
         if original_label is not None:
             sample['original_label'] = torch.from_numpy(np.ascontiguousarray(original_label, dtype=np.int64))
         return sample
+
+    def weak_view(self, image, source):
+        """Carry only the footprint through the same geometry. No radiometric validity test."""
+        if self.cat_max_ratio != 1:
+            raise ValueError('Class-constrained target crops are forbidden')
+        sample = self(image, np.ones(image.shape[:2], dtype=np.uint8), source)
+        valid = sample.pop('label').eq(1)
+        sample['valid_mask'] = valid
+        sample['image'].masked_fill_(~valid[None], 0.)
+        for key in ('ignore_pixels', 'all_ignore'):
+            del sample['meta'][key]
+        return sample

@@ -57,9 +57,9 @@ def configuration(root, state, *names, reader=read):
     data['source_identity'] = identity['source']
     if 'selection_identity' in identity:
         data['selection_identity'] = identity['selection_identity']
-    if cfg['mode'] == 'ema':
+    if cfg['mode'] == 'uda':
         adaptation = data['adaptation_identity'] = identity['adaptation']
-        adaptation['recipe'] = cfg['ema']
+        adaptation['recipe'] = cfg['uda']
         identity['stream']['target'] = adaptation['target']
     return {name: data[name] for name in names}
 
@@ -77,11 +77,13 @@ def committed_vals(rows, *, mode=None, legacy=False):
             pending[key] = row
         elif row['event'] == 'checkpoint' and key in pending:
             val = pending.pop(key)
-            require(row['latest'] == dict(iter=step, path='latest.pth') and row['best'] == val['best']
-                    and row.get('target_updates') == val.get('target_updates'), 'Inconsistent validation commit')
-            if (mode or val.get('mode')) == 'ema':
-                require(all(type(e.get('target_updates')) is int for e in (val, row)),
-                        'Missing or invalid EMA target_updates at validation commit')
+            require(row['latest'] == dict(iter=step, path='latest.pth') and row['best'] == val['best'],
+                    'Inconsistent validation commit')
+            if (mode or val.get('mode')) == 'uda':
+                require(all(type(e.get(k)) is int and e[k] == step for e in (val, row)
+                            for k in ('teacher_updates', 'mix_updates'))
+                        and row['mixed_target_pixels'] == val['mixed_target_pixels'] >= step > 0,
+                        'Invalid Mix contribution at validation commit')
             if not legacy:
                 require(ck.valid_digest(row['best_sha256']) and val['eval_split'] == kind
                         and row['selection_sha256'] == val['selection_sha256'] == val['best']['selection_sha256'],
@@ -129,8 +131,6 @@ def compact_row(event, cfg):
     row.update({f'IoU_{name}_pct': pct(r['iou'], 2) for name, r in class_rows(m, cfg)})
     row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
     row.update(is_best=int(event['improved']), best_iter=best['iter'], best_mIoU_pct=pct(best['score'], 2))
-    if cfg['mode'] == 'ema':
-        row['target_updates'] = event['target_updates']
     return row
 
 
@@ -202,7 +202,7 @@ def val_row(event, cfg):
                   'val_tiles', 'val_samples'):
         row[field] = event.get(field)
     row.update(valid_pixels=m['valid_pixels'], val_time_s=event.get('val_time_s'),
-               target_updates=event.get('target_updates') if cfg['mode'] == 'ema' else None,
+               mix_updates=event.get('mix_updates'),
                mode=cfg['mode'], seed=cfg['seed'], direction=cfg['name_dataset'],
                run_id=event['run_id'], timestamp=event['timestamp'])
     if cfg['selection'] == SELECTION:
@@ -232,11 +232,9 @@ def window_line(source, target=None):
     line = f"Iter [{step}/{limit}]  lr {source['lr']:.4e}  eta {eta}  time {speed}  memory {memory}"
     if target is None:
         return line+'  loss '+format_log_value(source.get('mean_step_source'))
-    require(n == target['updates'], 'Source and target windows differ')
-    src, total = target['source_sum'], target['total_sum']
-    keep = pct(target['n_keep']/target['n_valid'], 2)+'%' if target['n_valid'] else 'N/A (0 valid)'
-    line += f'  loss {total/n:.4f}  loss_src {src/n:.4f}  loss_tgt {(total-src)/n:.4f}  keep {keep}'
-    return line if target['target_updates'] else line+'  no target contribution'
+    require(n == target['updates'], 'Source and Mix windows differ')
+    return (line + f"  loss {target['loss_total']:.4f}  loss_src {target['loss_src']:.4f}"
+            f"  loss_mix {target['loss_mix']:.4f}  q {target['q_mean']:.4f}  masked {target['mask_rate']:.2%}")
 
 
 def score_line(m):

@@ -28,7 +28,7 @@ def save(fig, path):
 
 def diagnostic_plots(out, curves, matrix):
     for name, series in curves.items():
-        tr, val, target = (series[k] for k in ('source_train', 'target_val', 'target_unlabeled'))
+        tr, val, target = (series[k] for k in ('source_train', 'target_val', 'mix_train'))
         if not tr:
             continue
         fig = figure(12, 9)
@@ -38,18 +38,18 @@ def diagnostic_plots(out, curves, matrix):
         score.plot([e['iter'] for e in val], [100*e[ck.METRIC] for e in val], 'o-')
         if target:
             x, windows = zip(*[(e['iter'], e['window']) for e in target])
-            for field in ('loss_target', 'loss_total'):
+            for field in ('loss_src', 'loss_mix', 'loss_total'):
                 loss.plot(x, [w[field] for w in windows], label=field)
-            coverage.plot(x, [w['coverage'] for w in windows])
+            coverage.plot(x, [w['q_mean'] for w in windows])
             for i, label in enumerate(matrix['training'][name]['settings']['classes']):
-                classes.plot(x, [w['class_ratios'][i] for w in windows], label=label)
+                classes.plot(x, [w['mix_tgt_hist'][i]/w['mix_tgt_pixels'] for w in windows], label=label)
             classes.legend(fontsize=8)
         else:
             coverage.set_visible(False)
             classes.set_visible(False)
         loss.legend(fontsize=8)
         for ax, title in zip((loss, score, coverage, classes),
-                             ('Loss', 'Target Val tile mIoU (%)', 'Acceptance fraction', 'Accepted class fractions')):
+                             ('Loss', 'Target Val tile mIoU (%)', 'Mean per-image q', 'Mixed target fractions')):
             ax.set(xlabel='Successful step', title=title)
         fig.suptitle(name)
         save(fig, out/(name.replace('/', '_')+'.png'))
@@ -77,10 +77,10 @@ def differences(new, old, *, spectral=None, pending=None):
         require(new['mode'] == old['mode'] and (new['eval_task_id'], old['eval_task_id'], spectral) in SPECTRAL,
                 'Wrong spectral comparison')
     else:
-        require(new['eval_task_id'] == old['eval_task_id'] and (new['mode'], old['mode']) == ('ema', 'source_only'),
+        require(new['eval_task_id'] == old['eval_task_id'] and (new['mode'], old['mode']) == ('uda', 'source_only'),
                 'Wrong adaptation pair')
     row = dict(group=new['group'], task=new['eval_task_id'], seed=new['seed'], reference=old['eval_task_id'],
-               mode=new['mode'] if spectral else 'ema-source_only', changed=spectral or 'method',
+               mode=new['mode'] if spectral else 'uda-source_only', changed=spectral or 'method',
                protocol_id=new['protocol_id'], spatial_sha256=a['spatial_sha256'])
     if spectral:
         if pending:
@@ -120,7 +120,7 @@ def pair_all(records, seeds, not_verified=()):
         identity = (r['data_identity'], r['files_sha256'])
         require(inputs.setdefault(r['eval_task_id'], identity) == identity,
                 f'{name}: Test inputs differ across methods or seeds')
-        if r['mode'] != 'ema':
+        if r['mode'] != 'uda':
             continue
         base = key(r['eval_task_id'], 'source_only', r['seed'])
         if base in records:
@@ -184,7 +184,7 @@ def compare_images(out, records, paths, gains):
                     images.append(im.convert('RGB'))
             view = 'IRRG false color' if records[a]['target']['view'] == 'irrg' else 'RGB true color'
             panel(folder_root/(tile_id+'.png'), images,
-                  [view, 'GT', 'Source Only ('+records[a]['train_task_id']+')', 'EMA ('+tid+')'],
+                  [view, 'GT', 'Source Only ('+records[a]['train_task_id']+')', 'UDA ('+tid+')'],
                   f"{records[a]['direction']} seed {seed} tile {tile_id} | matched pixel grid")
 
 
@@ -205,7 +205,7 @@ def gain_plot(path, group, rows):
     heat.set_xticks(range(len(names)), names, rotation=30, ha='right')
     heat.set_yticks(range(len(rows)), labels)
     fig.colorbar(im, ax=heat, label='IoU gain (pp)')
-    fig.suptitle(group+' | EMA minus Source Only | task / seed')
+    fig.suptitle(group+' | UDA minus Source Only | task / seed')
     save(fig, path)
 
 
@@ -284,7 +284,7 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
     scenes = {r['target']['domain']: sorted({t['tile_id'] for t in r['tiles']})
               for r in records.values() if r['group'] == 'ngmseg'}
     summary = dict(status=status, protocol_id=lock['protocol_id'], scope=matrix['group'], groups=summaries,
-                   missing=missing, ineffective_ema=[], not_verified=unverified, ngmseg_test_tiles=scenes, pairs=len(gains),
+                   missing=missing, not_verified=unverified, ngmseg_test_tiles=scenes, pairs=len(gains),
                    test_informed_design=disclosed, unique_runs=len(train), results=len(records), evidence=evidence)
     write_json(out/'summary.json', summary)
     notes = [f"# 基线汇总 · {matrix['group']} · {status}", '', f"完成 {len(gains)}/{matrix['pairs']} 个配对。",
@@ -298,7 +298,7 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
             changes = [c+' '+('—' if v is None else f'{v:+.3f}') for c, v in zip(CLASSES[g], values)]
             notes.append('  逐类方向宏平均 ΔIoU（百分点）为 '+'，'.join(changes)+'。')
     notes.extend(['', f'NGMSeg 实际目标场景按域去重为 {scenes}。同场景的切片和不同种子不能作为独立地理样本。',
-                  '只比较当前骨干下自训练相对仅源的变化。不能由此推断骨干优劣。类别变化和光谱差值详见 CSV。',
+                  '目标 Val 标签参与选权。只比较完整训练策略，不能将差值归因于单个组件。类别与光谱差值详见 CSV。',
                   '本批目标成绩已用于后续设计，不能再作为未查看的盲测。' if disclosed else
                   '本批目标成绩已报告。后续若用于设计，必须披露并重新界定独立测试。'])
     write_text(out/'summary.md', '\n'.join(notes)+'\n')
@@ -309,7 +309,7 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
         write_json(out/'baseline_snapshot.json', dict(summary, created=timestamp(), lock=lock,
                    results_index={k: str(v) for k, v in paths.items()}))
         write_text(out/'protocol.md', describe(lock))
-        write_text(out/'handover_04.md', '\n'.join(notes+['', '沿用登记协议。M1 接四尺度特征，M2 接教师筛选。'
+        write_text(out/'handover_04.md', '\n'.join(notes+['', '沿用登记协议。'
                     '独立 Target Val 选学生，目标 Train 只使用无标签影像，Target Test 仅用于最终报告。任何协议变更请使用新版本并记录差异。'])+'\n')
         lines = [f'{ck.file_digest(p)}  {p.relative_to(out).as_posix()}' for p in sorted(out.rglob('*')) if p.is_file()]
         lines.append(f"{ck.file_digest(root/'protocol.lock.json')}  {root/'protocol.lock.json'}")

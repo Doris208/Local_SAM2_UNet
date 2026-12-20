@@ -1,4 +1,4 @@
-"""Shared runtime for source supervision, EMA and full-tile evaluation."""
+"""Shared runtime for source supervision, UDA and full-tile evaluation."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -188,8 +188,8 @@ def validate(model, loader, criterion, device, cfg, vis_dir, colors):
 def parameter_groups(model):
     groups = {
         'adapter_prompt_learn': [p for wrapper in model.encoder.blocks for p in wrapper.prompt_learn.parameters()],
-        'rfb': [p for module in (model.rfb1, model.rfb2, model.rfb3, model.rfb4) for p in module.parameters()],
-        'decoder': [p for module in (model.up1, model.up2, model.up3) for p in module.parameters()],
+        **{f'rfb{i}': list(getattr(model, f'rfb{i}').parameters()) for i in range(1, 5)},
+        **{f'up{i}': list(getattr(model, f'up{i}').parameters()) for i in range(1, 4)},
         'main_head': list(model.head.parameters()),
         'side1': list(model.side1.parameters()),
         'side2': list(model.side2.parameters()),
@@ -243,3 +243,33 @@ def state_digest(state):
         digest.update(str((key, tuple(value.shape), value.dtype)).encode())
         digest.update(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
     return digest.hexdigest()
+
+
+def audit_pair(student, teacher, optimizer):
+    from SAM2UNet import RFB_modified
+    channels = (144, 288, 576, 1152)
+    for model in (student, teacher):
+        blocks = [m for m in model.modules() if isinstance(m, RFB_modified)]
+        require(len(blocks) == 4 and all(block is getattr(model, f'rfb{i}')
+                and block.conv_res.conv.in_channels == c and block.conv_res.conv.out_channels == 64
+                for i, (block, c) in enumerate(zip(blocks, channels), 1)), 'Unexpected RFB layout')
+    trained = {id(p) for group in optimizer.param_groups for p in group['params']}
+    require(trained == {id(p) for p in student.parameters() if p.requires_grad}
+            and trained.isdisjoint(id(p) for p in teacher.parameters()), 'Unexpected AdamW membership')
+    return dict(rfb_inputs=list(channels), rfb_outputs=[64]*4, teacher_in_optimizer=False)
+
+
+def save_mix(root, panels, norm, colors):
+    root.mkdir(parents=True, exist_ok=False)
+    names = ('source', 'source_gt', 'target_weak', 'teacher_pseudo', 'C_1_source', 'mix',
+             'K_1_visible', 'masked_input', 'full_Ym', 'student_prediction')
+    for name, tensor in zip(names, panels):
+        data = tensor.detach().cpu().numpy()
+        if data.ndim == 3:
+            image = data.transpose(1, 2, 0)*np.array(norm['std']) + np.array(norm['mean'])
+            pixels = np.rint(image.clip(0, 1)*255).astype(np.uint8)
+        elif data.dtype == np.bool_:
+            pixels = data.astype(np.uint8)*255
+        else:
+            pixels = colorize_labels(data.astype(np.uint8), colors, name)
+        Image.fromarray(pixels).save(root / (name+'.png'))

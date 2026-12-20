@@ -1,4 +1,4 @@
-# Shared engineering defaults. Freeze the comparison budget after the EMA pilot.
+# Shared engineering defaults. Both students use the same successful-update budget.
 seed = 2026
 device = 'cuda'
 precision = 'bf16'

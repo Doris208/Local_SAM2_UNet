@@ -1,0 +1,62 @@
+{
+  "A1": {
+    "direction": "vaihingenIRRG2potsdamIRRG",
+    "run_id": "fdff43b092334250be451f6e4d3cb0fe",
+    "log": "20261218_182846.log.json",
+    "best_iter": 2500,
+    "best_file": "best_mIoU_iter_2500.pth",
+    "val_tile_mIoU": 0.6743104534789838,
+    "selection_sha256": "aa8470bb7ad8fad791e287cc389e6f709b2b4b43017fa1a224e6830cd1abc739",
+    "best_sha256": "b51516aaabf9f24f6fd8e1e3772c2f62e51c7fe2e843dcd1cc30552bb966281e"
+  },
+  "A3": {
+    "direction": "vaihingenIRRG2potsdamRGB",
+    "run_id": "9ce8593794db4810ad713407811453d1",
+    "log": "20261218_204847.log.json",
+    "best_iter": 2500,
+    "best_file": "best_mIoU_iter_2500.pth",
+    "val_tile_mIoU": 0.5941984667107001,
+    "selection_sha256": "f19e84428526e5389708c41d70b45695354df11d9a49926d2d04ea30cde5aabb",
+    "best_sha256": "69069872d66c01321665e14bfbb034b1edef796f68a2a798ddec90d0216a9036"
+  },
+  "A4": {
+    "direction": "potsdamRGB2vaihingenIRRG",
+    "run_id": "c458b8b218034a79a88db0ffc0bedbfe",
+    "log": "20261218_231027.log.json",
+    "best_iter": 9500,
+    "best_file": "best_mIoU_iter_9500.pth",
+    "val_tile_mIoU": 0.5205561971135967,
+    "selection_sha256": "e19d19174f9b40002b0c7b39eeee56bdf9a091890e0a81af6b55c18453f108cf",
+    "best_sha256": "16ff386e2ef96db2b3e603569a10c26d62db3293a368a335cb6cffcb674690db"
+  },
+  "C1": {
+    "direction": "goji30IRRG2goji26IRRG",
+    "run_id": "be1001cc32c44b498a528157936796ef",
+    "log": "20261219_005227.log.json",
+    "best_iter": 4000,
+    "best_file": "best_mIoU_iter_4000.pth",
+    "val_tile_mIoU": 0.5817438408438994,
+    "selection_sha256": "988421b0d72032aea0e04fc5317f07ba8cb53193ef77ca6b9a799b4330690c13",
+    "best_sha256": "d481dca7f01691840ab34737284bf1cf3fd86d44cef7627adb09564ad639f960"
+  },
+  "C2": {
+    "direction": "goji26IRRG2goji30IRRG",
+    "run_id": "37d798f8bbaa442cba8aa97759988d9f",
+    "log": "20261219_021359.log.json",
+    "best_iter": 8500,
+    "best_file": "best_mIoU_iter_8500.pth",
+    "val_tile_mIoU": 0.755223885941423,
+    "selection_sha256": "6881aa1426eb45e21f67963ff178b769601ae184d972cf6c3214927297e02cf3",
+    "best_sha256": "308958e1378ac9fdda64fff2ab5ec465eb7f81c43ca7d1988a9e0a0059a299a7"
+  },
+  "C3": {
+    "direction": "goji26IRRG2goji30RGB",
+    "run_id": "3f55fa2d9c414447b467f3e0ceb5d8d4",
+    "log": "20261219_033438.log.json",
+    "best_iter": 3000,
+    "best_file": "best_mIoU_iter_3000.pth",
+    "val_tile_mIoU": 0.4636091221200981,
+    "selection_sha256": "4dc4c8dbb1689c861a4d59b376ca20bc1bded25426779587b9f8cc77dd100334",
+    "best_sha256": "eedd5d869f833d3c030188dbd4a2cb8350c826ad129a50fa6beef02e03d9464c"
+  }
+}

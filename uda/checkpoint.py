@@ -1,17 +1,17 @@
-"""Versioned Source Only and EMA checkpoints. State checks also run without PyTorch."""
+"""Versioned Source Only and UDA checkpoints. State checks also run without PyTorch."""
 
 from hashlib import sha256
 import math
 from pathlib import Path
 
-from uda import ema
+from uda import mecm
 from uda.config import ALIASES, CLASSES, SELECTION, require
 
 
 FORMAT = 'sam2_unet.source_only'
-FORMATS = {'source_only': FORMAT, 'ema': 'sam2_unet.ema'}
-EMA_FIELDS = ('mode', 'adaptation_identity', 'inference_role', 'run_purpose')
-VERSION = 2
+FORMATS = {'source_only': FORMAT, 'uda': 'sam2_unet.uda'}
+UDA_FIELDS = ('mode', 'adaptation_identity', 'inference_role', 'run_purpose')
+VERSIONS = {'source_only': 2, 'uda': 3}
 METRIC = 'val_tile_mIoU'
 
 
@@ -37,11 +37,11 @@ def identities(cfg, stream, init_sha256, selection_identity):
                   train_samples=len(stream.source_train))
     resume = dict(source=source, selection_identity=selection_identity, mode=cfg['mode'], task_id=cfg['task_id'], direction=cfg['name_dataset'],
                   stream=stream.state_dict()['identity'], log_interval=cfg['logging']['interval'])
-    if cfg['mode'] == 'ema':
-        adaptation = dict(method='ema', task_id=cfg['task_id'], direction=cfg['name_dataset'], group=cfg['group'],
+    if cfg['mode'] == 'uda':
+        adaptation = dict(method='uda', task_id=cfg['task_id'], direction=cfg['name_dataset'], group=cfg['group'],
                           source={k: cfg['source'][k] for k in ('domain', 'view')},
-                          target=resume['stream']['target'], target_size=stream.target_size, recipe=cfg['ema'],
-                          inference_role='student', classes=cfg['classes'])
+                          target=resume['stream']['target'], target_size=stream.target_size, recipe=cfg['uda'],
+                          srcs_sha256=resume['stream']['srcs_sha256'], inference_role='student', classes=cfg['classes'])
         resume.update(adaptation=adaptation, run_purpose=cfg['run_purpose'])
     return source, resume
 
@@ -49,14 +49,16 @@ def identities(cfg, stream, init_sha256, selection_identity):
 def initial_progress(mode='source_only'):
     p = dict(iter=0, attempted_batches=0, source_samples=0, all_ignore_batches=0, fp16_overflow_batches=0,
              consecutive_skips=0, last_val_iter=0, best=None, lr=None, next_lr=None)
-    if mode == 'ema':
-        p.update(target_samples=0, ema_updates=0, target_updates=0, alpha=None)
+    if mode == 'uda':
+        p.update(target_samples=0, teacher_updates=0, mix_updates=0, mixed_target_pixels=0,
+                 no_mix_batches=0, teacher_decay=None)
     return p
 
 
 def check_counts(progress, delivered):
     p = progress
-    require(delivered == p['attempted_batches'] == p['iter'] + p['all_ignore_batches'] + p['fp16_overflow_batches'],
+    require(delivered == p['attempted_batches'] == p['iter'] + p['all_ignore_batches']
+            + p.get('no_mix_batches', 0) + p['fp16_overflow_batches'],
             'Delivered batches disagree with updates and skips')
 
 
@@ -119,15 +121,20 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
     require(not p['fp16_overflow_batches'] or cfg['precision'] == 'fp16', 'Unexpected overflow counter')
     check_counts(p, stream_state['delivered'])
     roles = {'source': (source_size, cfg['data']['train_batch_size'])}
-    if cfg['mode'] == 'ema':
-        roles['target'] = (target_size, cfg['ema']['target_batch_size'])
-        require(type(p['ema_updates']) is int and p['ema_updates'] == n
-                and type(p['target_updates']) is int and 0 <= p['target_updates'] <= n
-                and p['alpha'] == ema.alpha(n, cfg['ema']['alpha_max']), 'EMA progress mismatch')
+    if cfg['mode'] == 'uda':
+        roles['target'] = (target_size, cfg['uda']['target_batch_size'])
+        require(all(type(p[k]) is int and p[k] >= 0 for k in
+                    ('teacher_updates', 'mix_updates', 'mixed_target_pixels', 'no_mix_batches'))
+                and p['teacher_updates'] == p['mix_updates'] == n <= p['mixed_target_pixels']
+                and p['teacher_decay'] == cfg['uda']['teacher_decay'] == .999, 'UDA progress mismatch')
     require(type(stream_state['delivered']) is int and stream_state['positions'].keys() == roles.keys(),
             'Unexpected stream roles or delivery count')
     for role, (size, batch) in roles.items():
-        expected, count = position(size, batch, p['attempted_batches'])
+        expected, count = position(source_size, batch, p['attempted_batches'])
+        if role == 'target':
+            require(batch == cfg['data']['train_batch_size'] and size > 0, 'Incompatible target stream')
+            cycle, offset = divmod(count, size)
+            expected = dict(epoch=cycle, offset=offset, cursor=count)
         actual = stream_state['positions'][role]
         samples = p[role + '_samples']
         require(type(samples) is int and count == samples and actual == expected
@@ -149,16 +156,16 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
 
 def validate_header(payload, kind, mode='source_only'):
     require(mode in FORMATS and isinstance(payload, dict) and payload.get('format') == FORMATS[mode]
-            and type(payload.get('version')) is int and payload['version'] == VERSION and payload.get('kind') == kind
-            and kind in ('best', 'latest'), f'Expected {mode} v{VERSION} {kind}')
+            and type(payload.get('version')) is int and payload['version'] == VERSIONS[mode]
+            and payload.get('kind') == kind and kind in ('best', 'latest'), f'Expected current {mode} {kind}')
     required = {'run_id', 'model_state_dict', 'source_identity', 'selection_identity', 'initialization', 'best'}
     if kind == 'latest':
         required.update(('best_sha256', 'resume_identity', 'effective_config', 'parent', 'progress', 'optimizer', 'scheduler',
                          'scaler', 'stream', 'window', 'rng'))
-    if mode == 'ema':
-        required.update(EMA_FIELDS)
+    if mode == 'uda':
+        required.update(UDA_FIELDS)
         if kind == 'latest':
-            required.update(('teacher_state_dict', 'target_totals', 'diagnostics'))
+            required.update(('teacher_state_dict', 'mix_totals'))
     require(required <= payload.keys() and isinstance(payload['run_id'], str) and payload['run_id']
             and isinstance(payload['model_state_dict'], dict) and payload['model_state_dict'],
             f'Incomplete {kind} checkpoint')
@@ -172,19 +179,20 @@ def validate_header(payload, kind, mode='source_only'):
                                                     for s in (source['protocol'], selection))
             and (payload['best'] is None or payload['best']['selection_sha256'] == selection['sha256']),
             'Invalid Target Val checkpoint identity')
-    if mode == 'ema':
+    if mode == 'uda':
         a, src = payload['adaptation_identity'], payload['source_identity']
         protocol = src['protocol']
         target = a['target']
         direction = '2'.join(ALIASES[spec['domain']] + spec['view'].upper() for spec in (a['source'], target))
-        require(payload['mode'] == a['method'] == 'ema' and payload['run_purpose'] in ('train', 'smoke', 'probe')
+        require(payload['mode'] == a['method'] == 'uda' and payload['run_purpose'] in ('train', 'smoke')
+                and a['recipe']['version'] == 'li-fig2-v1' and valid_digest(a['srcs_sha256'])
                 and payload['inference_role'] == a['inference_role'] == 'student'
                 and a['group'] == src['group'] and a['classes'] == protocol['classes'] == CLASSES[a['group']]
                 and protocol['num_classes'] == 5 and a['source'] == {k: protocol[k] for k in ('domain', 'view')}
                 and a['direction'] == direction == selection['direction'] and a['task_id'] == selection['task_id']
                 and target['batch_size'] == a['recipe']['target_batch_size']
                 and {'geometry', 'photo', 'normalization'} <= target.keys()
-                and len(target['records_sha256']) == 64, 'Invalid EMA provenance')
+                and len(target['records_sha256']) == 64, 'Invalid UDA provenance')
         if kind == 'latest':
             teacher = payload['teacher_state_dict']
             require(isinstance(teacher, dict) and teacher and teacher is not payload['model_state_dict'],
@@ -193,7 +201,7 @@ def validate_header(payload, kind, mode='source_only'):
             require(all(value is not teacher[k] for k, value in payload['model_state_dict'].items()),
                     'Shared student/teacher checkpoint tensors')
         else:
-            require(payload.keys() == required | {'format', 'version', 'kind'}, 'Unexpected EMA best contents')
+            require(payload.keys() == required | {'format', 'version', 'kind'}, 'Unexpected UDA best contents')
     if kind == 'best':
         ref = payload['best']
         require(isinstance(ref, dict) and type(ref['iter']) is int and ref['iter'] > 0
@@ -233,14 +241,15 @@ def validate_latest(payload, cfg, identity, *, resume=True):
                   'data', 'precision', 'loss', 'evaluation', 'model', 'selection', 'checkpoint', 'logging'):
         require(original[field] == cfg[field], f'Changed training field: {field}')
     adaptation = identity.get('adaptation', {})
-    if cfg['mode'] == 'ema':
-        require(payload['adaptation_identity'] == adaptation and adaptation['recipe'] == original['ema'] == cfg['ema']
+    if cfg['mode'] == 'uda':
+        require(payload['adaptation_identity'] == adaptation and adaptation['recipe'] == original['uda'] == cfg['uda']
+                and adaptation['srcs_sha256'] == stream['identity']['srcs_sha256']
                 and adaptation['target'] == stream['identity']['target']
                 and adaptation['task_id'] == cfg['task_id'] and adaptation['direction'] == cfg['name_dataset']
                 and all(adaptation['target'][k] == cfg['target'][k] for k in ('domain', 'view'))
                 and identity['run_purpose'] == payload['run_purpose'] == cfg['run_purpose'] == original['run_purpose']
                 and identity['log_interval'] == original['logging']['interval'] == cfg['logging']['interval'],
-                'EMA direction, purpose or recipe mismatch')
+                'UDA direction, purpose or recipe mismatch')
     validate_progress(cfg, p, stream, source['train_samples'], resume=resume, target_size=adaptation.get('target_size'))
     if p['best'] and (parent is None or p['best']['iter'] > parent['iter']):
         require(p['best']['run_id'] == payload['run_id'], 'Invalid best owner')
@@ -271,18 +280,13 @@ def validate_latest(payload, cfg, identity, *, resume=True):
             and all(type(v) is int and v >= 0 for row in window['matrix'] for v in row)
             and sum(map(sum, window['matrix'])) == window['valid_pixels']
             and math.isfinite(window['seconds']) and window['seconds'] >= 0, 'Invalid unfinished logging window')
-    if cfg['mode'] == 'ema':
-        weight = cfg['ema']['lambda_target']
-        total, part = payload['target_totals'], window.get('target')
-        ema.validate_stats(total, p['iter'], weight)
-        ema.validate_stats(part, pending, weight)
-        diag = payload['diagnostics']
-        require(total['target_updates'] == p['target_updates']
-                and all(part[k] <= total[k] for k in part if k != 'class_counts')
-                and all(a <= b for a, b in zip(part['class_counts'], total['class_counts']))
-                and set(diag) == {'no_gradient', 'concentrated'}
-                and all(type(v) is int and 0 <= v <= p['iter'] for v in diag.values()),
-                'Inconsistent EMA totals or logging window')
+    if cfg['mode'] == 'uda':
+        total, part = payload['mix_totals'], window['mix']
+        mecm.validate_stats(total, p['iter'])
+        mecm.validate_stats(part, pending)
+        require(total['mix_tgt_pixels'] == p['mixed_target_pixels']
+                and all(all(a <= b for a, b in zip(v, total[k])) if isinstance(v, list)
+                        else v <= total[k] for k, v in part.items()), 'Inconsistent UDA logging window')
 
 
 def referenced_best(latest, parent, load=load_file):
@@ -296,10 +300,10 @@ def referenced_best(latest, parent, load=load_file):
         raise FileNotFoundError(f'Missing or linked best: {path}')
     require(file_digest(path) == latest['best_sha256'], f'Best digest mismatch: {path}')
     mode = latest['effective_config']['mode']
-    payload = load(path, 'best', mode) if mode == 'ema' else load(path, 'best')
+    payload = load(path, 'best', mode) if mode == 'uda' else load(path, 'best')
     validate_header(payload, 'best', mode)
-    if mode == 'ema':
-        require(all(payload[k] == latest[k] for k in EMA_FIELDS), 'Incompatible EMA best identity')
+    if mode == 'uda':
+        require(all(payload[k] == latest[k] for k in UDA_FIELDS), 'Incompatible UDA best identity')
     require(payload['run_id'] == ref['run_id'] and payload['best'] == ref
             and payload['source_identity'] == latest['source_identity']
             and payload['selection_identity'] == latest['selection_identity']
@@ -338,8 +342,8 @@ def publish(work, payload, improved, previous):
         best = {k: payload[k] for k in ('format', 'version', 'run_id', 'source_identity',
                                         'model_state_dict', 'best', 'initialization', 'selection_identity')}
         mode = payload['effective_config']['mode']
-        if mode == 'ema':
-            best.update({k: payload[k] for k in EMA_FIELDS})
+        if mode == 'uda':
+            best.update({k: payload[k] for k in UDA_FIELDS})
         best['kind'] = 'best'
         validate_header(best, 'best', mode)
         current = write_best(work / best['best']['path'], best)

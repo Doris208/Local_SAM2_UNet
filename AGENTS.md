@@ -11,11 +11,11 @@
 
 - 以原版 SAM2-UNet 和原生 PyTorch 为模型与训练基础。训练与独立评价统一使用 `tools/train.py` 和 `tools/test.py`，主线为无人工提示的遥感五类跨域语义分割，优先保留 Hiera 主干、Adapter、RFB、Decoder、三分支深监督以及已有权重加载和 Checkpoint 接口，仅按当前任务的需要适配。[原版 SAM2-UNet](https://github.com/WZH0120/SAM2-UNet)
 - 遥感数据接口与实验管理优先参考 PSSAL-DA。先核查 `mmseg/datasets/`、`mmseg/datasets/pipelines/`、`configs/`、`tools/` 和 `scripts/` 中的实际实现与依赖，优先复用成熟的类别映射、预处理、指标、日志、配置、Checkpoint 管理和可视化，保持实验结果组织方式一致。[Doris208/PSSAL-DA](https://github.com/Doris208/PSSAL-DA)
-- 通用实现可直接复用并保留来源与许可证说明。对依赖 MMSegmentation/MMCV 的实现只提取所需逻辑，适配现有接口。保留当前 Source Only 和 EMA Teacher–Student 统一训练入口，禁止整体迁移框架或擅自增加算法分支。主要参考仓库缺少合适实现时，再定向查阅 MMSegmentation、RS2-SAM2 或 PointSAM。
+- 通用实现可直接复用并保留来源与许可证说明。对依赖 MMSegmentation/MMCV 的实现只提取所需逻辑，适配现有接口。保留 Source Only 和 Li-UDA 统一训练入口，使用同一四 RFB 三头学生，禁止整体迁移框架或擅自增加算法分支。主要参考仓库缺少合适实现时，再定向查阅 MMSegmentation、RS2-SAM2 或 PointSAM。
 
 ## 遥感数据与目录组织
 
-- 使用 Vaihingen、Potsdam 和 NGMSeg 的既有成品，保持 A1–A4、C1–C4 八方向。Source Only 不创建目标 Train 流，EMA 只读目标 Train 无标签影像。目标训练人工 GT 不参与裁剪、筛选、混合或优化。各方法在每个方向和目标视图独立训练，禁止跨方向复用最佳权重。仅按同方向独立 Target Val 影像和 GT 的全图全局 mIoU 严格提升选学生，平分取早。源 Val 仅作独立诊断。锁定完整组后显式执行独立 Target Test 并报告，不用 Test 选权。训练和选权可读公共划分元数据，不枚举或打开 Test 影像和标签。以官方格式和 PSSAL-DA 已验证的实现为依据，保持类别编码、目录约定和标注格式。数据划分、评价协议和切片设置按具体实验确认。
+- 使用 Vaihingen、Potsdam 和 NGMSeg 的既有成品，保持 A1–A4、C1–C4 八方向。Source Only 不创建目标 Train 流，Li-UDA 只读目标 Train 无标签影像。本轮 comparison 仅登记 A1、A3、A4、C1、C2、C3 六对，复用已有 Source Only，只训练六项 UDA。目标训练人工 GT 不参与裁剪、筛选、混合或优化。各方法在每个方向和目标视图独立训练，禁止跨方向复用最佳权重。仅按同方向独立 Target Val 影像和 GT 的全图全局 mIoU 严格提升选学生，平分取早。源 Val 仅作独立诊断。锁定完整组后显式执行独立 Target Test 并报告，不用 Test 选权。训练和选权可读公共划分元数据，不枚举或打开 Test 影像和标签。以官方格式和 PSSAL-DA 已验证的实现为依据，保持类别编码、目录约定和标注格式。数据划分、评价协议和切片设置按具体实验确认。
 - 裁剪、切片等离线数据准备默认分别保留遥感影像与标签的原始文件格式及所需的数据类型。语义分割 GT 可按训练协议转成单通道类别索引，保存时沿用原始文件格式。影像和标签通过文件 stem 配对，各自沿用源文件后缀。
 - 遥感语义分割数据准备默认同时保存单通道类别索引 GT 和 RGB 三通道彩色 GT。索引 GT 用于模型监督与定量评价，RGB GT 用于论文展示与定性核查。两者使用相同的尺寸、文件 stem、裁剪坐标及类别语义，均沿用原始标签文件格式。RGB GT 与后续彩色预测统一使用数据集的 RGB 调色板。
 - 使用用户提供的真实数据开展准备和验证。禁止擅自下载替代数据、创建占位数据或虚构样本统计和实验结果。
