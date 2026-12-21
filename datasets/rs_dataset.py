@@ -9,6 +9,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+from .rs_views import check_band_source
 from .transforms import SegmentationTransform, validate_size
 
 
@@ -152,6 +153,7 @@ class RemoteSensingDataset(Dataset):
             raise ValueError(f'split must be one of {SPLITS}')
         if split == 'train' and not with_labels:
             raise ValueError('Train requires index labels')
+        check_band_source(config, split)
         self.split = split
         self.data_root = Path(config['data_root'] if data_root is None else data_root).resolve()
         self.num_classes = config['num_classes']

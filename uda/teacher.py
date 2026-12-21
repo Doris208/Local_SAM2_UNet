@@ -36,9 +36,12 @@ def aligned(student, teacher, method):
 
 
 def check_teacher(teacher):
-    require(all(not m.training for m in teacher.modules()) and
+    from torch.nn import BatchNorm2d
+
+    require(all(not m.training and (not isinstance(m, BatchNorm2d) or m.track_running_stats)
+                for m in teacher.modules()) and
             all(not p.requires_grad and p.grad is None for p in teacher.parameters()),
-            'Teacher must stay in eval mode without gradients')
+            'Expected resting teacher in eval mode with BN tracking restored and no gradients')
 
 
 def clone_teacher(student, equal=None):
@@ -84,7 +87,7 @@ def update_teacher(student, teacher, decay, torch, audit=False):
         if audit:
             error = torch.stack(errors).max().item()
             require(counts > 0 and error <= 1e-6, 'Teacher formula or BN check failed')
-            return dict(max_error=error, bn_counters=counts, buffers_equal=True, eval_no_grad=True)
+            return dict(max_error=error, bn_counters=counts, buffers_equal=True, restored_eval=True, no_grad=True)
 
 
 def check_tensor(x, shape, device, name):
@@ -109,17 +112,76 @@ def reliability(confidence, valid, ok, threshold):
     return q, num, den, num / den if den else None
 
 
-def predict(teacher, image, valid, cfg):
-    import torch
-    from uda.runtime import autocast
+ACTIVE_HEADS = {'rfb1', 'rfb2', 'rfb3', 'rfb4', 'up1', 'up2', 'up3'}
 
-    teacher.eval()
+
+def paired_bn(student, teacher):
+    from torch.nn import BatchNorm2d
+
     check_teacher(teacher)
-    with torch.no_grad():
-        with autocast(cfg['precision']):
-            outputs = teacher(image, role='teacher')
-        check_heads(outputs, image, 'teacher')
-        return pseudo(outputs[0], valid)
+    modules = dict(teacher.named_modules())
+    pairs = {}
+    for name, layer in student.named_modules():
+        # up4 is registered but absent from SAM2UNet.forward.
+        if name.partition('.')[0] not in ACTIVE_HEADS or not isinstance(layer, BatchNorm2d):
+            continue
+        peer = modules[name]
+        require(layer.training and layer.track_running_stats and isinstance(peer, BatchNorm2d)
+                and peer.track_running_stats and peer.num_features == layer.num_features,
+                f'Unmatched active student BN: {name}')
+        pairs[name] = (layer, peer)
+    require({k.partition('.')[0] for k in pairs} == ACTIVE_HEADS, 'Incomplete RFB/decoder BN coverage')
+    return pairs
+
+
+def predict(teacher, image, valid, cfg, pairs, trace):
+    import torch
+    from uda.runtime import autocast, state_digest
+
+    check_teacher(teacher)
+    audit = cfg['run_purpose'] == 'smoke'
+    keep = valid.flatten(1).any(1)
+    # A valid image can contribute to batch statistics even if ClassMix excluded its pair.
+    weak = image[keep]
+    require(len(weak) > 0 and pairs, 'Empty target BN batch or selection')
+    flags = {bn: (bn.training, bn.track_running_stats) for _, bn in pairs.values()}
+    hits, handles = [], []
+
+    def observe(layer, inputs, name):
+        x = inputs[0]
+        require(x.numel() > x.size(1), f'{name}: target BN needs B*H*W > 1')
+        require(layer.training and not layer.track_running_stats and not torch.is_grad_enabled(),
+                f'{name}: expected target batch statistics without gradients')
+        hits.append(name)
+
+    if audit:
+        before = state_digest(teacher.state_dict())
+    try:
+        with torch.no_grad():
+            for name, (_, bn) in pairs.items():
+                bn.training, bn.track_running_stats = True, False
+                handles.append(bn.register_forward_pre_hook(
+                    lambda layer, inputs, key=name: observe(layer, inputs, key)))
+            require(all(m.training == (m in flags) for m in teacher.modules()), 'Unexpected teacher mode')
+            with autocast(cfg['precision']):
+                outputs = teacher(weak, role='teacher')
+            require(len(hits) == len(pairs) and set(hits) == pairs.keys(), 'Incomplete target BN forward')
+            check_heads(outputs, weak, 'teacher')
+            labels, confidence = pseudo(outputs[0], valid[keep])
+            full_labels = labels.new_full(valid.shape, 255)
+            full_conf = confidence.new_zeros(valid.shape)
+            full_labels[keep], full_conf[keep] = labels, confidence
+            return full_labels, full_conf
+    finally:
+        for handle in handles:
+            handle.remove()
+        for bn, original in flags.items():
+            bn.training, bn.track_running_stats = original
+        check_teacher(teacher)
+        if audit:
+            require(before == state_digest(teacher.state_dict()), 'Teacher mutated during pseudo prediction')
+            trace.update(target_bn_hits=hits, teacher_unchanged=True, pseudo_no_grad=True,
+                         bn_restored=all(bn.track_running_stats for bn in flags))
 
 
 def check_heads(outputs, image, role):

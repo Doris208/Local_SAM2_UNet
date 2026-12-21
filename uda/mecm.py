@@ -84,7 +84,7 @@ def histogram(labels):
     return torch.bincount(labels, minlength=5).tolist()
 
 
-def prepare(source, target, model, cfg, device, delivered, norm, trace, visualize):
+def prepare(source, target, model, cfg, device, delivered, norm, trace, visualize, bn_pairs):
     import torch
     recipe = cfg['uda']
     xs, ys = source['image'].to(device), source['label'].to(device)
@@ -104,7 +104,7 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
     trace.update(excluded=reasons, mixed_indices=indices)
     if not indices:
         return None
-    yt, conf = teacher.predict(model, xt, vt, cfg)
+    yt, conf = teacher.predict(model, xt, vt, cfg, bn_pairs, trace)
     trace['teacher_attempted'] = True
     q, num, den, batch_q = teacher.reliability(conf, vt, ok, recipe['pseudo_threshold'])
     if batch_q is None:
@@ -124,6 +124,10 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
     hist = histogram(ym[tgt])
     target_count = sum(hist)
     stats = empty_stats()
+    high = vt & (conf >= recipe['pseudo_threshold'])
+    stats.update(teacher_images=int(has_target.sum()), target_pixels=vt.numel(),
+                 high_hist=histogram(yt[high]), source_hist=histogram(ys[ys != 255]),
+                 mix_src_hist=histogram(ym[src]))
     stats.update(reasons, updates=1, mix_updates=1, images=len(xs), pairs=len(indices), q_sum=q.sum().item(),
                  confidence_sum=conf[vt].sum().item(), target_valid_pixels=int(vt.sum()),
                  pseudo_hist=histogram(yt[vt]), mix_tgt_hist=hist,
@@ -161,7 +165,8 @@ def reduce_ce(ce, valid, c, batch_q, *, audit=False):
         source_sum, target_sum = ce.detach()[src].sum(), ce.detach()[tgt].sum()
         torch.testing.assert_close(loss.detach(), (source_sum + batch_q * target_sum) / n)
         torch.testing.assert_close(target, batch_q * target_sum / n)
-    return loss, dict(mix_valid_pixels=n, target_loss_sum=target.item())
+    return loss, dict(mix_valid_pixels=n, target_loss_sum=target.item(),
+                      mix_source_loss_sum=((ce.detach() * src.float()).sum() / n).item())
 
 
 def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
@@ -207,7 +212,8 @@ def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
 
 def empty_stats():
     return dict(updates=0, mix_updates=0, images=0, pairs=0, q_sum=0., confidence_sum=0., target_valid_pixels=0,
-                pseudo_hist=[0]*5, mix_tgt_hist=[0]*5, mix_src_pixels=0, mix_tgt_pixels=0, mix_valid_pixels=0,
+                teacher_images=0, target_pixels=0, high_hist=[0]*5, source_hist=[0]*5,
+                mix_src_hist=[0]*5, mix_source_loss_sum=0., pseudo_hist=[0]*5, mix_tgt_hist=[0]*5, mix_src_pixels=0, mix_tgt_pixels=0, mix_valid_pixels=0,
                 high_conf_pixels=0, reliability_pixels=0, batch_q_sum=0., positive_target_updates=0,
                 effective_target_pixels=0., effective_tgt_hist=[0.]*5, target_loss_sum=0.,
                 source_sum=0., mix_sum=0., total_sum=0., head_sums=[0.]*3, srcs_draws=[0]*5, crop_hits=0,
@@ -234,6 +240,14 @@ def validate_stats(s, steps):
             default = default[0]
         require(all((type(v) is int if type(default) is int else type(v) in (float, int))
                     and math.isfinite(v) and v >= 0 for v in values), f'Invalid Mix statistic: {key}')
+    require(s['pairs'] <= s['teacher_images'] <= s['images']
+            and s['teacher_images'] <= s['target_valid_pixels'] <= s['target_pixels']
+            and sum(s['mix_src_hist']) == s['mix_src_pixels']
+            and s['high_conf_pixels'] <= sum(s['high_hist'])
+            and all(x <= y for x, y in zip(s['high_hist'], s['pseudo_hist']))
+            and all(x <= y for x, y in zip(s['mix_src_hist'], s['source_hist']))
+            and math.isclose(s['mix_source_loss_sum'] + s['target_loss_sum'], s['mix_sum'], rel_tol=2e-6),
+            'Invalid target BN, class histogram or mix CE evidence')
     positive, effective = s['positive_target_updates'], s['effective_target_pixels']
     require(s['high_conf_pixels'] <= s['reliability_pixels'] <= s['target_valid_pixels']
             and s['mix_tgt_pixels'] <= s['reliability_pixels']
@@ -259,12 +273,39 @@ def validate_stats(s, steps):
                 and s['effective_tgt_hist'] == [q*v for v in s['mix_tgt_hist']], 'Wrong batch weight')
 
 
+def batch_observation(s):
+    return dict(size=s['images'], bn_size=s['teacher_images'], q_B=s['batch_q_sum'],
+                valid_fraction=s['target_valid_pixels']/s['target_pixels'],
+                confidence=s['confidence_sum']/s['target_valid_pixels'])
+
+
+def check_observations(batches, stats):
+    require(len(batches) == stats['updates'] and all(
+        type(b['size']) is int and type(b['bn_size']) is int and 0 < b['bn_size'] <= b['size']
+        and 0 < b['valid_fraction'] <= 1 and 0 <= b['confidence'] <= 1 and 0 <= b['q_B'] <= 1
+        for b in batches) and sum(b['size'] for b in batches) == stats['images']
+        and sum(b['bn_size'] for b in batches) == stats['teacher_images']
+        and math.isclose(sum(b['q_B'] for b in batches), stats['batch_q_sum']),
+        'Invalid target batch observations')
+
+
 def summarize(s):
     n = s['updates']
     validate_stats(s, n)
     if not n:
         return dict(s)
-    return dict(s, loss_src=s['source_sum']/n, loss_mix=s['mix_sum']/n, loss_total=s['total_sum']/n,
+    def shares(hist):
+        total = sum(hist)
+        return [v / total if total else None for v in hist]
+
+    return dict(s, teacher_batch_mean=s['teacher_images']/n, target_batch_mean=s['images']/n,
+                target_valid_fraction=s['target_valid_pixels']/s['target_pixels'],
+                teacher_class_fraction=shares(s['pseudo_hist']), source_class_fraction=shares(s['source_hist']),
+                high_fraction_by_class=[h/v if v else None for h, v in zip(s['high_hist'], s['pseudo_hist'])],
+                effective_target_class_fraction=shares(s['effective_tgt_hist']),
+                effective_mix_hist=[a+b for a, b in zip(s['mix_src_hist'], s['effective_tgt_hist'])],
+                loss_mix_source=s['mix_source_loss_sum']/n,
+                loss_src=s['source_sum']/n, loss_mix=s['mix_sum']/n, loss_total=s['total_sum']/n,
                 loss_src_main=s['head_sums'][0]/n, loss_src_aux1=s['head_sums'][1]/n,
                 loss_src_aux2=s['head_sums'][2]/n, q_mean=s['q_sum']/s['images'],
                 confidence_mean=s['confidence_sum']/s['target_valid_pixels'],

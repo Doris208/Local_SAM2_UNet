@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import Dataset
 
 from datasets.rs_dataset import read_raster
-from datasets.rs_views import VIEWS, train_images
+from datasets.rs_views import VIEWS, check_band_source, train_images
 from datasets.transforms import SegmentationTransform, validate_size
 from uda.config import require
 from utils.inference import check_hiera_size
@@ -73,6 +73,12 @@ def image_records(mount, spec, task_id):
                       image_suffix='.tif', channel_order=channels)
         yield from train_images(config, root)
     else:
+        if spec['dataset'] == 'potsdam' and view == 'irrg':
+            config = checked_path(mount, root / 'metadata' / 'irrg.json')
+            info = json.loads(config.read_text(encoding='utf-8'))
+            require(info['dataset_name'] == spec['dataset'] and info['view'] == view
+                    and info['channel_order'] == spec['channel_order'], 'Potsdam target view mismatch')
+            check_band_source(info, 'train')
         index = checked_path(mount, root / 'metadata' / f'train_images_{view}.jsonl')
         with index.open(encoding='utf-8') as stream:
             for line, text in enumerate(stream, 1):

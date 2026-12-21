@@ -51,8 +51,11 @@ def same(a, b, left, right, field):
 def compare_training(matrix, runs):
     first = next(iter(runs))
     initial = runs[first]['source_identity']['initialization_sha256']
-    spaces = {}
+    spaces, recipes = {}, {}
     for name, run in runs.items():
+        cfg = matrix['training'][name]['settings']
+        require(recipes.setdefault(run['mode'], cfg['recipe_sha256']) == cfg['recipe_sha256'],
+                f'{name}: common training recipe differs between directions')
         sha = run['source_identity']['initialization_sha256']
         same(first, name, initial, sha, 'initialization_sha256')
         require(re.fullmatch('[0-9a-f]{64}', sha) and sha == run['initialization']['sha256'],

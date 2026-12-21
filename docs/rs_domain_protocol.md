@@ -36,7 +36,7 @@ python tools/train.py configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py -
 | ZN_26 | `mydataset/processed/26` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
 | HN_30 | `mydataset/processed/30` | `metadata/<view>.json` | `metadata/train_images_<view>.jsonl` |
 
-- IRRG 为 NIR、Red、Green，目录为 `img_dir`。RGB 为 Red、Green、Blue，目录为 `rgb_dir`。保持原始存储顺序。Vaihingen 仅 IRRG。
+- IRRG 为 NIR、Red、Green，目录为 `img_dir`。RGB 为 Red、Green、Blue，目录为 `rgb_dir`。解码按成品存储顺序，不做 BGR 转换。Vaihingen 仅 IRRG。
 - ISPRS 五类依次为 impervious_surface、building、low_vegetation、tree、car。NGMSeg 五类依次为 goji、vegetation、building、water、road。各组独立，源监督 ID 为 0–4 或 255。源标签映射和尺寸来自选定配置。NGMSeg 使用成品确认的 raw 或 reduced 编码。
 - 源域使用有标签 Train。源 Val 可以通过 `source_val` 单独诊断。Source Only 不加载目标 Train，UDA 只用上表的纯影像清单和对应 Train 影像。两种方法均禁止使用目标 Train 人工 GT 做优化、裁剪、筛选或混合。
 - 所有方向均单独解析目标有标签视图。A1 读取 Potsdam 的 `metadata/irrg.json`、`img_dir/val` 和 `ann_dir/val`。目标 Val 使用原生窗口，按 tile 和 stem 排序，batch 为 1。仅按该方向 Target Val 全图全局 mIoU 选学生。目标 Val 人工标注参与模型选择。独立 Target Test 仅在完整组锁定后用于最终评价。
@@ -123,7 +123,7 @@ Vaihingen 从 `patch_metadata.csv` 读取文件名、tile ID、尺寸及坐标�
 
 ## Potsdam
 
-从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。共用 R、G 波段分别统计逐像元绝对误差均值、最大值和变化数。任一均值超过 5 个灰度级即暂停检查。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 Vaihingen 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗。按既定协议在分配后整幅排除 6_7、4_12，RGB、IRRG 和 GT 同步排除，其他图幅不重新分配。实际计数以已发布清单为准。源域 Train 使用 512×512 裁剪，Val/Test 为 Whole 原窗。
+从 `2_Ortho_RGB.zip`、`3_Ortho_IRRG.zip` 和指定 GT 包按整数行列对匹配。三组必须各有相同的 38 幅 6000×6000 TIFF。另需同目录的 `4_Ortho_RGBIR.zip` 和可解码 PackBits 的 tifffile、imagecodecs（只用于离线制备）。[ISPRS 说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/2d-sem-label-potsdam.aspx)定义 RGBIR 为 R/G/B/NIR。以同坐标四波段原图为参照，逐像元核对 RGB、NIR 及旧三通道包。现有旧包出现 NIR/G/B，缺少 R，不能通过单图换序恢复。只从四波段原图按 4、1、2 提取 IRRG，要求与 RGB 的 R、G 完全一致。未知组合或地理参考不匹配即停止。原图的配对统计保留在 `tile_manifest.csv`，不表示重建后的波段顺序。成品的来源、实际映射及摘要见 `metadata/irrg.json`、`metadata/files.csv` 和 `metadata/dataset_summary.json`。存在 GeoTIFF 或世界文件时记录并比对空间信息。按数值升序后用独立的 `random.Random(2026)` 打乱一次，依次分 23、8、7 幅。复用 Vaihingen 的原生 1024×1024 窗口、步长 768、末窗贴边及 TIFF 回读。每轴 8 个起点，末点 4976。每图 64 窗。按既定协议在分配后整幅排除 6_7、4_12，RGB、IRRG 和 GT 同步排除，其他图幅不重新分配。实际计数以已发布清单为准。源域 Train 使用 512×512 裁剪，Val/Test 为 Whole 原窗。
 
 两城市按完整 GT 处理。Potsdam 的 COMPLETE 源自用户确认，程序单独记录真实文件名、成员、黑色像元、颜色直方图和回读结果。白、蓝、青、绿、黄、红、黑依次是 0–5、255。红色 Clutter 保存在物理 GT，只在读取时把 5 映射到 255。五个有效类别为不透水面、建筑、低矮植被、树、汽车。不做形态学处理或重采样。边界筛查统计每个窗口中宽 1–12 像元、两端为不同类别的水平黑色间隙，达到 100 处列出窗口供复核。该提示不能鉴定 GT 版本。预览并排保存 RGB 影像与原窗 GT，保留黑色不变。
 
@@ -145,10 +145,10 @@ IRRG、RGB、索引 GT、ndvi_dir、ndre_dir、cire_dir 六模态必须齐全。
 python -B tools/prepare_rs_datasets.py --verify-loader --help
 ```
 
-已发布成品无需重新生成。另行授权准备数据时，Vaihingen 使用 `tools/prepare_vaihingen.py` 和固定 area 清单。Potsdam 与 NGMSeg 使用 `tools/prepare_rs_datasets.py --datasets-root ROOT`，默认 `--inspect-only`，显式 `--prepare` 在同一文件系统暂存核对后发布，`--verify-only` 从原始输入独立复验。Potsdam 按实际完整标签包传 `--potsdam-label-zip`，各阶段保持 `--potsdam-exclude-tiles 6_7 4_12`。NGMSeg 保持原编码，必要时明确 `--ngmseg-label-encoding`。仅用 `--training-datasets-root` 传入部署挂载前缀，禁止覆盖已有成品。
+Potsdam 旧版 `processed.zip` 含错误的 IRRG，不能覆盖已修复的 `processed` 目录。同步时将修复的 `img_dir` 子目录与 `metadata/irrg.json`、`metadata/files.csv`、`metadata/dataset_summary.json` 配套使用。`band_source.splits` 仅列出已重建的划分，其他划分的 IRRG 将被拒绝加载。另行授权准备数据时，Vaihingen 使用 `tools/prepare_vaihingen.py` 和固定 area 清单。Potsdam 与 NGMSeg 使用 `tools/prepare_rs_datasets.py --datasets-root ROOT`，默认 `--inspect-only`，显式 `--prepare` 在同一文件系统暂存核对后发布，`--verify-only` 从原始输入独立复验。Potsdam 按实际完整标签包传 `--potsdam-label-zip`，各阶段保持 `--potsdam-exclude-tiles 6_7 4_12`。NGMSeg 保持原编码，必要时明确 `--ngmseg-label-encoding`。仅用 `--training-datasets-root` 传入部署挂载前缀，禁止覆盖已有成品。
 
 ## 参考与差异
 
 - [PSSAL-DA 5207da9](https://github.com/Doris208/PSSAL-DA/tree/5207da941d0781b24525f129ee25b9d9b8aa7a94) 的 `tools/convert_datasets/goji.py`、`mmseg/datasets/goji_meta.py`、`goji.py`、`pipelines/loading.py`、`tools/convert_goji_labels_to_rgb.py` 和 `configs/hrda/pssalda_26irrg2_30rgb_ablation_common.py` 用于核对目录、命名、两种编码及颜色。这里独立留出 Test，目标影像清单不读 GT。
-- [SSRS GLGAN](https://github.com/sstary/SSRS/tree/main/GLGAN) 的 `utils.py`、`GLGAN_PIRRG2VIRRG.py`、`GLGAN_PRGB2VIRRG.py`、`GLGAN_VIRRG2PRGB.py` 用于核对颜色和方向。直接读取两个三通道包，不沿用四通道重排、旧划分和边界标签规则。
+- [SSRS GLGAN](https://github.com/sstary/SSRS/tree/main/GLGAN) 的 `utils.py`、`GLGAN_PIRRG2VIRRG.py`、`GLGAN_PRGB2VIRRG.py`、`GLGAN_VIRRG2PRGB.py` 用于核对颜色和方向。本项目以 RGBIR 实测配对为准。
 - [ISPRS 影像说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/2d-sem-label-potsdam.aspx) 与 [评价说明](https://www.isprs.org/resources/datasets/benchmarks/UrbanSemLab/semantic-labeling.aspx) 供查阅。

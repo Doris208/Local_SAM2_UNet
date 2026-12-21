@@ -9,8 +9,8 @@ import re
 
 from uda import checkpoint as ck
 from uda.config import (COMPARISON_TASKS, EXPERIMENTS, FORMAL_ITERS, PROJECT, MODES, SELECTION,
-                        budget_tag, list_configs, plan, require)
-from uda.train_config import UDA_VERSION, INCOMPATIBLE, check_recipe
+                        budget_tag, list_configs, method_tag, plan, require)
+from uda.train_config import UDA_VERSION, INCOMPATIBLE, check_common, check_recipe
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
 
@@ -18,8 +18,8 @@ from utils.metrics import MulticlassConfusion
 GROUPS = {'isprs': ('isprs',), 'goji': ('ngmseg',), 'comparison': ('isprs', 'ngmseg')}
 REFERENCE = PROJECT / 'configs/source_only_comparison.json'
 HISTORICAL_SOURCE_ITERS = 10_000  # Read-only audit of the original Source Only manifest.
-RESULTS = Path(EXPERIMENTS) / 'results' / 'li_uda' / budget_tag(FORMAL_ITERS)
-LOCK_VERSION = 6
+RESULTS = Path(EXPERIMENTS) / 'results' / 'uda_targetbn_warm' / budget_tag(FORMAL_ITERS)
+LOCK_VERSION = 7
 SCORES = ('mIoU', 'mF1', 'OA', 'mAcc', 'mPrecision')
 SOURCE_FIELDS = ('group', 'model', 'seed', 'precision', 'deterministic', 'cudnn_benchmark', 'data',
                  'runner', 'optimizer', 'lr_scheduler', 'loss', 'evaluation', 'selection')
@@ -347,11 +347,15 @@ def check_matrix(manifest, *, require_positive=True):
                 and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid training record')
         job = matrix['training'][origin]
         cfg = job['settings']
+        check_common(cfg)
+        require(('--warm-source' in job['command']) == (mode == 'source_only')
+                and cfg['lr_scheduler'] == r['source_identity']['lr_scheduler'],
+                '训练日程不匹配，只作整体方案参照')
         require(job['action'] == 'train' and job.get('command')
                 and cfg['runner']['max_iters'] == cfg['lr_scheduler']['T_max'] == FORMAL_ITERS
                 and r['diagnostic']['iter'] == r['source_identity']['runner']['max_iters'] == FORMAL_ITERS
                 and r['source_identity']['lr_scheduler']['T_max'] == FORMAL_ITERS
-                and r['diagnostic']['experiment_id'] == cfg['experiment_id'] == f'{tid}_{mode}_{budget_tag(FORMAL_ITERS)}',
+                and r['diagnostic']['experiment_id'] == cfg['experiment_id'] == f'{tid}_{method_tag(mode, True)}_{budget_tag(FORMAL_ITERS)}',
                 f'{name}: expected an independent full {budget_tag(FORMAL_ITERS)} training run')
         if mode == 'source_only':
             paired = f'{tid}/uda/{seed}'
@@ -364,8 +368,12 @@ def check_matrix(manifest, *, require_positive=True):
         if run['mode'] == 'uda':
             cfg = matrix['training'][name]['settings']
             check_recipe(cfg.get('uda'), cfg['data']['train_batch_size'])
-            require(run['adaptation_identity']['recipe'] == cfg['uda'] and cfg['run_purpose'] == 'train'
-                    and run['diagnostic'].get('uda_version') == UDA_VERSION, INCOMPATIBLE)
+            require(run['adaptation_identity']['recipe_sha256'] == cfg['recipe_sha256']
+                    and run['adaptation_identity']['ablation'] == cfg['ablation']
+                    and run['adaptation_identity']['recipe'] == cfg['uda'] and cfg['run_purpose'] == 'train'
+                    and run['diagnostic'].get('uda_version') == UDA_VERSION
+                    and run['diagnostic']['recipe_sha256'] == cfg['recipe_sha256']
+                    and run['diagnostic']['ablation'] == cfg['ablation'], INCOMPATIBLE)
             check_mix_best(name, run, require_positive=require_positive)
     return compare_training(matrix, runs)
 
@@ -377,7 +385,7 @@ def validate_registration(data):
         job = data['matrix']['training'][name]
         cfg = job['settings']
         task = tasks[run['train_task_id']]
-        info = plan(task, run['mode'], run['seed'])
+        info = plan(task, run['mode'], run['seed'], warm_source=True)
         check_source(run['source_identity'], info, task)
         identity = run['selection_identity']
         check_selection(identity, info, task)

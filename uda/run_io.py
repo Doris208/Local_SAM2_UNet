@@ -167,6 +167,15 @@ def history_table(records, cfg):
     return label+' history (%, class columns show IoU)\n'+text_table(headers, values)
 
 
+def tree_errors(metrics, classes):
+    if 'tree' not in classes:
+        return {}
+    row = metrics['confusion_matrix'][classes.index('tree')]
+    total = sum(row)
+    return {name: row[classes.index(name)] / total if total else None
+            for name in ('low_vegetation', 'impervious_surface', 'building') if name in classes}
+
+
 def validation_block(event, cfg):
     """Render committed student metrics without inferring current file availability."""
     m, best = event['metrics'], event['best']
@@ -184,6 +193,10 @@ def validation_block(event, cfg):
              f"{spec['view'].upper()} | Student | {cfg['task_id']} {cfg['mode']}",
              'per class results (%)', text_table(('Class', *CLASS_SCORES, 'Support'), rows, labels=True),
              '', 'Summary (%)', text_table(SCORES, [[display(m[k]) for k in SCORES]])]
+    lines.append('Confusion (GT rows, prediction columns) ' + str(m['confusion_matrix']))
+    errors = tree_errors(m, cfg['classes'])
+    if errors:
+        lines.append('Tree errors (%)  ' + '  '.join(f'{k} {display(v)}' for k, v in errors.items()))
     grouped = grouped_scores(m, cfg)
     if grouped:
         lines.append('  '.join(f'{k} {display(v)}' for k, v in grouped.items()))
@@ -248,7 +261,7 @@ def window_line(source, target=None):
     eta = str(timedelta(seconds=round(seconds*(limit-step)/n))) if seconds else 'N/A'
     mem = source.get('peak_allocated_mib')
     memory = f'{mem:.0f}MiB' if mem is not None else 'N/A'
-    line = f"Iter [{step}/{limit}]  lr {source['lr']:.4e}  eta {eta}  time {speed}  memory {memory}"
+    line = f"Iter [{step}/{limit}]  lr {source['lr']:.4e}  next_lr {source['next_lr']:.4e}  eta {eta}  time {speed}  memory {memory}"
     if target is None:
         return line+'  loss '+format_log_value(source.get('mean_step_source'))
     require(n == target['updates'], 'Source and Mix windows differ')
@@ -256,6 +269,9 @@ def window_line(source, target=None):
             f"  loss_mix {target['loss_mix']:.4f}  q_mean {target['q_mean']:.5g}"
             f"  batch_q_mean {target['batch_q_mean']:.5g}  positive_target_updates {target['positive_target_updates']}/{n}"
             f"  effective_target_fraction {target['effective_target_fraction']:.5g}"
+            f"  target_batch {target['target_batch_mean']:.3g}  BN_batch {target['teacher_batch_mean']:.3g}"
+            f"  valid {target['target_valid_fraction']:.4f}  confidence {target['confidence_mean']:.4f}"
+            f"  loss_mix_source {target['loss_mix_source']:.5g}"
             f"  loss_mix_target {target['loss_mix_target']:.5g}  teacher_decay {source['teacher_decay']:.7g}")
 
 

@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from uda import checkpoint as ck, teacher, mecm, run_io
 from uda.config import PROJECT, BASES, require
-from uda.train_config import UDA_RECIPE, RECIPE
+from uda.schedule import WarmCosine
+from uda.train_config import UDA_RECIPE, RECIPE, common_recipe
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
 
 
@@ -85,7 +86,6 @@ def run_updates(cfg, stream, p, session):
         events = advance(p, stream.delivered, size, skipped, cfg)
         if not skipped:
             session.after_update()
-            p.update(lr=lr, next_lr=session.lr)
         elapsed = perf_counter() - start
         session.record_batch(source, size, valid, skipped, losses, lr, elapsed)
         del pair, source, target
@@ -158,6 +158,7 @@ class Session:
         self.validations = []
         self.pending_val = None
         self.history_status = 'pending'
+        self.first_batch = True
         self.source_sum = 0.
         self.audit_model = cfg['trace_batches'] and cfg['runner']['max_iters'] <= 4
         self.generators = {'target_val': torch.Generator().manual_seed(cfg['seed'])}
@@ -169,6 +170,7 @@ class Session:
         self.data_wait_s = 0.
         if cfg['mode'] == 'uda':
             self.mix_totals, self.mix_window = mecm.empty_stats(), mecm.empty_stats()
+            self.batch_window = []
             self.audit = cfg['run_purpose'] == 'smoke'
             self.audit_model = self.audit or self.audit_model
             self.norm = stream.source_config['loader']['normalization']
@@ -178,11 +180,13 @@ class Session:
         return self.optimizer.param_groups[0]['lr']
 
     def event(self, event, **values):
-        record = dict(timestamp=timestamp(), event=event, run_id=self.run_id, mode=self.cfg['mode'],
+        record = dict(timestamp=timestamp(), event=event, seed=self.cfg['seed'], run_id=self.run_id, mode=self.cfg['mode'],
                       experiment_id=self.cfg['experiment_id'],
                       task_id=self.cfg['task_id'], direction=self.cfg['name_dataset'], **self.p)
         if self.cfg['mode'] == 'uda':
             record.update(run_purpose=self.cfg['run_purpose'], uda_version=self.cfg['uda']['version'])
+        if 'recipe_sha256' in self.cfg:
+            record.update(recipe_sha256=self.cfg['recipe_sha256'], ablation=self.cfg['ablation'])
         record.update(values)
         line = json.dumps(record, ensure_ascii=False, allow_nan=False)
         self.events.write(line + '\n')
@@ -206,6 +210,15 @@ class Session:
             require(len(matches) == 1, 'Checkpoint does not match pending Target Val')
             val = matches[0]
             self.pending_val = None
+            if self.cfg['mode'] == 'uda' and val['iter'] >= 5000:
+                classes = self.cfg['classes']
+                if 'tree' in classes:
+                    tree = val['metrics']['per_class'][classes.index('tree')]['iou']
+                    if tree is not None and tree <= .01:
+                        self.logger.warning('Target Val Tree IoU <= 1%% at %d', val['iter'])
+                if self.validations and (val['mix_cumulative']['positive_target_updates'] ==
+                                         self.validations[-1]['mix_cumulative']['positive_target_updates']):
+                    self.logger.warning('No positive target weight since last validation at %d', val['iter'])
             self.validations.append(val)
             self.export_history()
             status = [f"{self.work / 'latest.pth'} updated", 'val_history.csv '+self.history_status]
@@ -253,7 +266,8 @@ class Session:
         if self.cfg['mode'] == 'uda':
             from uda.diagnostics import aggregate
             aggregate(rows, self.cfg, identity)
-            require(rows[-1]['mix_totals'] == self.mix_totals and rows[-1]['pending_mix'] == self.mix_window,
+            require(rows[-1]['mix_totals'] == self.mix_totals and rows[-1]['pending_mix'] == self.mix_window
+                    and rows[-1]['pending_target_batches'] == self.batch_window,
                     'Parent windows differ from restored state')
         self.validations = run_io.committed_vals(rows, mode=self.cfg['mode'])
         expected = list(range(self.cfg['evaluation']['interval'], parent['iter']+1, self.cfg['evaluation']['interval']))
@@ -315,13 +329,29 @@ class Session:
             for network, name in ((self.model, 'student'), (self.teacher, 'teacher')):
                 network.register_forward_hook(lambda module, inputs, outputs, role=name: self.calls.append(role))
         schedule = cfg['lr_scheduler']
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer, T_max=schedule['T_max'], eta_min=schedule['eta_min'])
+        if schedule['type'] == 'CosineAnnealingLR':
+            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer, T_max=schedule['T_max'], eta_min=schedule['eta_min'])
+        else:
+            self.scheduler = WarmCosine(self.optimizer, schedule)
         self.scaler = torch.amp.GradScaler('cuda') if cfg['precision'] == 'fp16' else None
         if resume is not None:
             self.restore(resume)
         self.baseline.set_train_mode(self.model, self.pretrained_eval)
+        if cfg['mode'] == 'uda':
+            self.bn_pairs = teacher.paired_bn(self.model, self.teacher)
+            if self.audit:
+                self.student_hits = []
+                for name, (layer, _) in self.bn_pairs.items():
+                    layer.register_forward_hook(lambda m, x, y, key=name:
+                                                self.student_hits.append(key) if m.training else None)
         self.snapshot(task, params)
+        self.logger.info('Selection SHA256 %s | schedule %s | next_lr %.10g | recipe %s',
+                         self.selection_identity['sha256'], schedule, self.lr, cfg.get('recipe_sha256', 'default'))
+        self.logger.info('Train samples source=%d target=%d | normalization %s | declared channels %s | '
+                         'decode=stored order (no BGR swap); physical identity uses dataset provenance',
+                         len(self.stream.source_train), self.stream.target_size if cfg['mode'] == 'uda' else 0,
+                         task['normalization'], {r: cfg[r]['channel_order'] for r in ('source', 'target')})
         self.logger.info('%s  %s  seed %d  batch %d  updates %d  Target Val every %d  %s %s',
                          cfg['name_dataset'], cfg['experiment_id'], cfg['seed'], cfg['data']['train_batch_size'],
                          cfg['runner']['max_iters'], cfg['evaluation']['interval'], self.device, cfg['precision'])
@@ -338,7 +368,8 @@ class Session:
         else:
             self.event('start', source=cfg['source'], max_iters=cfg['runner']['max_iters'], next_lr=self.lr)
         if cfg['mode'] == 'uda' and self.audit:
-            self.event('teacher_check', independent=True, eval_no_grad=True, **self.pair_check)
+            self.event('teacher_check', independent=True, resting_eval=True, no_grad=True,
+                       pseudo_bn=cfg['uda']['teacher_pseudo_bn'], bn_names=sorted(self.bn_pairs), **self.pair_check)
         write_json(self.work / 'run_state.json', self.state)
 
     def restore(self, resume):
@@ -359,6 +390,7 @@ class Session:
             teacher.check_teacher(self.teacher)
             self.mix_totals = resume['mix_totals']
             self.mix_window = resume['window']['mix']
+            self.batch_window = resume['window']['target_batches']
         self.optimizer.load_state_dict(resume['optimizer'])
         self.scheduler.load_state_dict(resume['scheduler'])
         require(self.scheduler.get_last_lr() == [self.lr] and self.lr == self.p['next_lr'], 'Restored lr mismatch')
@@ -387,13 +419,15 @@ class Session:
         base = BASES / ('uda_isprs.py' if task['group'] == 'isprs' else 'uda_goji.py')
         paths = [PROJECT / task['config'], base, RECIPE]
         details = {}
+        if 'recipe_sha256' in self.cfg:
+            details['common_recipe'] = common_recipe(self.cfg)
         if self.cfg['mode'] == 'uda':
             from uda.comparison import spatial_evidence
             paths.append(UDA_RECIPE)
             details['implementation_sha256'] = {
                 name: ck.file_digest(PROJECT / name) for name in (
                     'SAM2UNet.py', 'uda/train_config.py', 'uda/data.py', 'uda/teacher.py', 'uda/mecm.py',
-                    'uda/runner.py', 'uda/runtime.py', 'uda/checkpoint.py', 'utils/losses.py')}
+                    'uda/runner.py', 'uda/runtime.py', 'uda/schedule.py', 'uda/srcs.py', 'uda/checkpoint.py', 'utils/losses.py')}
             details['srcs_index'] = self.stream.srcs_identity
             details['comparison_identity'] = spatial_evidence(
                 self.stream.target_records, self.resume_id['adaptation'], self.run_id)
@@ -407,11 +441,19 @@ class Session:
             initialization=self.initialization, **details))
 
     def update(self, source, target=None):
+        if self.first_batch:
+            for role, batch in (('source', source), ('target', target)):
+                if batch is not None:
+                    image = batch['image']
+                    self.logger.info('First %s batch shape=%s normalized range=[%.5g, %.5g]',
+                                     role, tuple(image.shape), image.min().item(), image.max().item())
+            self.first_batch = False
         if target is not None:
             if self.audit:
                 self.calls.clear()
+                self.student_hits.clear()
             self.batch_stats = None
-            self.trace = dict(teacher_attempted=False, mix_backward=False, mix_committed=False)
+            self.trace = dict(target_batch_size=len(target['image']), teacher_attempted=False, mix_backward=False, mix_committed=False)
             meta = source['meta']
             self.trace.update({k: v.tolist() for k, v in meta.items() if k.startswith('srcs_')})
             if self.cfg['trace_batches']:
@@ -422,7 +464,7 @@ class Session:
             return 0, 'all_ignore', None
         if target is not None:
             prepared = mecm.prepare(source, target, self.teacher, self.cfg, self.device, self.stream.delivered,
-                                    self.norm, self.trace, visualize=self.p['iter'] < 2)
+                                    self.norm, self.trace, visualize=self.p['iter'] < 2, bn_pairs=self.bn_pairs)
             if prepared is None:
                 return valid, 'no_mix', None
         self.optimizer.zero_grad(set_to_none=True)
@@ -443,7 +485,9 @@ class Session:
             self.batch_stats = stats
             if self.audit:
                 require(self.calls == ['teacher', 'student', 'student'], 'Invalid forward count or order')
-                self.trace['forwards'] = list(self.calls)
+                require(self.student_hits == self.trace['target_bn_hits'] * 2,
+                        'Student source/mix BN paths differ from teacher')
+                self.trace.update(forwards=list(self.calls), student_bn_hits=self.student_hits.copy())
             skipped = commit_step(self.optimizer, self.scaler)
             if not skipped:
                 self.trace['mix_committed'] = True
@@ -451,6 +495,7 @@ class Session:
                 self.p['mixed_target_pixels'] += stats['mix_tgt_pixels']
                 mecm.accumulate(self.mix_totals, stats)
                 mecm.accumulate(self.mix_window, stats)
+                self.batch_window.append(mecm.batch_observation(stats))
                 if prepared.panels is not None:
                     self.baseline.save_mix(self.work/'vis'/f"mix_{self.p['iter']+1}", prepared.panels,
                                            self.norm, self.colors)
@@ -468,7 +513,10 @@ class Session:
             self.p['teacher_updates'] += 1
             if self.audit:
                 self.trace['teacher_check'] = evidence
+        used_lr = self.lr
         self.scheduler.step()
+        self.p.update(lr=used_lr, next_lr=self.lr)
+        require(self.scheduler.last_epoch == self.p['iter'], 'Scheduler step mismatch')
         if self.cfg['mode'] == 'uda':
             require(self.scheduler.last_epoch == self.p['teacher_updates'] == self.p['iter'], 'UDA scheduling mismatch')
         self.updates += 1
@@ -511,10 +559,11 @@ class Session:
                    **self.baseline.cuda_memory(self.device))
         if self.cfg['mode'] == 'uda':
             stats = mecm.summarize(self.mix_window)
-            self.event('mix_train', window=stats, loss_src=stats['loss_src'], loss_mix=stats['loss_mix'],
-                       loss_mix_target=stats['loss_mix_target'],
+            self.event('mix_train', window=stats, target_batches=self.batch_window, loss_src=stats['loss_src'], loss_mix=stats['loss_mix'],
+                       loss_mix_source=stats['loss_mix_source'], loss_mix_target=stats['loss_mix_target'],
                        loss_total=stats['loss_total'], seconds=self.seconds, **self.baseline.cuda_memory(self.device))
             self.mix_window = mecm.empty_stats()
+            self.batch_window = []
         self.totals.sums.zero_()
         self.totals.valid_pixels = 0
         self.confusion.matrix.zero_()
@@ -527,6 +576,9 @@ class Session:
 
         require(loader is self.target_val_loader and loader.dataset.split == 'val', 'Expected Target Val loader')
         rng = capture_rng(self.generators, self.device)
+        audit = getattr(self, 'audit', False)
+        if audit:
+            teacher_before = self.baseline.state_digest(self.teacher.state_dict())
         try:
             result, metrics = self.baseline.validate(self.model, loader, self.criterion, self.device, self.cfg,
                                                      self.work / 'vis' / 'target_val' / f"iter_{self.p['iter']}", self.colors)
@@ -534,9 +586,17 @@ class Session:
                    if key.startswith('val_patch_loss') and value is not None):
                 raise FloatingPointError('Non-finite Target Val patch loss')
             result.update(ck.selection_fields(self.selection_identity))
+            result['tree_errors'] = run_io.tree_errors(metrics, self.cfg['classes'])
             return result, metrics
         finally:
             restore_rng(rng, self.generators, self.device)
+            if audit:
+                current = capture_rng(self.generators, self.device)
+                require(all(current[k] == rng[k] for k in ('python', 'numpy'))
+                        and all(self.torch.equal(current[k], rng[k]) for k in ('torch', 'cuda'))
+                        and self.torch.equal(current['loaders']['target_val'], rng['loaders']['target_val'])
+                        and teacher_before == self.baseline.state_digest(self.teacher.state_dict()),
+                        'Validation mutated training RNG or teacher')
             self.baseline.set_train_mode(self.model, self.pretrained_eval)
             if self.cfg['mode'] == 'uda':
                 teacher.check_teacher(self.teacher)
@@ -558,7 +618,7 @@ class Session:
                        scheduler=self.scheduler.state_dict(), scaler=self.scaler.state_dict() if self.scaler else None,
                        stream=self.stream.state_dict(), window=window, rng=capture_rng(self.generators, self.device))
         if self.cfg['mode'] == 'uda':
-            window['mix'] = self.mix_window
+            window.update(mix=self.mix_window, target_batches=self.batch_window)
             payload.update(mode='uda', adaptation_identity=self.resume_id['adaptation'], inference_role='student',
                            run_purpose=self.cfg['run_purpose'], teacher_state_dict=self.teacher.state_dict(),
                            mix_totals=self.mix_totals)
@@ -571,6 +631,7 @@ class Session:
         if self.cfg['mode'] == 'uda':
             from uda.protocol import digest
             evidence.update(mix_totals=self.mix_totals, pending_mix=self.mix_window,
+                            pending_target_batches=self.batch_window,
                             checkpoint_version=ck.VERSIONS['uda'],
                             positions=payload['stream']['positions'], stream_sha256=digest(payload['stream']['identity']))
             if self.audit:
@@ -587,12 +648,15 @@ def claim_work(cfg):
     work = Path(cfg['work_dir']).absolute()
     mount = Path(cfg['datasets_root']).absolute()
     require(work != mount and mount not in work.parents, 'Output overlaps the data mount')
-    if cfg['mode'] == 'uda':
+    if 'recipe_sha256' in cfg:
         from uda.protocol import check_output
         check_output(work)
     work = work.resolve()
     if cfg['resume_from']:
-        parent = Path(cfg['resume_from']).resolve().parent
+        path = Path(cfg['resume_from']).absolute()
+        require(path.is_file() and all(not p.is_symlink() for p in (path, *path.parents)),
+                'Missing or linked resume checkpoint')
+        parent = path.resolve().parent
         require(parent != work and parent not in work.parents, 'Parent run must remain read-only')
     claim_output_dirs(work)
     return work

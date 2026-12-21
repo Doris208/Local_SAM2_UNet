@@ -1,16 +1,18 @@
 """Resolve one direction and the common iteration recipe without importing the runtime."""
 
 import argparse
+from hashlib import sha256
 import json
 import math
 from pathlib import PurePosixPath, PureWindowsPath
 
-from uda.config import FORMAL_ITERS, PROJECT, SELECTION, _fields, _read, load_config, plan, require
+from uda.config import CHANNELS, FORMAL_ITERS, PROJECT, SELECTION, _fields, _read, load_config, plan, require
+from uda.schedule import lr_at, schedule_for
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
 UDA_RECIPE = PROJECT / 'configs/_base_/uda/uda.py'
-UDA_VERSION = 'uda-classmix-weighted-v1'
+UDA_VERSION = 'uda-classmix-targetbn-warm-v1'
 INCOMPATIBLE = f'Incompatible UDA artifact. Start {UDA_VERSION} from Hiera pretraining.'
 MODEL = PROJECT / 'configs/models/sam2_unet_hiera_large.json'
 SECTIONS = {
@@ -45,6 +47,7 @@ def parser():
     cli.add_argument('--mode', choices=('source_only', 'uda'), default='source_only', action=_MethodOption)
     cli.add_argument('--run-purpose', choices=('train', 'smoke'), action=_MethodOption)
     cli.add_argument('--target-batch-size', type=int, action=_MethodOption)
+    cli.add_argument('--warm-source', action='store_true', help='Explicitly match the UDA LR schedule for Source Only')
     cli.add_argument('--plan', action='store_true')
     cli.add_argument('--trace-batches', action='store_true')
     cli.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'))
@@ -92,6 +95,7 @@ def _path(value):
 
 def uda_recipe(size):
     method = _read(UDA_RECIPE, 'teacher_decay_cap pseudo_threshold target_batch_size buffer_policy srcs '
+                   'teacher_pseudo_bn student_bn mix_coefficient '
                    'jitter_probability factors blur_probability kernel sigma')
     if method['target_batch_size'] is None:
         method['target_batch_size'] = size
@@ -102,7 +106,9 @@ def uda_recipe(size):
             and srcs['temperature'] > 0 and type(srcs['attempts']) is int and 1 <= srcs['attempts'] <= 10,
             'Invalid SRCS settings')
     require(method['teacher_decay_cap'] == .999 and method['buffer_policy'] == 'copy_student'
-            and method['kernel'] == 5 and 0 < method['pseudo_threshold'] < 1
+            and method['teacher_pseudo_bn'] == 'target_batch_no_tracking'
+            and method['student_bn'] == 'standard_train' and method['mix_coefficient'] == 1.
+            and method['kernel'] == 5 and method['pseudo_threshold'] == .968
             and all(0 <= method[k] <= 1 for k in ('jitter_probability', 'blur_probability')), 'Invalid UDA policy')
     for k in ('sigma', 'factors'):
         lo, hi = method[k]
@@ -123,6 +129,7 @@ def _method(args, cfg):
     if args.mode == 'source_only':
         require(args.run_purpose is None and args.target_batch_size is None, 'UDA options require --mode uda')
         return
+    require(not args.warm_source, '--warm-source is exclusive to Source Only')
     size = cfg['data']['train_batch_size']
     require(args.target_batch_size in (None, size), 'Require Bs = Bt')
     method = uda_recipe(size)
@@ -130,6 +137,34 @@ def _method(args, cfg):
     if purpose == 'smoke':
         args.trace_batches = True
     cfg.update(uda=method, run_purpose=purpose, uda_recipe=UDA_RECIPE.relative_to(PROJECT).as_posix())
+
+
+def common_recipe(cfg):
+    # Freeze both view policies, independently of the selected direction or mount.
+    policies = {}
+    for dataset in ('vaihingen', 'potsdam', 'ngmseg'):
+        raw = json.loads((PROJECT / f'configs/datasets/{dataset}.json').read_text(encoding='utf-8'))
+        fields = ('loader', 'classes', 'ignore_index', 'clip_size', 'stride_size', 'source_labels')
+        policies[dataset] = {k: raw[k] for k in fields if k in raw}
+    fields = ('runner', 'optimizer', 'lr_scheduler', 'loss', 'data', 'precision', 'seed', 'evaluation',
+              'selection', 'checkpoint', 'logging', 'deterministic', 'cudnn_benchmark')
+    return dict({k: cfg[k] for k in fields}, datasets=policies, channels=CHANNELS,
+                model={k: v for k, v in cfg['model'].items() if k != 'num_classes_source'},
+                target_geometry={group: _read(PROJECT / f'configs/_base_/datasets/uda_{group}.py',
+                    'exp group datasets_root domains target_geometry normalization')['target_geometry']
+                    for group in ('isprs', 'goji')}, uda=cfg.get('uda'))
+
+
+def recipe_digest(cfg):
+    raw = json.dumps(common_recipe(cfg), sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return sha256(raw.encode()).hexdigest()
+
+
+def check_common(cfg):
+    require(cfg['lr_scheduler'] == schedule_for(cfg['runner']['max_iters'], True)
+            and cfg['optimizer']['lr'] == .0006 and cfg['ablation'] == 'baseline'
+            and cfg['initial_update_lr'] == lr_at(0, cfg['optimizer']['lr'], cfg['lr_scheduler'])
+            and cfg['recipe_sha256'] == recipe_digest(cfg), 'Incompatible baseline or LR schedule')
 
 
 def resolve(args):
@@ -147,7 +182,7 @@ def resolve(args):
     budget = cfg['runner']['max_iters']
     require(args.stop_after_iters is None or 0 < args.stop_after_iters < budget,
             '--stop-after-iters requires 0 < K < max_iters')
-    info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget)
+    info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget, warm_source=args.warm_source)
     model = json.loads(MODEL.read_text(encoding='utf-8'))
     source = info['source']
     model['num_classes_source'] = f"{source['domain']}/{source['view']}:num_classes"
@@ -175,4 +210,13 @@ def resolve(args):
                stop_after_iters=args.stop_after_iters, trace_batches=args.trace_batches,
                schedule=RECIPE.relative_to(PROJECT).as_posix())
     cfg['lr_scheduler']['T_max'] = budget
+    if args.mode == 'uda' or args.warm_source:
+        require(cfg['lr_scheduler'] == schedule_for(budget, False) and cfg['optimizer']['lr'] == .0006,
+                'Unexpected baseline cosine or AdamW learning rate')
+        cfg['lr_scheduler'] = schedule_for(budget, True)
+        cfg.update(ablation='baseline', recipe_sha256=recipe_digest(cfg),
+                   initial_update_lr=lr_at(0, cfg['optimizer']['lr'], cfg['lr_scheduler']))
+        if resume:
+            require(resume.parent.parent == work.parent and not args.hiera_checkpoint,
+                    'Resume into a new sibling directory without --hiera-checkpoint')
     return task, cfg

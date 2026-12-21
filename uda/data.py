@@ -76,6 +76,10 @@ def _source(task, info):
     root = Path(cfg['data_root'])
     train = build_dataset(cfg, split='train', data_root=root, with_labels=True)
     require(train.patch_metadata, 'Source Train requires tile metadata')
+    splits = json.loads((root/cfg['split_manifest']).read_text(encoding='utf-8'))['splits']
+    tiles = set(map(str, splits['train']))
+    require(tiles.isdisjoint(map(str, splits['val'])) and tiles ==
+            {str(p['tile_id']) for p in train.patch_metadata.values()}, 'Source Train/Val inventory mismatch')
     return cfg, train
 
 

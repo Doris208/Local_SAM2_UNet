@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from datasets.rs_views import VIEWS, base_config, view_config
+from tools.potsdam_bands import BAND_SOURCE, REFERENCE, aligned_irrg, provenance, read_rgbir, reference_member
 from tools.prepare_vaihingen import SPLITS, colorize_labels, encode_labels, patch_rows
 from tools.rs_preparation import Product, check, check_geo, check_space, histogram, regular, tiff_info, training_path
 
@@ -111,20 +112,21 @@ def encode_complete(rgb, colors, tile):
         raise
 
 
-def compare_bands(rgb, irrg, tile, geo=None):
+def source_band_stats(rgb, irrg):
+    """Raw archive evidence only. Preserve the original tile manifest used by RGB selection."""
     result = {}
-    # Preserve both official rasters byte for byte at pixel level. The second and third
-    # planes of these archives coincide at the same indices, not at a one-band offset.
-    same_planes = np.array_equal(rgb[..., 1:], irrg[..., 1:]) and not np.array_equal(rgb[..., 0], irrg[..., 0])
-    if same_planes:
-        check(geo and all('affine' in geo[k] for k in ('rgb', 'irrg')), f'{tile}: missing affine for pairing')
-        check_geo({k: {'affine': geo[k]['affine']} for k in ('rgb', 'irrg')}, tile)
+    if np.array_equal(rgb[..., 1:], irrg[..., 1:]) and not np.array_equal(rgb[..., 0], irrg[..., 0]):
         result['source_pairing'] = 'RGB[1:3] == IRRG[1:3] exactly; source bands preserved as supplied'
     for i, band in enumerate(('Red', 'Green')):
         diff = np.abs(np.subtract(rgb[..., i], irrg[..., i+1], dtype=np.int16))
         result[band] = dict(mae=float(diff.mean()), maximum=int(diff.max()), changed=int(np.count_nonzero(diff)))
-        check(same_planes or result[band]['mae'] <= 5, f'{tile}: RGB/IRRG {band} mismatch: {result[band]}')
     return result
+
+
+def compare_bands(rgb, irrg, tile):
+    """Only publish IRRG with the correct shared R and G, regardless of georeferencing."""
+    check(np.array_equal(rgb[..., :2], irrg[..., 1:]),
+          f'{tile}: IRRG R/G must match RGB R/G at every pixel')
 
 
 def boundary_evidence(label):
@@ -142,7 +144,7 @@ def boundary_evidence(label):
     return count
 
 
-def process_tile(product, zips, indices, tile, split):
+def process_tile(product, zips, indices, tile, split, reference):
     cfg = product.cfg
     key = tuple(map(int, tile.split('_')))
     members = {k: idx[0][key].filename.replace('\\', '/') for k, idx in indices.items()}
@@ -150,7 +152,11 @@ def process_tile(product, zips, indices, tile, split):
     for k in zips:
         images[k], geo[k] = read_tile(zips[k], indices[k], key, cfg['tile_size'])
     check_geo({k: {t: v for t, v in g.items() if t != 'world_file'} for k, g in geo.items()}, tile)
-    bands = compare_bands(images['rgb'], images['irrg'], tile, geo)
+    bands = source_band_stats(images['rgb'], images['irrg'])
+    rgbir = read_rgbir(reference, tile, geo, cfg['tile_size'])
+    images['irrg'], original = aligned_irrg(rgbir, images['rgb'], images['irrg'], tile)
+    del rgbir
+    compare_bands(images['rgb'], images['irrg'], tile)
     labels = encode_complete(images['gt'], product.colors, members['gt'])
     h, w = labels.shape
     rows = list(patch_rows(tile, split, w, h, cfg['clip_size'], cfg['stride_size'], '.tif', '.tif'))
@@ -171,7 +177,9 @@ def process_tile(product, zips, indices, tile, split):
         for folder, array, role in [('img_dir', images['irrg'][window], 'irrg'),
                                     ('rgb_dir', images['rgb'][window], 'rgb'),
                                     ('ann_dir', gt, 'gt'), ('ann_dir_rgb', rgb_gt, 'gt')]:
-            product.raster(f'{folder}/{split}/{filename}', array, members[role])
+            source = reference_member(tile) if role == 'irrg' else members[role]
+            details = provenance(tile, original) if role == 'irrg' else None
+            product.raster(f'{folder}/{split}/{filename}', array, source, details=details)
         product.preview(split, Path(filename).stem, images['rgb'][window], rgb_gt, boundary=True)
         product.patch(row, gt, histogram(gt[~seen[window]]))
         seen[window] = True
@@ -198,11 +206,13 @@ def run(parent, root, mode, args, duplicates):
         raise FileNotFoundError(f'{paths["gt"]}: set --potsdam-label-zip; candidates: '
                                 f'{[p.name for p in parent.iterdir() if p.suffix.lower() == ".zip"]}')
     final = parent / 'processed'
-    for path in paths.values():
+    ref_path = parent / REFERENCE
+    for path in (*paths.values(), ref_path):
         check(not any(p.is_symlink() for p in path.parents) and final not in regular(path).resolve().parents,
               f'Input in product or via linked directory: {path}')
     check(len({p.resolve() for p in paths.values()}) == 3, f'ZIP paths must differ: {paths}')
     with ExitStack() as stack:
+        reference = stack.enter_context(ZipFile(ref_path))
         zips = {k: stack.enter_context(ZipFile(p)) for k, p in paths.items()}
         indices = {k: index_zip(z, k) for k, z in zips.items()}
         ids = {k: sorted(v[0]) for k, v in indices.items()}
@@ -227,10 +237,12 @@ def run(parent, root, mode, args, duplicates):
                     read_tile(archive, indices[role], key, cfg['tile_size'])
                 print('Excluded after assignment (all modalities):', tile, flush=True)
         views = {v: view_config(cfg, training_path(args, parent), v) for v in VIEWS}
+        views['irrg']['band_source'] = dict(BAND_SOURCE, splits=list(SPLITS))
+        sources['irrg_reconstruction'] = views['irrg']['band_source']
         product = Product(root, mode, views, splits, sources, duplicates)
         for split, tiles in splits.items():
             for tile in tiles:
-                process_tile(product, zips, indices, tile, split)
+                process_tile(product, zips, indices, tile, split, reference)
         counts = [sum(r['split'] == s for r in product.rows) for s in SPLITS]
         check(counts == [64 * len(splits[s]) for s in SPLITS], f'Unexpected window counts: {counts}')
         print('TIFF pixel estimate GiB:', len(product.rows)*int(np.prod(cfg['clip_size']))*10/2**30,

@@ -1,16 +1,32 @@
-# 四 RFB 学生的 15K 跨域实验（六对，共 12 组）
+# 四 RFB 学生的 UDA 基线
 
-## 只读核验和计划
+## 首轮只运行 A3
+
+先确认远端没有仍在引用本目录的旧队列，再同步代码。历史结果和正在运行的任务保持原样。正式训练、短跑和只读计划分别执行。
 
 ```bash
 conda activate doris
 cd /root/projects/Local_SAM2_UNet
-bash scripts/train_comparison_sam2_unet_absolute.sh --plan
-python -B tools/run_uda_baselines.py plan --group comparison
 ROOT=/root/shared-nvme/experiments/sam2_unet
+bash scripts/train_uda_validation.sh --plan
 ```
 
-正式矩阵包含 12 个独立训练任务，6 对学生均从同一 Hiera 权重开始。计划应显示 `train_count=12`、`reuse_count=0`、`pairs=6`、`evaluation_count=12`。登记和回放使用完整方向名，训练日志另记 `experiment_id`，例如 `A1_source_only_15k` 和 `A1_uda_15k`。原方向编号和种子键保持不变。恢复后可用 `--run-map FILE.json` 映射新运行目录，例如 `{"A1/uda/seed_2026":"/mnt/experiments/A1_uda_15k_resumed"}`，诊断与锁定传入相同映射。
+完成下方短跑检查后，只执行一次 `bash scripts/train_uda_validation.sh`。默认 15K，不在 5K 暂停。所有输出目录必须为空且不能含符号链接。需要主动暂停时，新训显式加 `--stop-after-iters 5000`，目录后缀为 `_pause_5000`，总预算保持 15K。续训用 `--resume-from /绝对路径/父目录/latest.pth`，默认新建带 `_resume` 后缀的并列目录。也可用 `--work-dir` 指定同一目录名前缀加独立后缀。不能重复传 Hiera。A4 由用户另行选择，不会自动接续。
+
+```bash
+P="$ROOT/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet"
+python -B tools/summarize_uda.py --run-dir "${P}_uda_targetbn_warm_15k"
+```
+
+汇总时缺少可选历史文件会提示并跳过该参照。已有文件的身份、评分或验证记录不一致时会报错。显式指定旧协议锁时必须同时提供完整的历史证据。
+
+仅复制了新版单次运行日志时，可将 `--run-dir` 换为 `--run-log 新版.log.json`，同目录需有 `val_history.csv`。续训请使用保留父链的 `--run-dir`。历史数据可选。加 `--history-log "${P}_uda_15k/20261221_022004.log.json"` 读取指定旧 UDA 事件及同目录 CSV。旧协议另可加 `--history-lock 旧目录/protocol.lock.json` 核验摘要与运行身份。加 `--source-dir "${P}_source_only"` 读取历史 SO，可另传一次指定 15K 对照。训练日程不匹配，只作整体方案参照。历史日志的原始精度缺失时只展示已有精度。两项训练行为同时改变，新旧 UDA 比较只能反映整体差异。5K 起逐验证点提示 Tree IoU ≤ 1% 或最近 500 步有效目标权重为零。只做观察，不调整训练。同期和累计目标 CE 占比按窗口的 `Σtarget_loss_sum / Σtotal_sum` 计算，不能解释成梯度占比。
+
+## 后续完整矩阵的只读计划
+
+`bash scripts/train_comparison_sam2_unet_absolute.sh --plan` 和 `python -B tools/run_uda_baselines.py plan --group comparison` 用于未来的六对核对。首轮不使用批量脚本。
+
+正式矩阵包含 12 个独立训练任务，6 对学生均从同一 Hiera 权重开始。计划应显示 `train_count=12`、`reuse_count=0`、`pairs=6`、`evaluation_count=12`。登记和回放使用完整方向名，训练日志另记 `experiment_id`，例如 `A1_source_only_warm_15k` 和 `A1_uda_targetbn_warm_15k`。原方向编号和种子键保持不变。恢复后可用 `--run-map FILE.json` 映射新运行目录，例如 `{"A1/uda/seed_2026":"/mnt/experiments/A1_uda_targetbn_warm_15k_resumed"}`，诊断与锁定传入相同映射。
 
 [历史清单](../configs/source_only_comparison.json)仅供原始 10K Source Only 只读核验。需要核对旧结果时显式运行 `python -B tools/run_uda_baselines.py verify-source --group comparison --historical`，支持原嵌套或平铺目录和 `--run-map`。历史核验不参与 15K 训练或锁定。不要在新训练前用默认 `verify-source` 检查旧文件，它核验的是已完成的六组 15K Source Only。
 
@@ -20,18 +36,16 @@ ROOT=/root/shared-nvme/experiments/sam2_unet
 (
   set -euo pipefail
   cd /root/projects/Local_SAM2_UNet
-  A1=configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py
-  S="/root/shared-nvme/experiments/sam2_unet/smoke/uda_$(date +%Y%m%d_%H%M%S)"
-  opts=(--mode uda --run-purpose smoke --trace-batches --max-iters 4 --val-interval 2 --checkpoint-interval 2)
-  python -u tools/train.py "$A1" "${opts[@]}" --work-dir "$S/direct"
-  python -u tools/train.py "$A1" "${opts[@]}" --stop-after-iters 2 --work-dir "$S/part"
-  python -u tools/train.py "$A1" "${opts[@]}" --resume-from "$S/part/latest.pth" --work-dir "$S/resumed"
-  python -B tools/run_uda_baselines.py verify-resume --direct-run "$S/direct" --resumed-run "$S/resumed"
-  python -B tools/test.py "$A1" --mode uda --split target_val --run-dir "$S/resumed"
+  S=/root/shared-nvme/experiments/sam2_unet/smoke/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_uda_targetbn_warm_4steps
+  bash scripts/train_uda_validation.sh --smoke
+  bash scripts/train_uda_validation.sh --smoke --stop-after-iters 2
+  bash scripts/train_uda_validation.sh --smoke --resume-from "${S}_pause_2/latest.pth"
+  python -B tools/run_uda_baselines.py verify-resume --direct-run "$S" --resumed-run "${S}_pause_2_resume"
+  python -B tools/test.py configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py --mode uda --split target_val --run-dir "${S}_pause_2_resume"
 )
 ```
 
-短跑沿用 4 步总预算和 10 步日志间隔，第 2 步断点保留未满窗口。检查尾批与标签访问保护、师生独立性、四个 RFB、分区权重、归一化、梯度及教师更新。临时前向钩子将学生第二次前向输入与独立保存的强增强图逐元素比较。连续和恢复运行核对样本、C 与有效区摘要、批级权重、累计量、未满窗口、师生和 AdamW 摘要、学习率与验证记录。原配方不强制确定性内核，出现差异时先排查首个不一致事件。回放只加载最佳学生，要求全图混淆矩阵完全相同，mIoU 绝对差不超过 1e-5。短跑权重全零允许通过，不参与正式锁定。
+短跑余弦周期和总预算均为 4 步，仍按 1500 步预热，日志间隔 10 步，第 2 步断点保留未满窗口。检查尾批与标签访问保护、师生独立性、四个 RFB、分区权重、归一化、梯度及教师更新。临时前向钩子将学生第二次前向输入与独立保存的强增强图逐元素比较。连续和恢复运行核对样本、C 与有效区摘要、批级权重、累计量、未满窗口、师生和 AdamW 摘要、学习率与验证记录。原配方不强制确定性内核，出现差异时先排查首个不一致事件。回放只加载最佳学生，要求全图混淆矩阵完全相同，mIoU 绝对差不超过 1e-5。短跑权重全零允许通过，不参与正式锁定。
 
 前两个成功批次各保存同一合格配对的 9 张图，位于 `vis/mix_1` 和 `vis/mix_2`。依次为 `source`、`source_gt`、`target_weak`、`teacher_pseudo`、`C_1_source`（白色取源）、`mix`（增强前）、`strong_mix_input`（实际学生输入）、`full_Ym`、`student_prediction`。从第 2 步断点续训时，这两组图保存在父运行中。
 
@@ -40,16 +54,19 @@ ROOT=/root/shared-nvme/experiments/sam2_unet
 本项目借鉴 [Li 等，TGRS 2025](https://doi.org/10.1109/TGRS.2025.3529028) 图 2 的教师学生、SRCS、ClassMix 和强增强，移除随机块遮挡。动态教师和批级可靠性参考 [PSSAL-DA/DACS](https://github.com/Doris208/PSSAL-DA/blob/5207da941d0781b24525f129ee25b9d9b8aa7a94/mmseg/models/uda/dacs.py)。[唯一 UDA 配方](../configs/_base_/uda/uda.py) 按本项目的有效区、配对和尾批适配。
 
 - 只在 UDA 启动时扫描映射后的源 Train GT。忽略 255，全域像元频率用于 softmax((1-f)/0.10)。每类按像元数、stem 升序移除像元数最少的 floor(0.15n) 张，再取最大类占比 ≤0.75 的切片。空池先放宽 r，再恢复该类正样本。缺失类概率为零。先抽类再均匀抽片。A 组同片最多尝试 10 次原增强，优先保留含所抽类且至少两类的裁片。C 组保持原生几何。
-- 教师由完整学生深拷贝，始终 eval、无梯度。弱图主头 FP32 softmax 取最大概率和硬标签，只有几何无效处标 255。每张源图独立无放回抽 ceil(k/2) 个有效类，同一个 C 决定影像、标签和权重归属。源不足两类、目标无效或被完全覆盖时剔除该配对，有效源仍参与源项。
+- 教师由完整学生深拷贝，常态 eval，全程无梯度。弱目标前向只让学生实际训练的 rfb1–4、up1–3 中的 BN2d 使用目标批次统计，关闭运行统计写入并在退出时恢复。整图无效样本先剔除再按原索引回填。学生源图及混合图均正常训练，验证和独立测试使用学生固定统计。弱图主头 FP32 softmax 取最大概率和硬标签，只有几何无效处标 255。每张源图独立无放回抽 ceil(k/2) 个有效类，同一个 C 决定影像、标签和权重归属。源不足两类、目标无效或被完全覆盖时剔除该配对，有效源仍参与源项。
 - 在源类别覆盖前，对合格配对的有效弱目标像元统计 `q_B = count(conf >= 0.968) / count(valid_target)`。低置信像元仍保留伪标签。q_B 反映教师置信度，不能解释为伪标签准确率。目标 Train GT 不参与优化。
 - 整批混合图反归一化后以 0.8 概率施加共享通道的独立亮度和对比度倍率 [0.75,1.25]，以 0.5 概率做 5×5 逐通道高斯模糊，σ 在 [0.15,1.15]。截断并重新归一化后筛选合格配对。只将几何无效输入填归一化零，完整强增强图直接送入学生。
 - 源三头 CE 权重 1、0.4、0.4。混合主头用 FP32 计算 `L_mix = (Σ源 CE + q_B × Σ目标 CE) / 全部有效混合像元数`。总损失为源项加混合项，分两次反传，一次 AdamW。q_B=0 时源监督和教师更新继续，目标图像仍可通过上下文和 BN 影响网络。
 - 初始化教师衰减为 null。第 n 次成功更新后，按 `α = min(0.999, 1 - 1/(n+1))` 对可训练参数执行 `教师 ← α × 教师 + (1-α) × 学生`，直接复制学生 buffers。源全忽略、整批无有效配对或溢出只消费数据，连续跳过 100 批停止。
-- 两组共享四 RFB 学生、同一 Hiera Large 预训练摘要和冻结策略、BF16、AdamW 6e-4、betas (0.9, 0.999)、weight decay 0.01、余弦到 1e-7，源批量 4，UDA 目标批量 4。15,000 次成功更新，余弦周期 T_max=15000，每 10 步记录，每 500 步及末步验证。基于独立 Target Val 标签融合后的未舍入全局 mIoU 严格提升选学生，平分保留早者。报告只解释整个策略的差异。
-- UDA 使用 `uda-classmix-weighted-v1` 和 `sam2_unet.uda` v4，Source Only 保留 v2。旧 UDA 和中间版本不能续训或注册，须从 Hiera 重新开始。latest.pth 保存师生、AdamW、调度、AMP、随机状态、双域流位置、SRCS 摘要、成功步、实际衰减、累计量和未满窗口以及最佳记录。同方向同预算显式恢复到新目录，父链只读。best 仅含学生和选权证据。config.json 保存索引、配置文本、有效配方和关键实现摘要。
+- 两组共享四 RFB 学生、同一 Hiera Large 预训练摘要和冻结策略、BF16、AdamW 6e-4、betas (0.9, 0.999)、weight decay 0.01、余弦到 1e-7，源批量 4，UDA 目标批量 4。15,000 次成功更新，余弦周期 T_max=15000，前 1500 步乘线性倍率（从 1e-6 至 1），首步 6e-10，此后接回同一全局余弦位置。DAFormer、BLDA、DFUDA 等以 poly 为基础，此处保留原余弦。独立 SO 默认纯余弦，正式配对显式使用 `--warm-source`。每 10 步记录，每 500 步及末步验证。基于独立 Target Val 标签融合后的未舍入全局 mIoU 严格提升选学生，平分保留早者。报告只解释整个策略的差异。
+- UDA 使用 `uda-classmix-targetbn-warm-v1` 和 `sam2_unet.uda` v5，Source Only 保留 v2。旧 UDA 和中间版本不能续训或注册，须从 Hiera 重新开始。latest.pth 保存师生、AdamW、调度、AMP、随机状态、双域流位置、SRCS 摘要、成功步、实际衰减、累计量和未满窗口以及最佳记录。同方向同预算显式恢复到新目录，父链只读。best 仅含学生和选权证据。config.json 保存索引、配置文本、有效配方和关键实现摘要。
+
+公共配方 `common_recipe` 独立于方向、挂载点和时间，`recipe_sha256` 与方向身份、`ablation=baseline` 分开记录。启动显示通道声明。Potsdam 的 RGB 保持原图，IRRG 使用 RGBIR 第 4、1、2 波段。读取 IRRG 时按 split 核对来源标记，历史 NIR/G/B 不可当作 IRRG 复用。
 
 ### 如何阅读训练日志
 
+- `teacher_class_fraction` 是有效弱图预测分布，`high_fraction_by_class` 是每个预测类别中的高置信比例，`source_class_fraction` 是有效源裁片 GT 分布。`effective_target_class_fraction` 是各类累计有效目标权重的份额。分母为零时记 null。这些统计均不代表准确率。
 - `loss`、`loss_src`、`loss_mix` 是窗口内每次成功更新的平均损失。`loss_mix_target` 是混合项中来自目标区域的加权 CE 贡献，已经包含在 `loss_mix` 内。`teacher_decay` 为本步实际衰减。
 - `q_mean` 对成功批次中原始全批的逐图高置信比例求均值，含被剔除配对，无有效区的图按 0 计。`batch_q_mean` 是每步 q_B 的算术均值。结构化事件保留 `batch_q_sum`、`high_conf_pixels`、`reliability_pixels`，后两者累计比值可能与步均值不同。
 - `positive_target_updates` 显示窗口内正权重步数与成功步数。`effective_target_pixels` 累计每步 q_B 乘实际混入目标像元数，除以累计混入目标像元数得到 `effective_target_fraction`。`effective_tgt_hist` 按五类累计同样的权重。`target_loss_sum` 是目标贡献之和。
@@ -63,14 +80,14 @@ ROOT=/root/shared-nvme/experiments/sam2_unet
 ### 单次运行历史导出
 
 ```bash
-SO="$ROOT/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only_15k"
+SO="$ROOT/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only_warm_15k"
 python -B tools/run_uda_baselines.py val-history --run-dir "$SO"
-python -B tools/run_uda_baselines.py val-history --run-dir "$SO" --out-dir "$ROOT/validation_exports/A1_source_only_15k_seed_2026"
+python -B tools/run_uda_baselines.py val-history --run-dir "$SO" --out-dir "$ROOT/validation_exports/A1_source_only_warm_15k_seed_2026"
 ```
 
 第一条只读显示紧凑历史和最近一轮逐类表。第二条在父链及本次运行之外的空目录生成 val_history.csv 和 val_history.log。加 `--full` 可另存八位小数的 val_history_full.csv。Excel 占用时关闭文件后下一次验证自动补写，末次失败可重新导出。按 run_state.json 精确选择事件文件，续训只合并各段截至恢复点已提交的记录。运行中可忽略未写完的末行并提示。正在运行的旧进程不会热更新。
 
-## 正式训练和独立测试
+## 后续六对训练和独立测试（本轮不执行）
 
 绝对路径脚本按序号串行训练，先执行全部 6 项 UDA，再执行全部 6 项 Source Only。两批均按 A1、A3、A4、C1、C2、C3 排列。每项在命令中显式传入 `--max-iters 15000`。
 
@@ -99,11 +116,11 @@ bash scripts/train_comparison_sam2_unet_absolute.sh --from 1 --to 6
 bash scripts/train_comparison_sam2_unet_absolute.sh --from 7 --to 12
 ```
 
-单独执行某项可令 `--from` 和 `--to` 相同。以上编号只适用于绝对路径脚本。普通比较脚本和 Python 比较入口仍按方向依次运行 Source Only、UDA。ISPRS、Goji 比较脚本各运行 6 项，子组内编号为 1–6。独立 Source Only 脚本覆盖各自全部四个方向，使用同一 15K 预算，避免与已完成的比较任务重复启动。
+单独执行某项可令 `--from` 和 `--to` 相同。以上编号只适用于绝对路径脚本。普通比较脚本和 Python 比较入口仍按方向依次运行 Source Only、UDA。ISPRS、Goji 比较脚本各运行 6 项，子组内编号为 1–6。独立 Source Only 脚本覆盖各自全部四个方向，使用同一 15K 预算，默认纯余弦，不能替代带预热配对。
 
-所有选中目录预检通过才会启动。每个方向在 `$ROOT/work_dirs/<方向>/` 下并排保存 `<方向>_sam2_unet_source_only_15k` 和 `<方向>_sam2_unet_uda_15k`，不覆盖原目录。正式恢复须使用同方向、同配方、同 15K 预算的 latest，向单项训练命令传入 `--resume-from 原目录/latest.pth --work-dir 新目录`，移除初始权重参数。旧 10K 断点的余弦周期不同，不能接续到 15K。
+所有选中目录预检通过才会启动。每个方向在 `$ROOT/work_dirs/<方向>/` 下并排保存 `<方向>_sam2_unet_source_only_warm_15k` 和 `<方向>_sam2_unet_uda_targetbn_warm_15k`，不覆盖原目录。正式恢复须使用同方向、同配方、同 15K 预算的 latest，向单项训练命令传入 `--resume-from 原目录/latest.pth --work-dir 新目录`，移除初始权重参数。旧 10K 断点的余弦周期不同，不能接续到 15K。
 
-审计、诊断及锁定写入 `$ROOT/results/li_uda/15k/comparison/seed_2026`。target_val_pairs.csv 列出每对来源、最佳步、分数、逐类 IoU 和百分点差。确认六对证据后分别执行以下独立操作。Test 不用于选权。
+审计、诊断及锁定写入 `$ROOT/results/uda_targetbn_warm/15k/comparison/seed_2026`。target_val_pairs.csv 列出每对来源、最佳步、分数、逐类 IoU 和百分点差。确认六对证据后分别执行以下独立操作。Test 不用于选权。
 
 ```bash
 python -B tools/run_uda_baselines.py verify-source --group comparison
@@ -111,7 +128,7 @@ python -B tools/run_uda_baselines.py diagnose --group comparison --plots
 python -B tools/run_uda_baselines.py lock --group comparison
 ```
 
-v6 锁要求六对十二份完整的 15K 训练记录。每项必须完成 15,000 次成功更新且余弦周期一致。对齐源身份、验证身份和预训练摘要。UDA 还会核对最佳步及全程的目标混合像元、成功步和教师计数。UDA 最佳步对应的已提交断点须同时满足 `positive_target_updates > 0` 和 `effective_target_pixels > 0`。若未满足，保留真实最佳步并发出诊断，禁止用后续贡献补证或更换最佳学生。A3 与 A1、C3 与 C2 仅允许目标视图变化。
+v7 锁要求六对十二份完整的 15K 训练记录。每项必须完成 15,000 次成功更新且余弦周期一致。对齐源身份、验证身份和预训练摘要。UDA 还会核对最佳步及全程的目标混合像元、成功步和教师计数。UDA 最佳步对应的已提交断点须同时满足 `positive_target_updates > 0` 和 `effective_target_pixels > 0`。若未满足，保留真实最佳步并发出诊断，禁止用后续贡献补证或更换最佳学生。A3 与 A1、C3 与 C2 仅允许目标视图变化。
 
 完整锁定后才可单独显式执行 `python -B tools/run_uda_baselines.py test --group comparison`。只加载各方向最佳学生。评测完成后通过 `python -B tools/run_uda_baselines.py summarize --group comparison` 汇总结果。跨方法增益为同方向 UDA 减 Source Only 的百分点差，允许负值。
 

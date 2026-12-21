@@ -124,7 +124,13 @@ def budget_tag(steps):
     return f'{steps // 1000}k' if steps % 1000 == 0 else f'{steps}steps'
 
 
-def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=FORMAL_ITERS):
+def method_tag(mode, warm_source=False):
+    if mode == 'uda':
+        return 'uda_targetbn_warm'
+    return 'source_only_warm' if warm_source else mode
+
+
+def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=FORMAL_ITERS, warm_source=False):
     require(mode in MODES and type(seed) is int and seed >= 0, 'Invalid mode or seed')
     root = task['datasets_root'] if datasets_root is None else str(datasets_root)
     require(bool(root), 'Empty datasets root')
@@ -132,8 +138,9 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=F
     result = {k: task[k] for k in ('task_id', 'config', 'name_dataset', 'name', 'group')}
     suffix = '_' + budget_tag(max_iters) + ('' if seed == 2026 else f'_seed_{seed}')
     parent = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset']
-    work = parent / (task['name'] + '_' + mode + suffix)
-    result.update(mode=mode, seed=seed, experiment_id=task['task_id'] + '_' + mode + suffix,
+    tag = method_tag(mode, warm_source)
+    work = parent / (task['name'] + '_' + tag + suffix)
+    result.update(mode=mode, seed=seed, experiment_id=task['task_id'] + '_' + tag + suffix,
                   datasets_root=mount.as_posix(), work_dir=work.as_posix(),
                   classes=CLASSES[task['group']])
     for role, selected in task['data']['train'].items():

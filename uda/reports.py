@@ -104,7 +104,7 @@ def collect(root, lock):
     for name in m['evaluations']:
         tid, mode, seed = name.split('/')
         task = load_config(m['training'][name]['config'])
-        info = plan(task, mode, int(seed[5:]))
+        info = plan(task, mode, int(seed[5:]), warm_source=True)
         path = result_dir(root, info, matrix=m)
         path = child(root, path.relative_to(root))
         if not (path/'run_state.json').exists() or read(path/'run_state.json')['status'] != 'completed':

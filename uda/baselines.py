@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from uda import checkpoint as ck, diagnostics, evaluation, run_io, train_config
+from uda.schedule import schedule_for
 from uda.protocol import HISTORICAL_SOURCE_ITERS, REFERENCE, LOCK_VERSION, check_reference, check_output
 from uda.config import COMPARISON_TASKS, FORMAL_ITERS, MODES, PROJECT, SELECTION, list_configs, require
 from uda.protocol import (batch_dir, fresh_dir, GROUPS, best_path, check_matrix, child, digest, key,
@@ -42,6 +43,8 @@ def parser():
 
 def arguments(args, task, mode, seed):
     cmd = [task['config'], '--mode', mode, '--seed', str(seed), '--max-iters', str(FORMAL_ITERS)]
+    if mode == 'source_only':
+        cmd.append('--warm-source')
     if args.datasets_root:
         cmd.extend(['--datasets-root', args.datasets_root])
     return cmd
@@ -78,7 +81,9 @@ def historical_sources(matrix):
             continue
         path = Path(cfg['work_dir']).parent / (cfg['name'] + '_source_only')
         legacy = dict(cfg, work_dir=path.as_posix(), runner=dict(cfg['runner'], max_iters=HISTORICAL_SOURCE_ITERS),
-                      lr_scheduler=dict(cfg['lr_scheduler'], T_max=HISTORICAL_SOURCE_ITERS))
+                      lr_scheduler=schedule_for(HISTORICAL_SOURCE_ITERS, False))
+        for field in ('recipe_sha256', 'ablation', 'initial_update_lr'):
+            legacy.pop(field)
         legacy.pop('experiment_id')
         jobs[name] = dict(settings=legacy, run_dir=legacy['work_dir'], action='audit',
                           candidates=[legacy['work_dir'], (path.parent.parent / path.name).as_posix()])
@@ -231,6 +236,8 @@ def verify_source(root, matrix):
             print(name, errors[name], file=sys.stderr)
     out.mkdir(parents=True)
     write_json(out/'source_audit.json', dict(verified=records, errors=errors, split='target_val'))
+    if historical:
+        print('训练日程不匹配，只作整体方案参照')
     print('Source audit', out)
     require(not errors and len(records) == matrix['pairs'],
             'Source audit incomplete. Check the listed paths or supply --run-map FILE.json.')
@@ -319,7 +326,8 @@ def lock_runs(root, matrix, args):
     rule = dict(split='target_test', labels='Target Val for student selection, Target Test for final evaluation only', ignore=255, undefined='null, omit in mean',
                 merge='whole / FP32 main logits / coverage mean / argmax', selection=SELECTION,
                 relocation='Only dataset mount prefix may change. Preserve relative paths and byte identity.')
-    rule['uda'] = 'ClassMix and teacher at every successful step. Positive target weight required by best step.'
+    rule['uda'] = 'Teacher uses target-batch BN for pseudo labels. Positive target weight required by best step.'
+    rule['lr_scheduler'] = schedule_for(FORMAL_ITERS, True)
     data = dict(version=LOCK_VERSION, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
                 test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
     data['not_verified'] = validate_registration(data)
@@ -340,6 +348,7 @@ def describe(lock):
              f"独立训练 {m['train_count']} 项，每项 {m['max_iters']} 次成功更新，共 {m['pairs']} 对。", '',
              '只按独立目标 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
              '只允许重定位数据挂载前缀。实际配置、类别和摘要见 protocol.lock.json。',
+             '两组共享线性预热与全局余弦日程，教师伪标签分支采用目标批次 BN。',
              'UDA 最佳步及以前须有正权重目标监督。表中记录截至最佳步及全程的正权重更新次数。',
              f"尚未核实的光谱对照 {lock['not_verified']}。",
              '已披露目标测试参与设计。' if lock.get('test_informed_design') else '',

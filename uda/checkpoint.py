@@ -7,13 +7,14 @@ from pathlib import Path
 from uda import mecm
 from uda.config import ALIASES, CLASSES, SELECTION, require
 from uda.teacher import decay
-from uda.train_config import INCOMPATIBLE, check_recipe
+from uda.schedule import check_rates, lr_at, schedule_for
+from uda.train_config import INCOMPATIBLE, check_common, check_recipe
 
 
 FORMAT = 'sam2_unet.source_only'
 FORMATS = {'source_only': FORMAT, 'uda': 'sam2_unet.uda'}
 UDA_FIELDS = ('mode', 'adaptation_identity', 'inference_role', 'run_purpose')
-VERSIONS = {'source_only': 2, 'uda': 4}
+VERSIONS = {'source_only': 2, 'uda': 5}
 METRIC = 'val_tile_mIoU'
 
 
@@ -39,8 +40,12 @@ def identities(cfg, stream, init_sha256, selection_identity):
                   train_samples=len(stream.source_train))
     resume = dict(source=source, selection_identity=selection_identity, mode=cfg['mode'], task_id=cfg['task_id'], direction=cfg['name_dataset'],
                   stream=stream.state_dict()['identity'], log_interval=cfg['logging']['interval'])
+    if 'recipe_sha256' in cfg:
+        check_common(cfg)
+        resume.update(recipe_sha256=cfg['recipe_sha256'], ablation=cfg['ablation'])
     if cfg['mode'] == 'uda':
-        adaptation = dict(method='uda', task_id=cfg['task_id'], direction=cfg['name_dataset'], group=cfg['group'],
+        adaptation = dict(recipe_sha256=cfg['recipe_sha256'], ablation=cfg['ablation'],
+                          method='uda', task_id=cfg['task_id'], direction=cfg['name_dataset'], group=cfg['group'],
                           source={k: cfg['source'][k] for k in ('domain', 'view')},
                           target=resume['stream']['target'], target_size=stream.target_size, recipe=cfg['uda'],
                           srcs_sha256=resume['stream']['srcs_sha256'], inference_role='student', classes=cfg['classes'])
@@ -150,10 +155,7 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
         require(type(k) is int and 0 < k <= last and (k == total or k % interval == 0)
                 and isinstance(best['run_id'], str) and best['run_id']
                 and best == best_record(k, best['score'], best['run_id'], best['selection_sha256']), 'Bad best reference')
-    minimum, start = cfg['lr_scheduler']['eta_min'], cfg['optimizer']['lr']
-    for key, step in [('lr', n - 1), ('next_lr', n)]:
-        expected = minimum + (start - minimum) * (1 + math.cos(math.pi*step/total)) / 2
-        require(math.isclose(p[key], expected, rel_tol=1e-8, abs_tol=1e-14), f'Invalid cosine {key} at {step}')
+    check_rates(p, cfg)
 
 
 def validate_header(payload, kind, mode='source_only'):
@@ -193,6 +195,9 @@ def validate_header(payload, kind, mode='source_only'):
             'Invalid Target Val checkpoint identity')
     if mode == 'uda':
         a, src = payload['adaptation_identity'], payload['source_identity']
+        require(valid_digest(a.get('recipe_sha256')) and a['ablation'] == 'baseline'
+                and src['lr_scheduler'] == schedule_for(src['runner']['max_iters'], True)
+                and src['optimizer']['lr'] == .0006, INCOMPATIBLE)
         protocol = src['protocol']
         target = a['target']
         direction = '2'.join(ALIASES[spec['domain']] + spec['view'].upper() for spec in (a['source'], target))
@@ -257,9 +262,14 @@ def validate_latest(payload, cfg, identity, *, resume=True):
     for field in ('mode', 'task_id', 'name_dataset', 'runner', 'optimizer', 'lr_scheduler', 'seed',
                   'data', 'precision', 'loss', 'evaluation', 'model', 'selection', 'checkpoint', 'logging'):
         require(original[field] == cfg[field], f'Changed training field: {field}')
+    if 'recipe_sha256' in cfg:
+        check_common(original)
+        require(original['recipe_sha256'] == cfg['recipe_sha256'] == identity['recipe_sha256']
+                and original['ablation'] == cfg['ablation'] == identity['ablation'], INCOMPATIBLE)
     adaptation = identity.get('adaptation', {})
     if cfg['mode'] == 'uda':
-        require(payload['adaptation_identity'] == adaptation and adaptation['recipe'] == original['uda'] == cfg['uda']
+        require(adaptation['recipe_sha256'] == cfg['recipe_sha256'] and adaptation['ablation'] == cfg['ablation']
+                and payload['adaptation_identity'] == adaptation and adaptation['recipe'] == original['uda'] == cfg['uda']
                 and adaptation['srcs_sha256'] == stream['identity']['srcs_sha256']
                 and adaptation['target'] == stream['identity']['target']
                 and adaptation['task_id'] == cfg['task_id'] and adaptation['direction'] == cfg['name_dataset']
@@ -280,6 +290,11 @@ def validate_latest(payload, cfg, identity, *, resume=True):
             and sched['_last_lr'] == [p['next_lr']] and sched['base_lrs'] == [opt['lr']]
             and sched['T_max'] == schedule['T_max'] and sched['eta_min'] == schedule['eta_min'],
             'Invalid scheduler progress')
+    if schedule['type'] != 'CosineAnnealingLR':
+        require(p['lr'] == lr_at(p['iter']-1, opt['lr'], schedule)
+                and p['next_lr'] == lr_at(p['iter'], opt['lr'], schedule)
+                and sched == dict(schedule, base_lrs=[opt['lr']], last_epoch=p['iter'],
+                                  _step_count=p['iter']+1, _last_lr=[p['next_lr']]), 'Warmup state mismatch')
     scaler = payload['scaler']
     require((isinstance(scaler, dict) and scaler) if cfg['precision'] == 'fp16' else scaler is None,
             'Incompatible scaler state')
@@ -301,6 +316,7 @@ def validate_latest(payload, cfg, identity, *, resume=True):
         total, part = payload['mix_totals'], window['mix']
         mecm.validate_stats(total, p['iter'])
         mecm.validate_stats(part, pending)
+        mecm.check_observations(window['target_batches'], part)
         require(total['mix_tgt_pixels'] == p['mixed_target_pixels']
                 and (pending != p['iter'] or part == total)
                 and all(all(a <= b for a, b in zip(v, total[k])) if isinstance(v, list)

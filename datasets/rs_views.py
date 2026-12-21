@@ -13,6 +13,17 @@ CONFIGS = Path(__file__).resolve().parents[1] / 'configs' / 'datasets'
 WINDOW = re.compile(r'(?:area)?(?P<tile>\d+(?:_\d+)?)_(\d+)_(\d+)_(\d+)_(\d+)')
 
 
+def check_band_source(config, split):
+    """Refuse legacy Potsdam NIR/G/B products, including a not-yet-rebuilt split."""
+    if config['dataset_name'] != 'potsdam' or config.get('view') != 'irrg':
+        return
+    source = config.get('band_source', {})
+    if (source.get('archive') != '4_Ortho_RGBIR.zip' or source.get('bands') != [4, 1, 2]
+            or source.get('order') != VIEWS['irrg'][1] or split not in source.get('splits', ())):
+        raise ValueError(f'Potsdam {split}: expected verified IRRG from RGBIR [4,1,2]. '
+                         'Sync the rebuilt img_dir split and matching metadata/irrg.json.')
+
+
 def base_config(name):
     return json.loads((CONFIGS / f'{name}.json').read_text(encoding='utf-8'))
 

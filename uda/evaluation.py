@@ -45,7 +45,7 @@ def options(args):
         else:
             require(args.run_dir, 'target_val requires --run-dir for committed selection evidence')
     task = load_config(args.config)
-    info = plan(task, args.mode, args.seed, args.datasets_root)
+    info = plan(task, args.mode, args.seed, args.datasets_root, warm_source=args.split == 'target_test')
     if args.mode == 'uda':
         info['uda_version'] = UDA_VERSION
     for path in (args.run_dir, args.checkpoint, args.manifest, args.show_dir, info['datasets_root']):
@@ -186,7 +186,8 @@ def evidence(args, task, info):
     best = ck.load_file(path, 'best', args.mode)
     check_best(best, info, task, record)
     budget = best['source_identity']['runner']['max_iters']
-    info.update(plan(task, args.mode, args.seed, info['datasets_root'], max_iters=budget))
+    info.update(plan(task, args.mode, args.seed, info['datasets_root'], max_iters=budget,
+                     warm_source='warmup_iters' in best['source_identity']['lr_scheduler']))
     if not record and run:
         require(sha == chosen['best_sha256'] == state['best_sha256'], 'Student digest differs from selection commit')
         names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'uda' else [])
@@ -328,7 +329,7 @@ def verify_result(root, lock, name):
     if run['mode'] == 'uda':
         require(r.get('uda_version') == lock['matrix']['protocol'] == UDA_VERSION, INCOMPATIBLE)
     task = load_config(lock['matrix']['training'][name]['config'])
-    info = plan(task, r['mode'], r['seed'])
+    info = plan(task, r['mode'], r['seed'], warm_source=True)
     require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
             and r['experiment_id'] == info['experiment_id'] == run['diagnostic']['experiment_id']
             and r['max_iters'] == lock['matrix']['max_iters']

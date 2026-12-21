@@ -7,7 +7,7 @@ from pathlib import Path
 from uda import checkpoint as ck, mecm, run_io
 from uda.config import SELECTION, load_config, require
 from uda.teacher import decay
-from uda.train_config import INCOMPATIBLE, UDA_VERSION, check_recipe
+from uda.train_config import INCOMPATIBLE, UDA_VERSION, check_common, check_recipe
 from uda.protocol import (SCORES, SOURCE_FIELDS, best_path, check_best, check_selection, check_source, decode,
                           digest, metrics, read)
 
@@ -47,7 +47,14 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     data = run_io.configuration(root, state, 'effective_config', 'resume_identity', reader=read)
     cfg, identity = data['effective_config'], data['resume_identity']
     require(cfg['mode'] in ck.FORMATS, f'{root}: unsupported method')
+    warm = 'warmup_iters' in cfg['lr_scheduler']
+    if warm:
+        check_common(cfg)
+        require(identity['recipe_sha256'] == cfg['recipe_sha256'] == digest(read(root/'config.json')['common_recipe'])
+                and identity['ablation'] == cfg['ablation'], 'Snapshot recipe mismatch')
     if cfg['mode'] == 'uda':
+        require(warm and identity['adaptation']['recipe_sha256'] == cfg['recipe_sha256']
+                and identity['adaptation']['ablation'] == cfg['ablation'], INCOMPATIBLE)
         check_recipe(cfg.get('uda'), cfg['data']['train_batch_size'])
         require('layout' in state and state.get('uda_version') == UDA_VERSION
                 and identity['adaptation']['recipe'] == cfg['uda']
@@ -72,6 +79,16 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
             f'{root}: cyclic or incorrect training directory')
     live = snapshot_notes if state['status'] == 'running' and until is None else None
     rows = log_rows(root/events, until, live_notes=live)
+    if warm:
+        for row in rows:
+            require(row.get('recipe_sha256') == cfg['recipe_sha256'] and row['ablation'] == cfg['ablation']
+                    and row['seed'] == cfg['seed'], 'Inconsistent recipe evidence')
+            if row['event'] in ('source_train', 'mix_train', 'target_val', 'checkpoint', 'resume'):
+                ck.check_rates(row, cfg)
+            if row['event'] == 'start':
+                require(row['next_lr'] == cfg['initial_update_lr'], 'Wrong first optimizer LR')
+            if row['event'] == 'target_val':
+                require(row['tree_errors'] == run_io.tree_errors(row['metrics'], cfg['classes']), 'Tree rates differ')
     if 'experiment_id' in cfg:
         require(state.get('experiment_id') == cfg['experiment_id']
                 and all(r.get('experiment_id') == cfg['experiment_id'] for r in rows),
@@ -164,8 +181,9 @@ def aggregate(rows, cfg, identity):
             w = row['window']
             raw = {k: w[k] for k in total}
             mecm.validate_stats(raw, step-total['updates'])
+            mecm.check_observations(row['target_batches'], raw)
             require(w == mecm.summarize(raw) and all(row[k] == w[k] for k in
-                    ('loss_src', 'loss_mix', 'loss_mix_target', 'loss_total')),
+                    ('loss_src', 'loss_mix', 'loss_mix_source', 'loss_mix_target', 'loss_total')),
                     'Corrupt Mix window')
             mecm.accumulate(total, raw)
             require(pixels == total['mix_tgt_pixels'], 'Window target pixels differ')
@@ -174,6 +192,7 @@ def aggregate(rows, cfg, identity):
             pending = 0 if step == cfg['runner']['max_iters'] else step % cfg['logging']['interval']
             require(step - total['updates'] == pending, 'Incomplete or duplicated Mix window')
             mecm.validate_stats(partial, step-total['updates'])
+            mecm.check_observations(row['pending_target_batches'], partial)
             check = {**total}
             mecm.accumulate(check, partial)
             saved = row['mix_totals']
@@ -312,7 +331,7 @@ def summarize_log(rows, cfg, state, env, resume):
                              datetime.fromisoformat(rows[0]['timestamp'])).total_seconds()
     if cfg['mode'] == 'uda':
         stats = aggregate(rows, cfg, resume)
-        report.update(stats, no_mix_batches=p['no_mix_batches'], teacher_updates=p['teacher_updates'],
+        report.update(stats, recipe_sha256=cfg['recipe_sha256'], ablation=cfg['ablation'], no_mix_batches=p['no_mix_batches'], teacher_updates=p['teacher_updates'],
                       teacher_decay=p['teacher_decay'], uda_version=cfg['uda']['version'])
         if state['status'] == 'completed':
             require(stats['updates'] == p['iter'] == p['teacher_updates'] == p['mix_updates']
@@ -346,6 +365,9 @@ def inspect(root, expected, *, formal=False, export_csv=None):
     task = load_config(expected['config'])
     mode = cfg['mode']
     fields = (*SOURCE_FIELDS, 'mode', 'task_id', 'name_dataset', 'checkpoint', 'config', 'classes')
+    if 'recipe_sha256' in expected:
+        require(cfg['lr_scheduler'] == expected['lr_scheduler'], '训练日程不匹配，只作整体方案参照')
+        require(cfg.get('recipe_sha256') == expected['recipe_sha256'], 'Unexpected common recipe')
     if 'experiment_id' in expected:
         require(cfg.get('experiment_id') == expected['experiment_id'],
                 f"{root}: expected {expected['experiment_id']} with {expected['runner']['max_iters']} updates")
@@ -409,15 +431,16 @@ def verify_resume(direct, resumed):
     """Compare observed events and tensor digests. No model, data or optimizer is run here."""
     def collect(root, segments):
         rows, state, cfg, identity, chain = history(root)
-        require(cfg['mode'] == 'uda' and cfg['task_id'] == 'A1' and cfg['run_purpose'] == 'smoke'
+        require(cfg['mode'] == 'uda' and cfg['run_purpose'] == 'smoke'
                 and cfg['runner']['max_iters'] == 4 and cfg['evaluation']['interval'] == 2
                 and cfg['checkpoint']['interval'] == 2 and cfg['logging']['interval'] == 10
                 and state['status'] == 'completed' and state['progress']['iter'] == 4
                 and len(chain) == segments and (segments == 1 or chain[-1]['parent']['iter'] == 2),
-                f'{root}: expected A1 direct or 2+2 smoke')
+                f'{root}: expected direct or 2+2 smoke')
         selection(rows, state['best'], identity['selection_identity'])
         stats = aggregate(rows, cfg, identity)
-        require(stats['updates'] == 4 and all(r['independent'] and r['eval_no_grad'] and not r['teacher_in_optimizer']
+        require(stats['updates'] == 4 and all(r['independent'] and r['resting_eval'] and r['no_grad']
+                and r['pseudo_bn'] == 'target_batch_no_tracking' and r['bn_names'] and not r['teacher_in_optimizer']
                 for r in rows if r['event'] == 'teacher_check')
                 and sum(r['event'] == 'teacher_check' for r in rows) == segments
                 and sum(r['event'] == 'tail_check' and r['target_label_guard'] for r in rows) == segments,
@@ -429,10 +452,11 @@ def verify_resume(direct, resumed):
         fields = {
             'batch': ('attempted_batches', 'iter', 'status', 'stems', 'target_meta', 'positions', 'crops',
                       'srcs_class', 'mixed_indices', 'classmix_sha256', 'lr', 'next_lr', 'scheduler_step',
+                      'target_bn_hits', 'student_bn_hits', 'pseudo_no_grad', 'teacher_unchanged', 'bn_restored',
                       'batch_q', 'q', 'mix_attempt', 'teacher_decay', 'strong_input_verified', 'forwards', 'mix_backward',
                       'teacher_updates', 'mix_updates', 'mixed_target_pixels', 'mix_committed'),
             'checkpoint': ('iter', 'teacher_sha256', 'student_sha256', 'optimizer_sha256', 'positions', 'lr',
-                           'next_lr', 'teacher_decay', 'mix_totals', 'pending_mix', 'stream_sha256'),
+                           'next_lr', 'teacher_decay', 'mix_totals', 'pending_mix', 'pending_target_batches', 'stream_sha256'),
             'target_val': ('iter', 'selection_sha256', ck.METRIC, 'metrics', 'improved'),
         }
         evidence = {name: [{k: row.get(k) for k in keys} for row in rows if row['event'] == name]
@@ -450,6 +474,11 @@ def verify_resume(direct, resumed):
                 continue
             raw = {k: r['mix_attempt'][k] for k in totals}
             mecm.validate_stats(raw, 1)
+            ck.check_rates(r, cfg)
+            require(r['teacher_unchanged'] and r['pseudo_no_grad'] and r['bn_restored']
+                    and r['target_bn_hits'] and r['student_bn_hits'] == r['target_bn_hits'] * 2
+                    and all(sorted(r['target_bn_hits']) == e['bn_names'] for e in rows if e['event'] == 'teacher_check'),
+                    'Missing target BN evidence')
             require(ck.valid_digest(r['classmix_sha256']) and r['batch_q'] == raw['batch_q_sum']
                     and r['mix_attempt'] == mecm.summarize(raw) and r['strong_input_verified']
                     and r['forwards'] == ['teacher', 'student', 'student'] and r['mix_backward']
@@ -470,4 +499,4 @@ def verify_resume(direct, resumed):
         for i, (x, y) in enumerate(zip(rows, b[kind])):
             changed = [k for k in x if x[k] != y[k]]
             require(not changed, f'{kind} #{i+1} differs: {changed}')
-    print('A1 direct and resumed smoke agree on ClassMix, batch weights, windows, states, LR and Target Val.')
+    print('Direct and resumed smoke agree on ClassMix, batch weights, windows, states, LR and Target Val.')
