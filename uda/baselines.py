@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 from uda import checkpoint as ck, diagnostics, evaluation, run_io, train_config
-from uda.protocol import REFERENCE, LOCK_VERSION, check_reference, check_output
-from uda.config import MODES, PROJECT, SELECTION, list_configs, require
+from uda.protocol import HISTORICAL_SOURCE_ITERS, REFERENCE, LOCK_VERSION, check_reference, check_output
+from uda.config import COMPARISON_TASKS, FORMAL_ITERS, MODES, PROJECT, SELECTION, list_configs, require
 from uda.protocol import (batch_dir, fresh_dir, GROUPS, best_path, check_matrix, child, digest, key,
                           load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
@@ -17,12 +17,13 @@ from utils.logging_utils import timestamp, write_json
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                  epilog='Train order: 1 A1, 2 A3, 3 A4, 4 C1, 5 C2, 6 C3. '
-                                         'Source Only is read-only. Use train --plan to preview commands.')
+                                  epilog='15K pairs in order A1, A3, A4, C1, C2, C3. '
+                                         'Each runs Source Only then UDA. Use train --plan to preview commands.')
     cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'verify-source', 'verify-resume',
                                         'val-history', 'lock', 'test', 'summarize', 'freeze'))
-    cli.add_argument('--from', dest='start', type=int, default=1, help='first UDA job (1–6 inclusive)')
-    cli.add_argument('--to', dest='end', type=int, help='last UDA job (1–6 inclusive)')
+    cli.add_argument('--from', dest='start', type=int, default=1, help='first job (1–12, subgroup 1–6)')
+    cli.add_argument('--to', dest='end', type=int, help='last job (1–12, subgroup 1–6)')
+    cli.add_argument('--historical', action='store_true', help='verify-source only, audit the original 10K archive')
     cli.add_argument('--direct-run')
     cli.add_argument('--resumed-run')
     view = cli.add_argument_group('val-history (read one training run without a protocol or GPU)')
@@ -40,9 +41,7 @@ def parser():
 
 
 def arguments(args, task, mode, seed):
-    cmd = [task['config'], '--mode', mode]
-    if seed != 2026:
-        cmd.extend(['--seed', str(seed)])
+    cmd = [task['config'], '--mode', mode, '--seed', str(seed), '--max-iters', str(FORMAL_ITERS)]
     if args.datasets_root:
         cmd.extend(['--datasets-root', args.datasets_root])
     return cmd
@@ -50,13 +49,10 @@ def arguments(args, task, mode, seed):
 
 def make_matrix(args, seeds):
     training, evaluations, paths = {}, {}, {}
-    reference = read(REFERENCE)
     available = {t['task_id']: t for t in list_configs()}
-    require(list(reference) == ['A1', 'A3', 'A4', 'C1', 'C2', 'C3'], 'Invalid comparison roster')
     for seed in seeds:
-        for tid, row in reference.items():
+        for tid in COMPARISON_TASKS:
             task = available[tid]
-            require(task['name_dataset'] == row['direction'], f'{tid}: direction changed')
             if task['group'] not in GROUPS[args.group]:
                 continue
             for mode in MODES:
@@ -65,18 +61,28 @@ def make_matrix(args, seeds):
                 name = key(tid, mode, seed)
                 evaluations[name] = name
                 paths[name] = str(result_dir(args.protocol_dir, cfg).as_posix())
-                job = dict(config=task['config'], settings=cfg, run_dir=cfg['work_dir'])
-                if mode == 'source_only':
-                    primary = Path(cfg['work_dir'])
-                    flat = primary.parent.parent / primary.name
-                    job.update(action='reuse', candidates=[cfg['work_dir'], flat.as_posix()])
-                else:
-                    job.update(action='train', command=cmd)
-                training[name] = job
-    return dict(group=args.group, seeds=seeds, result_layout='flat', protocol='li-fig2-v1', training=training,
+                training[name] = dict(config=task['config'], settings=cfg, run_dir=cfg['work_dir'],
+                                      action='train', command=cmd)
+    return dict(group=args.group, seeds=seeds, result_layout='flat', protocol=train_config.UDA_VERSION, training=training,
                 datasets_root=cfg['datasets_root'], evaluations=evaluations, result_paths=paths,
-                train_count=len(training)//2, reuse_count=len(training)//2,
+                max_iters=FORMAL_ITERS, train_count=len(training), reuse_count=0,
                 evaluation_count=len(evaluations), pairs=len(evaluations)//2)
+
+
+def historical_sources(matrix):
+    """Build read-only audit inputs, isolated from training and registration."""
+    jobs = {}
+    for name, job in matrix['training'].items():
+        cfg = job['settings']
+        if cfg['mode'] != 'source_only':
+            continue
+        path = Path(cfg['work_dir']).parent / (cfg['name'] + '_source_only')
+        legacy = dict(cfg, work_dir=path.as_posix(), runner=dict(cfg['runner'], max_iters=HISTORICAL_SOURCE_ITERS),
+                      lr_scheduler=dict(cfg['lr_scheduler'], T_max=HISTORICAL_SOURCE_ITERS))
+        legacy.pop('experiment_id')
+        jobs[name] = dict(settings=legacy, run_dir=legacy['work_dir'], action='audit',
+                          candidates=[legacy['work_dir'], (path.parent.parent / path.name).as_posix()])
+    return dict(training=jobs, datasets_root=matrix['datasets_root'], pairs=matrix['pairs'])
 
 
 def apply_map(matrix, mapping):
@@ -86,7 +92,7 @@ def apply_map(matrix, mapping):
                 f'{name}: expected an absolute run directory')
         job = matrix['training'][name]
         job['run_dir'] = path
-        if job['action'] == 'reuse':
+        if job['action'] == 'audit':
             job['candidates'] = [path]
     paths = [Path(path).resolve() for t in matrix['training'].values()
              for path in t.get('candidates', [t['run_dir']])]
@@ -100,7 +106,6 @@ def hashes():
              'datasets/rs_dataset.py', 'datasets/rs_views.py', 'datasets/transforms.py', 'datasets/uda_dataset.py',
              'utils/metrics.py', 'utils/inference.py', 'utils/losses.py', 'utils/checkpoint.py', 'utils/confusion_plot.py',
              'configs/models/sam2_unet_hiera_large.json', 'configs/_base_/uda/uda.py',
-             'configs/source_only_comparison.json',
              'configs/_base_/schedules/adamw_cosine_iter.py']
     for pattern in ('uda/*.py', 'configs/sam2_unet/*_sam2_unet.py', 'configs/_base_/datasets/uda_*.py',
                     'configs/datasets/*.json'):
@@ -131,11 +136,12 @@ def jobs(matrix, start=1, end=None):
         if not start <= i <= end:
             continue
         cfg = job['settings']
-        require(cfg['mode'] == 'uda' and cfg['task_id'] in read(REFERENCE), 'Only Li-UDA can be scheduled')
+        require(cfg['mode'] in MODES and cfg['task_id'] in COMPARISON_TASKS
+                and cfg['runner']['max_iters'] == FORMAL_ITERS, 'Expected a 15K comparison job')
         cmd = ['python', '-u', 'tools/train.py', *job['command'], '--work-dir', job['run_dir']]
         _, actual = train_config.resolve(train_config.parser().parse_args(cmd[3:]))
         require(actual == dict(cfg, work_dir=Path(job['run_dir']).as_posix()), 'Command differs from plan')
-        tag = f"[{i}/{len(entries)}] {cfg['task_id']} {cfg['name_dataset']} uda"
+        tag = f"[{i}/{len(entries)}] {cfg['experiment_id']} {cfg['name_dataset']}"
         selected.append((tag, cmd, job['run_dir']))
     return selected
 
@@ -163,18 +169,19 @@ def source_path(job):
     paths = [Path(p) for p in job['candidates']]
     found = [p for p in paths if p.exists() or p.is_symlink()]
     require(len(found) == 1 and found[0].is_dir() and not found[0].is_symlink(),
-            f"Expected exactly one historical directory, candidates={paths}, found={found}")
+            f"Expected exactly one historical directory, candidates={paths}, found={found}. "
+            "Use --run-map FILE.json to specify the original run.")
     return found[0]
 
 
 def verified(job):
-    reuse = job['action'] == 'reuse'
-    path = source_path(job) if reuse else Path(job['run_dir'])
+    historical = job['action'] == 'audit'
+    path = source_path(job) if historical else Path(job['run_dir'])
     job['run_dir'] = str(path)
     require(path.is_dir(), f'Missing run: {path}')
     state = read(path/'run_state.json')
     require(state.get('mode', 'source_only') == job['settings']['mode'], f'{path}: method mismatch')
-    if reuse:
+    if historical:
         expected = read(REFERENCE)[job['settings']['task_id']]
         require(state['run_id'] == expected['run_id'], f'{path}: unexpected historical run_id')
         log, events = run_io.logs(state)
@@ -184,7 +191,7 @@ def verified(job):
         missing = [str(path/f) for f in files if not (path/f).is_file()]
         require(not missing, f'Missing evidence: {missing}')
     record = diagnostics.inspect(path, job['settings'], formal=True)
-    if reuse:
+    if historical:
         check_reference(record)
     return record
 
@@ -208,31 +215,35 @@ def historical_log(job):
 
 
 def verify_source(root, matrix):
-    out = fresh_dir(root, 'source_audit')
+    historical = all(job['action'] == 'audit' for job in matrix['training'].values())
+    out = fresh_dir(root, 'historical_source_audit' if historical else 'source_audit')
     records, errors = {}, {}
     for name, job in matrix['training'].items():
-        if job['action'] != 'reuse':
+        if job['settings']['mode'] != 'source_only':
             continue
         try:
             records[name] = verified(job)
             print(name, 'verified', job['run_dir'], flush=True)
         except Exception as exc:
-            errors[name] = dict(candidates=job['candidates'], reason=str(exc), history=historical_log(job))
+            errors[name] = dict(candidates=job.get('candidates', [job['run_dir']]), reason=str(exc))
+            if historical:
+                errors[name]['history'] = historical_log(job)
             print(name, errors[name], file=sys.stderr)
     out.mkdir(parents=True)
     write_json(out/'source_audit.json', dict(verified=records, errors=errors, split='target_val'))
     print('Source audit', out)
-    require(not errors and len(records) == matrix['reuse_count'], 'Source audit incomplete')
+    require(not errors and len(records) == matrix['pairs'],
+            'Source audit incomplete. Check the listed paths or supply --run-map FILE.json.')
 
 
 def val_pairs(out, matrix, records):
     pairs = []
     for name, job in matrix['training'].items():
-        if job['action'] != 'reuse':
+        if job['settings']['mode'] != 'source_only':
             continue
         cfg = job['settings']
         tid = cfg['task_id']
-        row = dict(task=tid, direction=cfg['name_dataset'], seed=cfg['seed'], split='target_val',
+        row = dict(task=tid, direction=cfg['name_dataset'], seed=cfg['seed'], max_iters=FORMAL_ITERS, split='target_val',
                    selection='Target Val labels select the student')
         for mode in MODES:
             run = records.get(key(tid, mode, cfg['seed']))
@@ -271,10 +282,8 @@ def diagnose(root, matrix, *, plots=False, export_val_history=False):
             row.update(record['diagnostic'], status='verified', run_dir=str(run))
         except Exception as error:
             row.update(status='incomplete', error=str(error))
-            if job['action'] == 'reuse':
-                row['history'] = historical_log(job)
         reports.append(row)
-        print(name, row['status'], row.get('error', ''))
+        print(name, row['status'], row.get('error', ''), *row.get('warnings', []))
     write_json(out/'diagnostics.json', dict(runs=reports, curves=curves, sources=matrix['evaluations'],
                unknown_reason='Unavailable in original log, no valid denominator, or not applicable to this method'))
     table(out/'training_diagnostics.csv', reports)
@@ -286,11 +295,11 @@ def diagnose(root, matrix, *, plots=False, export_val_history=False):
     require(len(records) == matrix['evaluation_count'], 'Incomplete evidence, see diagnostics')
     if matrix['group'] == 'comparison':
         check_matrix(dict(version=LOCK_VERSION, rules=dict(selection=SELECTION, split='target_test'),
-                          matrix=matrix, runs=records))
+                          matrix=matrix, runs=records), require_positive=False)
 
 
 def resources(out, reports):
-    fields = ('name', 'status', 'total_parameters', 'trainable_parameters', 'gpu_name', 'source_samples',
+    fields = ('name', 'experiment_id', 'max_iters', 'status', 'total_parameters', 'trainable_parameters', 'gpu_name', 'source_samples',
               'target_samples', 'iter', 'attempted_batches', 'train_window_s', 'wall_span_s', 'data_wait_s',
               'source_samples_per_s', 'val_s', 'peak_allocated_mib', 'peak_reserved_mib',
               'val_peak_allocated_mib', 'val_peak_reserved_mib')
@@ -310,7 +319,7 @@ def lock_runs(root, matrix, args):
     rule = dict(split='target_test', labels='Target Val for student selection, Target Test for final evaluation only', ignore=255, undefined='null, omit in mean',
                 merge='whole / FP32 main logits / coverage mean / argmax', selection=SELECTION,
                 relocation='Only dataset mount prefix may change. Preserve relative paths and byte identity.')
-    rule['uda'] = 'Committed Mix with target pixels and teacher update at every successful step'
+    rule['uda'] = 'ClassMix and teacher at every successful step. Positive target weight required by best step.'
     data = dict(version=LOCK_VERSION, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
                 test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
     data['not_verified'] = validate_registration(data)
@@ -328,10 +337,10 @@ def lock_runs(root, matrix, args):
 def describe(lock):
     m = lock['matrix']
     lines = ['# UDA 基线协议', '', f"协议 {lock['protocol_id']}，组别 {m['group']}，种子 {m['seeds']}。",
-             f"复用 {m['reuse_count']} 项，仅训练 {m['train_count']} 项，共 {m['pairs']} 对。", '',
+             f"独立训练 {m['train_count']} 项，每项 {m['max_iters']} 次成功更新，共 {m['pairs']} 对。", '',
              '只按独立目标 Val 全图 mIoU 严格提升选学生。目标 Test 独立报告。主头 FP32 logits 按覆盖均值融合，忽略 255，缺类不计均值。',
              '只允许重定位数据挂载前缀。实际配置、类别和摘要见 protocol.lock.json。',
-             'UDA 最佳步及以前须有实际混入目标像元的更新，计数依次为最佳步与全程。',
+             'UDA 最佳步及以前须有正权重目标监督。表中记录截至最佳步及全程的正权重更新次数。',
              f"尚未核实的光谱对照 {lock['not_verified']}。",
              '已披露目标测试参与设计。' if lock.get('test_informed_design') else '',
              lock.get('revision_note') or '', '', '|评价|训练来源|最佳步|最佳来源|目标贡献步|Target Val mIoU|SHA-256|',
@@ -339,7 +348,8 @@ def describe(lock):
     for name, origin in m['evaluations'].items():
         r = lock['runs'][origin]
         d = r['diagnostic']
-        counts = f"{d['best_mix_updates']}/{d['mix_updates']}" if r['mode'] == 'uda' else '—'
+        counts = (f"{d['best_positive_target_updates']}/{d['positive_target_updates']}"
+                  if r['mode'] == 'uda' else '—')
         lines.append(f"|{name}|{origin}|{r['best']['iter']}|{r['best']['run_id']}|{counts}|{r['best']['score']}|{r['sha256']}|")
     return '\n'.join(lines)+'\n'
 
@@ -410,6 +420,8 @@ def val_history(root, out_dir=None, full=False):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    require(not args.historical or (args.action == 'verify-source' and not args.plan),
+            '--historical is only for read-only verify-source audits')
     if args.action == 'val-history':
         if not args.run_dir or args.full and args.out_dir is None:
             cli.error('val-history requires --run-dir and --full requires --out-dir')
@@ -428,7 +440,7 @@ def main(argv=None):
     seeds = [args.seed]
     action = 'plan' if args.plan else args.action
     require(args.action == 'train' or (args.start == 1 and args.end is None), 'Ranges apply to train only')
-    require(args.seed == 2026 or args.action == 'train', 'The historical comparison requires seed 2026')
+    require(args.seed == 2026 or args.action == 'train', 'The registered comparison requires seed 2026')
     group = 'comparison' if args.action == 'test' else args.group
     args.protocol_dir = args.protocol_dir or batch_dir(group, seeds).as_posix()
     require(not (args.plots or args.export_val_history) or action in ('diagnose', 'plan'), 'Diagnostic options only')
@@ -438,6 +450,8 @@ def main(argv=None):
     if action in ('plan', 'train', 'diagnose', 'verify-source', 'lock'):
         require(args.num_workers is None or args.action == 'test', 'Comparison uses the fixed student recipe')
         matrix = make_matrix(args, seeds)
+        if args.historical:
+            matrix = historical_sources(matrix)
         if args.run_map:
             apply_map(matrix, read(args.run_map))
         if args.action == 'train':
@@ -457,7 +471,7 @@ def main(argv=None):
         require(not (root/'frozen').exists(), 'Frozen protocol is read-only')
         require(action != 'lock' or args.group == 'comparison', 'Only the complete comparison can be locked')
         require(not (root/'training_plan.json').exists() and not (root/'registered').exists(),
-                'Old registration directory. Choose a separate Li-UDA protocol directory.')
+                f'Old registration directory: {root}. {train_config.INCOMPATIBLE}')
         apply_map(matrix, {})
         for job in matrix['training'].values():
             for candidate in job.get('candidates', [job['run_dir']]):

@@ -4,14 +4,19 @@ import csv
 from datetime import datetime, timedelta
 import re
 
-from uda import checkpoint as ck
+from uda import checkpoint as ck, mecm
 from uda.config import SELECTION, require
+from uda.train_config import UDA_VERSION, INCOMPATIBLE
 from uda.protocol import SCORES, SOURCE_FIELDS, metrics, read
 from utils.logging_utils import atomic_file, format_log_value
 
 
 GROUP_SCORES = ('Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU')
 CLASS_SCORES = ('IoU', 'F1', 'Precision', 'Recall')
+MIX_PANELS = ('source', 'source_gt', 'target_weak', 'teacher_pseudo', 'C_1_source', 'mix',
+              'strong_mix_input', 'full_Ym', 'student_prediction')
+MIX_COLUMNS = ('batch_q_mean', 'positive_target_updates', 'effective_target_pixels',
+               'effective_target_fraction', 'loss_mix_target')
 
 
 def new_logs():
@@ -58,6 +63,7 @@ def configuration(root, state, *names, reader=read):
     if 'selection_identity' in identity:
         data['selection_identity'] = identity['selection_identity']
     if cfg['mode'] == 'uda':
+        require(cfg.get('uda', {}).get('version') == UDA_VERSION, INCOMPATIBLE)
         adaptation = data['adaptation_identity'] = identity['adaptation']
         adaptation['recipe'] = cfg['uda']
         identity['stream']['target'] = adaptation['target']
@@ -80,10 +86,15 @@ def committed_vals(rows, *, mode=None, legacy=False):
             require(row['latest'] == dict(iter=step, path='latest.pth') and row['best'] == val['best'],
                     'Inconsistent validation commit')
             if (mode or val.get('mode')) == 'uda':
+                require(val.get('uda_version') == row.get('uda_version') == UDA_VERSION
+                        and row.get('checkpoint_version') == ck.VERSIONS['uda'], INCOMPATIBLE)
                 require(all(type(e.get(k)) is int and e[k] == step for e in (val, row)
                             for k in ('teacher_updates', 'mix_updates'))
-                        and row['mixed_target_pixels'] == val['mixed_target_pixels'] >= step > 0,
+                        and row['mixed_target_pixels'] == val['mixed_target_pixels'] == row['mix_totals']['mix_tgt_pixels']
+                        and row['mix_totals']['updates'] == step > 0,
                         'Invalid Mix contribution at validation commit')
+                totals = mecm.summarize(row['mix_totals'])
+                val = dict(val, mix_cumulative={k: totals[k] for k in MIX_COLUMNS})
             if not legacy:
                 require(ck.valid_digest(row['best_sha256']) and val['eval_split'] == kind
                         and row['selection_sha256'] == val['selection_sha256'] == val['best']['selection_sha256'],
@@ -124,6 +135,10 @@ def compact_row(event, cfg):
                    direction=cfg['name_dataset'], seed=cfg['seed'], run_id=event['run_id'], tiles=event['val_tiles'],
                    patches=event['val_samples'], valid_pixels=m['valid_pixels'])
         row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
+        if 'experiment_id' in cfg:
+            row.update(experiment_id=cfg['experiment_id'], max_iters=cfg['runner']['max_iters'])
+        if cfg['mode'] == 'uda':
+            row.update({'cumulative_'+k: v for k, v in event['mix_cumulative'].items()})
         return row
     # Historical source-only selection logs retain their original projection.
     row = dict(iter=event['iter'])
@@ -205,8 +220,12 @@ def val_row(event, cfg):
                mix_updates=event.get('mix_updates'),
                mode=cfg['mode'], seed=cfg['seed'], direction=cfg['name_dataset'],
                run_id=event['run_id'], timestamp=event['timestamp'])
+    if 'experiment_id' in cfg:
+        row.update(experiment_id=cfg['experiment_id'], max_iters=cfg['runner']['max_iters'])
     if cfg['selection'] == SELECTION:
         row.update(eval_split=event['eval_split'], domain=event['domain'], view=event['view'])
+        if cfg['mode'] == 'uda':
+            row.update({'cumulative_'+k: v for k, v in event['mix_cumulative'].items()})
     return row
 
 
@@ -234,7 +253,10 @@ def window_line(source, target=None):
         return line+'  loss '+format_log_value(source.get('mean_step_source'))
     require(n == target['updates'], 'Source and Mix windows differ')
     return (line + f"  loss {target['loss_total']:.4f}  loss_src {target['loss_src']:.4f}"
-            f"  loss_mix {target['loss_mix']:.4f}  q {target['q_mean']:.4f}  masked {target['mask_rate']:.2%}")
+            f"  loss_mix {target['loss_mix']:.4f}  q_mean {target['q_mean']:.5g}"
+            f"  batch_q_mean {target['batch_q_mean']:.5g}  positive_target_updates {target['positive_target_updates']}/{n}"
+            f"  effective_target_fraction {target['effective_target_fraction']:.5g}"
+            f"  loss_mix_target {target['loss_mix_target']:.5g}  teacher_decay {source['teacher_decay']:.7g}")
 
 
 def score_line(m):

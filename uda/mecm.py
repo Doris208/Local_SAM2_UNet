@@ -1,10 +1,17 @@
-"""Li et al. (2025), equations 6–11. Source classes and visible blocks use independent draws."""
+"""Per-image ClassMix, full strong views and batch-weighted main-head supervision."""
+from __future__ import annotations
+
+from dataclasses import dataclass
 import math
 import random
 from hashlib import sha256
+from typing import TYPE_CHECKING
 
 from uda.config import require
 from uda import teacher
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 
 def seed_for(seed, delivered, role):
@@ -35,14 +42,20 @@ def mix(xs, ys, xt, yt, vt, c):
     return torch.where(c[:, None], xs, xt), torch.where(c, ys, yt).masked_fill(~valid, 255), valid
 
 
-def visible(shape, recipe, seed, device):
-    import torch
-    import torch.nn.functional as F
-    b, h, w = shape
-    grid, p = recipe['grid'], recipe['mask_probability']
-    values = torch.rand((b, 1, grid, grid), generator=torch.Generator().manual_seed(seed))
-    blocks = values > p if p else torch.ones_like(values, dtype=torch.bool)
-    return F.interpolate(blocks.float(), size=(h, w), mode='nearest')[:, 0].bool().to(device)
+@dataclass
+class Prepared:
+    image: Tensor
+    labels: Tensor
+    valid: Tensor
+    classes: Tensor
+    batch_q: float
+    stats: dict
+    panels: list[Tensor] | None
+    expected: Tensor | None = None
+
+
+def strong_input(aug, valid):
+    return aug.masked_fill(~valid[:, None], 0.)
 
 
 def strong(images, norm, recipe, rng):
@@ -71,7 +84,7 @@ def histogram(labels):
     return torch.bincount(labels, minlength=5).tolist()
 
 
-def prepare(source, target, model, cfg, device, delivered, norm, trace):
+def prepare(source, target, model, cfg, device, delivered, norm, trace, visualize):
     import torch
     recipe = cfg['uda']
     xs, ys = source['image'].to(device), source['label'].to(device)
@@ -91,18 +104,33 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace):
     trace.update(excluded=reasons, mixed_indices=indices)
     if not indices:
         return None
-    yt, conf, q = teacher.predict(model, xt, vt, cfg)
+    yt, conf = teacher.predict(model, xt, vt, cfg)
     trace['teacher_attempted'] = True
+    q, num, den, batch_q = teacher.reliability(conf, vt, ok, recipe['pseudo_threshold'])
+    if batch_q is None:
+        return None
     xm, ym, valid = mix(xs, ys, xt, yt, vt, c)
     aug = strong(xm, norm, recipe, random.Random(seed_for(cfg['seed'], delivered, 'photo')))
-    k = visible(ym.shape, recipe, seed_for(cfg['seed'], delivered, 'block'), device)
-    xin = aug.masked_fill(~(k & valid)[:, None], 0.)
-    xin, ym, valid, c, k = (x[ok] for x in (xin, ym, valid, c, k))
+    aug, ym, valid, c = (x[ok] for x in (aug, ym, valid, c))
+    expected = None
+    if cfg['run_purpose'] == 'smoke':
+        expected = aug.detach().clone().masked_fill(~valid[:, None], 0.)
+        require(torch.equal(valid, torch.where(c, ys[ok].ne(255), vt[ok]))
+                and torch.equal(ym, torch.where(c, ys[ok], yt[ok]).masked_fill(~valid, 255))
+                and torch.equal(xm[ok], torch.where(c[:, None], xs[ok], xt[ok])),
+                'ClassMix image, labels or validity differ')
+    xin = strong_input(aug, valid)
+    src, tgt = valid & c, valid & ~c
+    hist = histogram(ym[tgt])
+    target_count = sum(hist)
     stats = empty_stats()
     stats.update(reasons, updates=1, mix_updates=1, images=len(xs), pairs=len(indices), q_sum=q.sum().item(),
                  confidence_sum=conf[vt].sum().item(), target_valid_pixels=int(vt.sum()),
-                 pseudo_hist=histogram(yt[vt]), mix_tgt_hist=histogram(ym[valid & ~c]),
-                 mix_src_pixels=int((valid & c).sum()), mix_tgt_pixels=int((valid & ~c).sum()))
+                 pseudo_hist=histogram(yt[vt]), mix_tgt_hist=hist,
+                 mix_src_pixels=int(src.sum()), mix_tgt_pixels=target_count,
+                 high_conf_pixels=num, reliability_pixels=den, batch_q_sum=batch_q,
+                 positive_target_updates=int(batch_q > 0 and target_count > 0),
+                 effective_target_pixels=batch_q * target_count, effective_tgt_hist=[batch_q*v for v in hist])
     meta = source['meta']
     stats.update(srcs_draws=histogram(meta['srcs_class']), crop_hits=int(meta['srcs_hit'].sum()),
                  crop_misses=int((~meta['srcs_hit']).sum()), single_fallbacks=int(meta['srcs_single'].sum()),
@@ -110,45 +138,69 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace):
     panels = None
     if cfg['trace_batches']:
         from uda.runtime import state_digest
-        trace.update(q=q.tolist(), masks_sha256=state_digest({'C': c, 'K': k}))
+        trace.update(q=q.tolist(), batch_q=batch_q, classmix_sha256=state_digest({'C': c, 'valid': valid}))
+    if visualize:
         i = indices[0]
-        panels = [xs[i], ys[i], xt[i], yt[i], c[0], xm[i], k[0], xin[0], ym[0]]
-    return xin, ym, valid, k, stats, panels
+        panels = [xs[i], ys[i], xt[i], yt[i], c[0], xm[i], xin[0], ym[0]]
+    return Prepared(xin, ym, valid, c, batch_q, stats, panels, expected)
 
 
-def reduce_ce(ce, valid, k):
-    masked, visible_pixels = valid & ~k, valid & k
+def reduce_ce(ce, valid, c, batch_q, *, audit=False):
+    import torch
+    src, tgt = valid & c, valid & ~c
+    weight = src.float() + tgt.float() * batch_q
     n = int(valid.sum())
-    require(n > 0, 'No valid Mix supervision')
-    return ce.masked_fill(~valid, 0.).sum()/n, dict(
-        mix_valid_pixels=n, mix_masked_valid_pixels=int(masked.sum()),
-        mix_visible_valid_pixels=int(visible_pixels.sum()),
-        masked_ce_sum=ce.detach()[masked].sum().item(), visible_ce_sum=ce.detach()[visible_pixels].sum().item())
+    require(n > 0 and 0 <= batch_q <= 1, 'Invalid Mix supervision or batch weight')
+    loss = (ce * weight).sum() / n
+    target = (ce.detach() * tgt.float() * batch_q).sum() / n
+    if audit:
+        require(torch.equal(src | tgt, valid) and not (src & tgt).any()
+                and src.flatten(1).any(1).all() and tgt.flatten(1).any(1).all()
+                and (weight[src] == 1).all() and (weight[tgt] == batch_q).all() and not weight[~valid].any(),
+                'Bad ClassMix partition or weight')
+        source_sum, target_sum = ce.detach()[src].sum(), ce.detach()[tgt].sum()
+        torch.testing.assert_close(loss.detach(), (source_sum + batch_q * target_sum) / n)
+        torch.testing.assert_close(target, batch_q * target_sum / n)
+    return loss, dict(mix_valid_pixels=n, target_loss_sum=target.item())
 
 
 def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
     import torch
     import torch.nn.functional as F
     from uda.runtime import autocast
-    image, labels, valid, k, stats, panels = prepared
-    teacher.check_tensor(image, image.shape, image.device, 'masked mix')
-    with autocast(cfg['precision']):
-        outputs = student(image)
+    image, labels, valid = prepared.image, prepared.labels, prepared.valid
+    stats, panels = prepared.stats, prepared.panels
+    teacher.check_tensor(image, (len(labels), 3, *labels.shape[1:]), labels.device, 'strong mix')
+    audit = cfg['run_purpose'] == 'smoke'
+    if audit:
+        def verify_input(module, inputs):
+            require(torch.equal(inputs[0], prepared.expected), 'Student input differs from full strong mix')
+            trace['strong_input_verified'] = True
+        hook = student.register_forward_pre_hook(verify_input)
+    try:
+        with autocast(cfg['precision']):
+            outputs = student(image)
+    finally:
+        if audit:
+            hook.remove()
+            prepared.expected = None
+    if audit:
+        require(trace.get('strong_input_verified') and torch.equal(labels.ne(255), valid),
+                'Missing strong input check or misaligned supervision')
     teacher.check_heads(outputs, image, 'mix')
     ce = F.cross_entropy(outputs[0].float(), labels, ignore_index=255, reduction='none')
-    loss, parts = reduce_ce(ce, valid, k)
+    loss, parts = reduce_ce(ce, valid, prepared.classes, prepared.batch_q, audit=audit)
     value = loss.detach().item()
     require(math.isfinite(value), 'Non-finite Mix loss')
     stats.update(parts, source_sum=src_loss, mix_sum=value, total_sum=src_loss+value, head_sums=heads)
     validate_stats(stats, 1)
     if panels is not None:
         panels.append(outputs[0][0].detach().argmax(0))
-    audit = cfg['run_purpose'] == 'smoke' and scaler is None
-    if audit:
+    if audit and scaler is None:
         before = student.head.weight.grad.clone()
     teacher.backward(loss, scaler)
     trace['mix_backward'] = True
-    if audit:
+    if audit and scaler is None:
         require(not torch.equal(before, student.head.weight.grad), 'Mix did not contribute to accumulated gradients')
     return stats
 
@@ -156,15 +208,18 @@ def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
 def empty_stats():
     return dict(updates=0, mix_updates=0, images=0, pairs=0, q_sum=0., confidence_sum=0., target_valid_pixels=0,
                 pseudo_hist=[0]*5, mix_tgt_hist=[0]*5, mix_src_pixels=0, mix_tgt_pixels=0, mix_valid_pixels=0,
-                mix_masked_valid_pixels=0, mix_visible_valid_pixels=0, masked_ce_sum=0., visible_ce_sum=0.,
+                high_conf_pixels=0, reliability_pixels=0, batch_q_sum=0., positive_target_updates=0,
+                effective_target_pixels=0., effective_tgt_hist=[0.]*5, target_loss_sum=0.,
                 source_sum=0., mix_sum=0., total_sum=0., head_sums=[0.]*3, srcs_draws=[0]*5, crop_hits=0,
                 crop_misses=0, single_fallbacks=0, crop_attempts=0, no_source=0, single_class=0, invalid_target=0,
                 covered_target=0)
 
 
 def accumulate(total, stats):
+    require(total.keys() == stats.keys(), 'Mix statistic schema differs')
     for key, value in stats.items():
         if isinstance(value, list):
+            require(len(total[key]) == len(value), f'Bad histogram length: {key}')
             total[key] = [x+y for x, y in zip(total[key], value)]
         else:
             total[key] += value
@@ -179,9 +234,18 @@ def validate_stats(s, steps):
             default = default[0]
         require(all((type(v) is int if type(default) is int else type(v) in (float, int))
                     and math.isfinite(v) and v >= 0 for v in values), f'Invalid Mix statistic: {key}')
+    positive, effective = s['positive_target_updates'], s['effective_target_pixels']
+    require(s['high_conf_pixels'] <= s['reliability_pixels'] <= s['target_valid_pixels']
+            and s['mix_tgt_pixels'] <= s['reliability_pixels']
+            and s['batch_q_sum'] <= positive <= steps and effective <= s['mix_tgt_pixels']
+            and bool(positive) == bool(effective) == bool(s['batch_q_sum']) == bool(s['high_conf_pixels'])
+            and (positive or not s['target_loss_sum'])
+            and s['target_loss_sum'] <= s['mix_sum'] + 1e-6 * s['mix_sum']
+            and math.isclose(sum(s['effective_tgt_hist']), effective, rel_tol=1e-9)
+            and all(e <= v <= t for e, v, t in zip(s['effective_tgt_hist'], s['mix_tgt_hist'], s['pseudo_hist'])),
+            'Inconsistent batch reliability or target contribution')
     require(s['updates'] == s['mix_updates'] == steps <= s['pairs'] <= min(s['mix_src_pixels'], s['mix_tgt_pixels'])
             and s['mix_src_pixels'] + s['mix_tgt_pixels'] == s['mix_valid_pixels']
-            == s['mix_masked_valid_pixels'] + s['mix_visible_valid_pixels']
             and sum(s['mix_tgt_hist']) == s['mix_tgt_pixels'] <= s['target_valid_pixels'] == sum(s['pseudo_hist'])
             and sum(s['srcs_draws']) == s['images'] == s['crop_hits'] + s['crop_misses']
             == s['pairs'] + s['single_class'] + s['no_source'] + s['invalid_target'] + s['covered_target']
@@ -189,6 +253,10 @@ def validate_stats(s, steps):
             and math.isclose(s['source_sum'], s['head_sums'][0]+.4*sum(s['head_sums'][1:]), rel_tol=1e-6)
             and math.isclose(s['source_sum'] + s['mix_sum'], s['total_sum'], rel_tol=1e-7)
             and (steps or s == empty_stats()), 'Inconsistent Mix updates, pixels or losses')
+    if steps == 1:
+        q = s['high_conf_pixels'] / s['reliability_pixels']
+        require(s['batch_q_sum'] == q and effective == q * s['mix_tgt_pixels']
+                and s['effective_tgt_hist'] == [q*v for v in s['mix_tgt_hist']], 'Wrong batch weight')
 
 
 def summarize(s):
@@ -200,6 +268,6 @@ def summarize(s):
                 loss_src_main=s['head_sums'][0]/n, loss_src_aux1=s['head_sums'][1]/n,
                 loss_src_aux2=s['head_sums'][2]/n, q_mean=s['q_sum']/s['images'],
                 confidence_mean=s['confidence_sum']/s['target_valid_pixels'],
-                crop_hit_rate=s['crop_hits']/s['images'], mask_rate=s['mix_masked_valid_pixels']/s['mix_valid_pixels'],
-                masked_ce=s['masked_ce_sum']/s['mix_masked_valid_pixels'] if s['mix_masked_valid_pixels'] else None,
-                visible_ce=s['visible_ce_sum']/s['mix_visible_valid_pixels'] if s['mix_visible_valid_pixels'] else None)
+                crop_hit_rate=s['crop_hits']/s['images'], batch_q_mean=s['batch_q_sum']/n,
+                effective_target_fraction=s['effective_target_pixels']/s['mix_tgt_pixels'],
+                loss_mix_target=s['target_loss_sum']/n)

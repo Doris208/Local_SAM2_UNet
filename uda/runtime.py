@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from datasets.rs_dataset import read_raster
 from tools.prepare_vaihingen import colorize_labels, label_colors
 from uda.config import require
+from uda.run_io import MIX_PANELS
 from utils.inference import TileAccumulator, infer_logits
 from utils.logging_utils import peak_memory_mib
 from utils.losses import PixelLossTotals
@@ -260,16 +261,19 @@ def audit_pair(student, teacher, optimizer):
 
 
 def save_mix(root, panels, norm, colors):
+    require(len(panels) == len(MIX_PANELS), 'Incomplete ClassMix visualization')
     root.mkdir(parents=True, exist_ok=False)
-    names = ('source', 'source_gt', 'target_weak', 'teacher_pseudo', 'C_1_source', 'mix',
-             'K_1_visible', 'masked_input', 'full_Ym', 'student_prediction')
-    for name, tensor in zip(names, panels):
+    for name, tensor in zip(MIX_PANELS, panels):
         data = tensor.detach().cpu().numpy()
-        if data.ndim == 3:
+        require(data.shape[-2:] == tuple(panels[0].shape[-2:]), f'Wrong panel geometry: {name}')
+        if name in ('source', 'target_weak', 'mix', 'strong_mix_input'):
+            require(data.ndim == 3 and data.shape[0] == 3 and data.dtype.kind == 'f', f'Expected image: {name}')
             image = data.transpose(1, 2, 0)*np.array(norm['std']) + np.array(norm['mean'])
             pixels = np.rint(image.clip(0, 1)*255).astype(np.uint8)
-        elif data.dtype == np.bool_:
+        elif name == 'C_1_source':
+            require(data.ndim == 2 and data.dtype == np.bool_, 'Expected boolean ClassMix selection')
             pixels = data.astype(np.uint8)*255
         else:
+            require(data.ndim == 2 and data.dtype.kind in 'iu', f'Expected class indices: {name}')
             pixels = colorize_labels(data.astype(np.uint8), colors, name)
         Image.fromarray(pixels).save(root / (name+'.png'))

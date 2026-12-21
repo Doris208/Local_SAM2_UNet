@@ -12,6 +12,8 @@ EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet'
 SELECTION = 'target_val/global_tile_mIoU/strict_max'
 EVAL_SPLITS = {'source_val': ('source', 'val'), 'target_val': ('target', 'val'), 'target_test': ('target', 'test')}
 MODES = ('source_only', 'uda')
+COMPARISON_TASKS = ('A1', 'A3', 'A4', 'C1', 'C2', 'C3')
+FORMAL_ITERS = 15000
 CLASSES = {
     'isprs': ['impervious_surface', 'building', 'low_vegetation', 'tree', 'car'],
     'ngmseg': ['goji', 'vegetation', 'building', 'water', 'road'],
@@ -118,16 +120,21 @@ def list_configs():
     return sorted(tasks, key=lambda t: t['task_id'])
 
 
-def plan(task, mode='source_only', seed=2026, datasets_root=None):
+def budget_tag(steps):
+    return f'{steps // 1000}k' if steps % 1000 == 0 else f'{steps}steps'
+
+
+def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=FORMAL_ITERS):
     require(mode in MODES and type(seed) is int and seed >= 0, 'Invalid mode or seed')
     root = task['datasets_root'] if datasets_root is None else str(datasets_root)
     require(bool(root), 'Empty datasets root')
     mount = PureWindowsPath(root) if PureWindowsPath(root).drive else PurePosixPath(root)
     result = {k: task[k] for k in ('task_id', 'config', 'name_dataset', 'name', 'group')}
-    suffix = '' if seed == 2026 else f'_seed_{seed}'
+    suffix = '_' + budget_tag(max_iters) + ('' if seed == 2026 else f'_seed_{seed}')
     parent = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset']
     work = parent / (task['name'] + '_' + mode + suffix)
-    result.update(mode=mode, seed=seed, datasets_root=mount.as_posix(), work_dir=work.as_posix(),
+    result.update(mode=mode, seed=seed, experiment_id=task['task_id'] + '_' + mode + suffix,
+                  datasets_root=mount.as_posix(), work_dir=work.as_posix(),
                   classes=CLASSES[task['group']])
     for role, selected in task['data']['train'].items():
         spec = task['domains'][selected['domain']]

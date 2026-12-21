@@ -179,9 +179,10 @@ class Session:
 
     def event(self, event, **values):
         record = dict(timestamp=timestamp(), event=event, run_id=self.run_id, mode=self.cfg['mode'],
+                      experiment_id=self.cfg['experiment_id'],
                       task_id=self.cfg['task_id'], direction=self.cfg['name_dataset'], **self.p)
         if self.cfg['mode'] == 'uda':
-            record.update(run_purpose=self.cfg['run_purpose'])
+            record.update(run_purpose=self.cfg['run_purpose'], uda_version=self.cfg['uda']['version'])
         record.update(values)
         line = json.dumps(record, ensure_ascii=False, allow_nan=False)
         self.events.write(line + '\n')
@@ -322,7 +323,7 @@ class Session:
         self.baseline.set_train_mode(self.model, self.pretrained_eval)
         self.snapshot(task, params)
         self.logger.info('%s  %s  seed %d  batch %d  updates %d  Target Val every %d  %s %s',
-                         cfg['name_dataset'], cfg['mode'], cfg['seed'], cfg['data']['train_batch_size'],
+                         cfg['name_dataset'], cfg['experiment_id'], cfg['seed'], cfg['data']['train_batch_size'],
                          cfg['runner']['max_iters'], cfg['evaluation']['interval'], self.device, cfg['precision'])
         if cfg['mode'] == 'uda':
             self.logger.info('UDA settings %s  SRCS %s', cfg['uda'], self.stream.srcs_identity['classes'])
@@ -389,6 +390,10 @@ class Session:
         if self.cfg['mode'] == 'uda':
             from uda.comparison import spatial_evidence
             paths.append(UDA_RECIPE)
+            details['implementation_sha256'] = {
+                name: ck.file_digest(PROJECT / name) for name in (
+                    'SAM2UNet.py', 'uda/train_config.py', 'uda/data.py', 'uda/teacher.py', 'uda/mecm.py',
+                    'uda/runner.py', 'uda/runtime.py', 'uda/checkpoint.py', 'utils/losses.py')}
             details['srcs_index'] = self.stream.srcs_identity
             details['comparison_identity'] = spatial_evidence(
                 self.stream.target_records, self.resume_id['adaptation'], self.run_id)
@@ -417,7 +422,7 @@ class Session:
             return 0, 'all_ignore', None
         if target is not None:
             prepared = mecm.prepare(source, target, self.teacher, self.cfg, self.device, self.stream.delivered,
-                                    self.norm, self.trace)
+                                    self.norm, self.trace, visualize=self.p['iter'] < 2)
             if prepared is None:
                 return valid, 'no_mix', None
         self.optimizer.zero_grad(set_to_none=True)
@@ -439,8 +444,6 @@ class Session:
             if self.audit:
                 require(self.calls == ['teacher', 'student', 'student'], 'Invalid forward count or order')
                 self.trace['forwards'] = list(self.calls)
-                require(stats['mix_masked_valid_pixels'] and stats['masked_ce_sum'] > 0,
-                        'Smoke expected supervised masked pixels')
             skipped = commit_step(self.optimizer, self.scaler)
             if not skipped:
                 self.trace['mix_committed'] = True
@@ -448,8 +451,8 @@ class Session:
                 self.p['mixed_target_pixels'] += stats['mix_tgt_pixels']
                 mecm.accumulate(self.mix_totals, stats)
                 mecm.accumulate(self.mix_window, stats)
-                if self.cfg['trace_batches'] and self.p['iter'] < 2:
-                    self.baseline.save_mix(self.work/'vis'/f"mix_{self.p['iter']+1}", prepared[-1],
+                if prepared.panels is not None:
+                    self.baseline.save_mix(self.work/'vis'/f"mix_{self.p['iter']+1}", prepared.panels,
                                            self.norm, self.colors)
         if target is None or not skipped:
             self.totals.update(sums, valid)
@@ -459,7 +462,7 @@ class Session:
 
     def after_update(self):
         if self.cfg['mode'] == 'uda':
-            decay = self.cfg['uda']['teacher_decay']
+            decay = teacher.decay(self.p['iter'], self.cfg['uda']['teacher_decay_cap'])
             evidence = teacher.update_teacher(self.model, self.teacher, decay, self.torch, self.audit)
             self.p['teacher_decay'] = decay
             self.p['teacher_updates'] += 1
@@ -509,6 +512,7 @@ class Session:
         if self.cfg['mode'] == 'uda':
             stats = mecm.summarize(self.mix_window)
             self.event('mix_train', window=stats, loss_src=stats['loss_src'], loss_mix=stats['loss_mix'],
+                       loss_mix_target=stats['loss_mix_target'],
                        loss_total=stats['loss_total'], seconds=self.seconds, **self.baseline.cuda_memory(self.device))
             self.mix_window = mecm.empty_stats()
         self.totals.sums.zero_()
@@ -567,6 +571,7 @@ class Session:
         if self.cfg['mode'] == 'uda':
             from uda.protocol import digest
             evidence.update(mix_totals=self.mix_totals, pending_mix=self.mix_window,
+                            checkpoint_version=ck.VERSIONS['uda'],
                             positions=payload['stream']['positions'], stream_sha256=digest(payload['stream']['identity']))
             if self.audit:
                 moments = {f'{i}/{k}': v for i, state in payload['optimizer']['state'].items()
@@ -596,10 +601,11 @@ def claim_work(cfg):
 def run(task, cfg):
     work = claim_work(cfg)
     state = dict(run_id=uuid4().hex, parent=None, resume_from=cfg['resume_from'], status='running',
-                 mode=cfg['mode'], task_id=cfg['task_id'], progress=ck.initial_progress(cfg['mode']),
+                 mode=cfg['mode'], task_id=cfg['task_id'], experiment_id=cfg['experiment_id'],
+                 progress=ck.initial_progress(cfg['mode']),
                  latest=None, best=None, best_sha256=None, failure=None, **run_io.new_logs())
     if cfg['mode'] == 'uda':
-        state.update(run_purpose=cfg['run_purpose'], direction=cfg['name_dataset'])
+        state.update(run_purpose=cfg['run_purpose'], direction=cfg['name_dataset'], uda_version=cfg['uda']['version'])
     state_path = work / 'run_state.json'
     write_json(state_path, state)
     with run_logger(work / state['log']) as logger:

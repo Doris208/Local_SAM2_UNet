@@ -8,14 +8,18 @@ from pathlib import Path
 import re
 
 from uda import checkpoint as ck
-from uda.config import EXPERIMENTS, PROJECT, MODES, SELECTION, list_configs, plan, require
+from uda.config import (COMPARISON_TASKS, EXPERIMENTS, FORMAL_ITERS, PROJECT, MODES, SELECTION,
+                        budget_tag, list_configs, plan, require)
+from uda.train_config import UDA_VERSION, INCOMPATIBLE, check_recipe
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
 
 
 GROUPS = {'isprs': ('isprs',), 'goji': ('ngmseg',), 'comparison': ('isprs', 'ngmseg')}
 REFERENCE = PROJECT / 'configs/source_only_comparison.json'
-LOCK_VERSION = 4
+HISTORICAL_SOURCE_ITERS = 10_000  # Read-only audit of the original Source Only manifest.
+RESULTS = Path(EXPERIMENTS) / 'results' / 'li_uda' / budget_tag(FORMAL_ITERS)
+LOCK_VERSION = 6
 SCORES = ('mIoU', 'mF1', 'OA', 'mAcc', 'mPrecision')
 SOURCE_FIELDS = ('group', 'model', 'seed', 'precision', 'deterministic', 'cudnn_benchmark', 'data',
                  'runner', 'optimizer', 'lr_scheduler', 'loss', 'evaluation', 'selection')
@@ -76,7 +80,7 @@ def check_reference(record):
             and ref['score'] == expected['val_tile_mIoU']
             and record['selection_identity']['sha256'] == ref['selection_sha256'] == expected['selection_sha256']
             and record['sha256'] == record['best_evidence']['student_sha256'] == expected['best_sha256']
-            and record['diagnostic']['iter'] == 10000 and record['status'] == 'completed'
+            and record['diagnostic']['iter'] == HISTORICAL_SOURCE_ITERS and record['status'] == 'completed'
             and record['chain'][-1]['events_path'] in (expected['log'], 'logs/events.jsonl'),
             f"{tid}: historical identity, budget, event log, selection or student SHA-256 mismatch")
 
@@ -112,7 +116,7 @@ def key(task, mode, seed):
 
 
 def batch_dir(group, seeds):
-    return Path(EXPERIMENTS)/'results'/'li_uda'/group/('seed_'+'_'.join(map(str, seeds)))
+    return RESULTS/group/('seed_'+'_'.join(map(str, seeds)))
 
 
 def fresh_dir(root, name):
@@ -201,6 +205,7 @@ def check_selection(identity, info, task):
 
 
 def check_adaptation(a, info, task, src):
+    check_recipe(a.get('recipe'), src['data']['train_batch_size'])
     target = a['target']
     settings = src['protocol']['loader']['train']
     geometry, photo = dict(task['target_geometry']), {}
@@ -217,10 +222,8 @@ def check_adaptation(a, info, task, src):
             and target['photo'] == photo and type(a['target_size']) is int and a['target_size'] > 0
             and ck.valid_digest(a['srcs_sha256']) and target['batch_size'] == src['data']['train_batch_size']
             and target['batch_size'] == a['recipe']['target_batch_size']
-            and re.fullmatch('[0-9a-f]{64}', target['records_sha256'])
-            and a['recipe']['teacher_mode'] == 'eval' and a['recipe']['buffer_policy'] == 'copy_student'
-            and a['recipe']['mix_loss'] == 'main_ce/all_valid' and a['recipe']['version'] == 'li-fig2-v1'
-            and a['recipe']['teacher_decay'] == .999, f"{info['task_id']}: incompatible UDA direction or recipe")
+            and re.fullmatch('[0-9a-f]{64}', target['records_sha256']),
+            f"{info['task_id']}: incompatible UDA direction or recipe")
 
 
 def check_best(best, info, task, record=None):
@@ -266,7 +269,19 @@ def metrics(matrix, classes, group, *, allow_empty=False):
     return dict(m, included_classes=included, included_count={k: len(v) for k, v in included.items()})
 
 
-def check_mix_best(name, run):
+def check_target_contribution(name, proof, diagnostic, step, *, require_positive):
+    positive, pixels = proof.get('positive_target_updates'), proof.get('effective_target_pixels')
+    require(type(positive) is int and type(pixels) in (int, float)
+            and 0 <= positive == diagnostic['best_positive_target_updates'] <= min(step, diagnostic['positive_target_updates'])
+            and 0 <= pixels == diagnostic['best_effective_target_pixels'] <= min(
+                diagnostic['best_mixed_target_pixels'], diagnostic['effective_target_pixels'])
+            and bool(positive) == bool(pixels), f'{name}: inconsistent selected target evidence')
+    if require_positive:
+        require(positive > 0 and pixels > 0,
+                f'{name}: no positive target weight through selected step {step}. Cannot lock this student.')
+
+
+def check_mix_best(name, run, *, require_positive=True):
     d, ref = run['diagnostic'], run['best']
     why = f'{name}: missing committed Mix or teacher evidence at selected student'
     proof = run.get('best_evidence') or {}
@@ -299,9 +314,10 @@ def check_mix_best(name, run):
             and re.fullmatch('[0-9a-f]{64}', proof.get('events_sha256') or '')
             and (not idx or step > owner['parent']['iter'])
             and (idx+1 == len(chain) or step <= chain[idx+1]['parent']['iter']), why)
+    check_target_contribution(name, proof, d, step, require_positive=require_positive)
 
 
-def check_matrix(manifest):
+def check_matrix(manifest, *, require_positive=True):
     from uda.comparison import compare_training, same
 
     matrix, runs = manifest['matrix'], manifest['runs']
@@ -309,16 +325,18 @@ def check_matrix(manifest):
     require(group == 'comparison' and seeds == [2026], 'Only the six seed-2026 pairs can be locked')
     expected = {}
     for t in list_configs():
-        if t['task_id'] in read(REFERENCE):
+        if t['task_id'] in COMPARISON_TASKS:
             for seed in seeds:
                 for mode in MODES:
                     tid = t['task_id']
                     expected[key(tid, mode, seed)] = key(tid, mode, seed)
-    require(manifest.get('version') == LOCK_VERSION and manifest['rules']['selection'] == SELECTION
-            and manifest['rules']['split'] == 'target_test' and matrix['protocol'] == 'li-fig2-v1'
+    require(manifest.get('version') == LOCK_VERSION, 'Expected a complete 15K comparison lock')
+    require(matrix.get('protocol') == UDA_VERSION, INCOMPATIBLE)
+    require(manifest['rules']['selection'] == SELECTION and manifest['rules']['split'] == 'target_test'
             and len({r['final_run_id'] for r in runs.values()}) == len(expected)
             and matrix['evaluations'] == expected and set(runs) == set(matrix['training']) == set(expected.values())
-            and matrix['train_count'] == matrix['reuse_count'] == matrix['pairs'] == 6
+            and matrix['train_count'] == 12 and matrix['reuse_count'] == 0 and matrix['pairs'] == 6
+            and matrix['max_iters'] == FORMAL_ITERS
             and matrix['evaluation_count'] == len(expected) == 12
             and matrix['pairs']*2 == len(expected),
             'Missing, duplicate or substituted tasks')
@@ -326,12 +344,16 @@ def check_matrix(manifest):
         tid, mode, seed = name.split('/')
         r = runs[origin]
         require(r['purpose'] == 'train' and r['mode'] == mode and r['train_task_id'] == origin.split('/')[0]
-                and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid reuse')
+                and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid training record')
         job = matrix['training'][origin]
-        require(job['action'] == ('reuse' if mode == 'source_only' else 'train')
-                and ('command' in job) == (mode == 'uda'), f'{name}: invalid action')
+        cfg = job['settings']
+        require(job['action'] == 'train' and job.get('command')
+                and cfg['runner']['max_iters'] == cfg['lr_scheduler']['T_max'] == FORMAL_ITERS
+                and r['diagnostic']['iter'] == r['source_identity']['runner']['max_iters'] == FORMAL_ITERS
+                and r['source_identity']['lr_scheduler']['T_max'] == FORMAL_ITERS
+                and r['diagnostic']['experiment_id'] == cfg['experiment_id'] == f'{tid}_{mode}_{budget_tag(FORMAL_ITERS)}',
+                f'{name}: expected an independent full {budget_tag(FORMAL_ITERS)} training run')
         if mode == 'source_only':
-            check_reference(r)
             paired = f'{tid}/uda/{seed}'
             same(origin, paired, r['selection_identity'], runs[paired]['selection_identity'], 'selection_identity')
             same(origin, paired, r['source_identity'], runs[paired]['source_identity'], 'source_identity')
@@ -340,7 +362,11 @@ def check_matrix(manifest):
                      matrix['training'][paired]['settings'][field], field)
     for name, run in runs.items():
         if run['mode'] == 'uda':
-            check_mix_best(name, run)
+            cfg = matrix['training'][name]['settings']
+            check_recipe(cfg.get('uda'), cfg['data']['train_batch_size'])
+            require(run['adaptation_identity']['recipe'] == cfg['uda'] and cfg['run_purpose'] == 'train'
+                    and run['diagnostic'].get('uda_version') == UDA_VERSION, INCOMPATIBLE)
+            check_mix_best(name, run, require_positive=require_positive)
     return compare_training(matrix, runs)
 
 
@@ -393,7 +419,7 @@ def validate_registration(data):
 def load_lock(path):
     path = Path(path)
     data = read(path)
-    require(data.get('version') == LOCK_VERSION, 'Expected a Li-UDA v4 comparison lock')
+    require(data.get('version') == LOCK_VERSION, 'Expected a complete 15K comparison lock')
     identity = data.pop('protocol_id')
     require(path.name == 'protocol.lock.json' and data['status'] == 'locked'
             and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},

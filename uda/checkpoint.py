@@ -6,12 +6,14 @@ from pathlib import Path
 
 from uda import mecm
 from uda.config import ALIASES, CLASSES, SELECTION, require
+from uda.teacher import decay
+from uda.train_config import INCOMPATIBLE, check_recipe
 
 
 FORMAT = 'sam2_unet.source_only'
 FORMATS = {'source_only': FORMAT, 'uda': 'sam2_unet.uda'}
 UDA_FIELDS = ('mode', 'adaptation_identity', 'inference_role', 'run_purpose')
-VERSIONS = {'source_only': 2, 'uda': 3}
+VERSIONS = {'source_only': 2, 'uda': 4}
 METRIC = 'val_tile_mIoU'
 
 
@@ -126,7 +128,7 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
         require(all(type(p[k]) is int and p[k] >= 0 for k in
                     ('teacher_updates', 'mix_updates', 'mixed_target_pixels', 'no_mix_batches'))
                 and p['teacher_updates'] == p['mix_updates'] == n <= p['mixed_target_pixels']
-                and p['teacher_decay'] == cfg['uda']['teacher_decay'] == .999, 'UDA progress mismatch')
+                and p['teacher_decay'] == decay(n, cfg['uda']['teacher_decay_cap']), 'UDA progress mismatch')
     require(type(stream_state['delivered']) is int and stream_state['positions'].keys() == roles.keys(),
             'Unexpected stream roles or delivery count')
     for role, (size, batch) in roles.items():
@@ -157,7 +159,17 @@ def validate_progress(cfg, progress, stream_state, source_size, *, resume, targe
 def validate_header(payload, kind, mode='source_only'):
     require(mode in FORMATS and isinstance(payload, dict) and payload.get('format') == FORMATS[mode]
             and type(payload.get('version')) is int and payload['version'] == VERSIONS[mode]
-            and payload.get('kind') == kind and kind in ('best', 'latest'), f'Expected current {mode} {kind}')
+            and payload.get('kind') == kind and kind in ('best', 'latest'),
+            INCOMPATIBLE if mode == 'uda' else f'Expected current {mode} {kind}')
+    if mode == 'uda':
+        recipe = payload.get('adaptation_identity', {}).get('recipe')
+        require(isinstance(recipe, dict), INCOMPATIBLE)
+        check_recipe(recipe, payload.get('source_identity', {}).get('data', {}).get('train_batch_size'))
+        if kind == 'latest':
+            require(payload.get('effective_config', {}).get('uda') == recipe
+                    and payload.get('resume_identity', {}).get('adaptation') == payload['adaptation_identity']
+                    and payload.get('mix_totals', {}).keys() == mecm.empty_stats().keys()
+                    and payload.get('window', {}).get('mix', {}).keys() == mecm.empty_stats().keys(), INCOMPATIBLE)
     required = {'run_id', 'model_state_dict', 'source_identity', 'selection_identity', 'initialization', 'best'}
     if kind == 'latest':
         required.update(('best_sha256', 'resume_identity', 'effective_config', 'parent', 'progress', 'optimizer', 'scheduler',
@@ -185,14 +197,14 @@ def validate_header(payload, kind, mode='source_only'):
         target = a['target']
         direction = '2'.join(ALIASES[spec['domain']] + spec['view'].upper() for spec in (a['source'], target))
         require(payload['mode'] == a['method'] == 'uda' and payload['run_purpose'] in ('train', 'smoke')
-                and a['recipe']['version'] == 'li-fig2-v1' and valid_digest(a['srcs_sha256'])
+                and valid_digest(a['srcs_sha256'])
                 and payload['inference_role'] == a['inference_role'] == 'student'
                 and a['group'] == src['group'] and a['classes'] == protocol['classes'] == CLASSES[a['group']]
                 and protocol['num_classes'] == 5 and a['source'] == {k: protocol[k] for k in ('domain', 'view')}
                 and a['direction'] == direction == selection['direction'] and a['task_id'] == selection['task_id']
                 and target['batch_size'] == a['recipe']['target_batch_size']
                 and {'geometry', 'photo', 'normalization'} <= target.keys()
-                and len(target['records_sha256']) == 64, 'Invalid UDA provenance')
+                and valid_digest(target['records_sha256']), 'Invalid UDA provenance')
         if kind == 'latest':
             teacher = payload['teacher_state_dict']
             require(isinstance(teacher, dict) and teacher and teacher is not payload['model_state_dict'],
@@ -224,6 +236,12 @@ def check_parameters(expected, actual):
 
 def validate_latest(payload, cfg, identity, *, resume=True):
     validate_header(payload, 'latest', cfg['mode'])
+    original = payload['effective_config']
+    require(original['runner']['max_iters'] == cfg['runner']['max_iters']
+            and original['lr_scheduler']['T_max'] == cfg['lr_scheduler']['T_max'],
+            'Training budget changed. Start a fresh run from Hiera pretraining.')
+    if 'experiment_id' in original:
+        require(original['experiment_id'] == cfg['experiment_id'], 'Changed experiment ID')
     source = identity['source']
     p, stream = payload['progress'], payload['stream']
     require(payload['resume_identity'] == identity and payload['source_identity'] == source
@@ -236,7 +254,6 @@ def validate_latest(payload, cfg, identity, *, resume=True):
         require(isinstance(parent, dict) and parent['run_id'] != payload['run_id']
                 and 0 < parent['iter'] < p['iter'] and parent['iter'] <= parent['attempted_batches'] < p['attempted_batches'],
                 'Invalid parent run or restart position')
-    original = payload['effective_config']
     for field in ('mode', 'task_id', 'name_dataset', 'runner', 'optimizer', 'lr_scheduler', 'seed',
                   'data', 'precision', 'loss', 'evaluation', 'model', 'selection', 'checkpoint', 'logging'):
         require(original[field] == cfg[field], f'Changed training field: {field}')
@@ -285,6 +302,7 @@ def validate_latest(payload, cfg, identity, *, resume=True):
         mecm.validate_stats(total, p['iter'])
         mecm.validate_stats(part, pending)
         require(total['mix_tgt_pixels'] == p['mixed_target_pixels']
+                and (pending != p['iter'] or part == total)
                 and all(all(a <= b for a, b in zip(v, total[k])) if isinstance(v, list)
                         else v <= total[k] for k, v in part.items()), 'Inconsistent UDA logging window')
 

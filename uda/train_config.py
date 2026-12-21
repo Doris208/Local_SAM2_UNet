@@ -5,11 +5,13 @@ import json
 import math
 from pathlib import PurePosixPath, PureWindowsPath
 
-from uda.config import PROJECT, SELECTION, _fields, _read, load_config, plan, require
+from uda.config import FORMAL_ITERS, PROJECT, SELECTION, _fields, _read, load_config, plan, require
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
 UDA_RECIPE = PROJECT / 'configs/_base_/uda/uda.py'
+UDA_VERSION = 'uda-classmix-weighted-v1'
+INCOMPATIBLE = f'Incompatible UDA artifact. Start {UDA_VERSION} from Hiera pretraining.'
 MODEL = PROJECT / 'configs/models/sam2_unet_hiera_large.json'
 SECTIONS = {
     'runner': 'max_iters max_consecutive_skips',
@@ -88,15 +90,9 @@ def _path(value):
     return path
 
 
-def _method(args, cfg):
-    if args.mode == 'source_only':
-        require(args.run_purpose is None and args.target_batch_size is None, 'UDA options require --mode uda')
-        return
-    method = _read(UDA_RECIPE, 'teacher_decay diagnostic_threshold target_batch_size buffer_policy srcs '
-                   'mask_probability grid jitter_probability factors blur_probability kernel sigma')
-    size = cfg['data']['train_batch_size']
-    if args.target_batch_size is not None:
-        method['target_batch_size'] = args.target_batch_size
+def uda_recipe(size):
+    method = _read(UDA_RECIPE, 'teacher_decay_cap pseudo_threshold target_batch_size buffer_policy srcs '
+                   'jitter_probability factors blur_probability kernel sigma')
     if method['target_batch_size'] is None:
         method['target_batch_size'] = size
     require(type(method['target_batch_size']) is int and method['target_batch_size'] == size, 'Require Bs = Bt')
@@ -105,15 +101,31 @@ def _method(args, cfg):
     require(0 < srcs['t'] <= 1 and 0 <= srcs['r'] < 1 and math.isfinite(srcs['temperature'])
             and srcs['temperature'] > 0 and type(srcs['attempts']) is int and 1 <= srcs['attempts'] <= 10,
             'Invalid SRCS settings')
-    require(method['teacher_decay'] == .999 and method['buffer_policy'] == 'copy_student'
-            and method['grid'] == 8 and method['kernel'] == 5
-            and all(0 <= method[k] <= 1 for k in ('diagnostic_threshold', 'mask_probability',
-                                                  'jitter_probability', 'blur_probability')), 'Invalid UDA policy')
+    require(method['teacher_decay_cap'] == .999 and method['buffer_policy'] == 'copy_student'
+            and method['kernel'] == 5 and 0 < method['pseudo_threshold'] < 1
+            and all(0 <= method[k] <= 1 for k in ('jitter_probability', 'blur_probability')), 'Invalid UDA policy')
     for k in ('sigma', 'factors'):
         lo, hi = method[k]
         require(0 < lo <= hi and math.isfinite(hi), 'Invalid augmentation range')
-    method.update(version='li-fig2-v1', teacher_mode='eval', mix_loss='main_ce/all_valid',
-                  classmix='per_image_ceil_half', mask_distribution='uniform', weak='source_without_smartcrop')
+    method.update(version=UDA_VERSION, teacher_mode='eval',
+                  teacher_update='min(teacher_decay_cap, 1 - 1/(successful_updates + 1))',
+                  reliability='fraction(conf >= pseudo_threshold) over valid weak target pixels of eligible pairs before ClassMix',
+                  mix_loss='sum(main_ce * (valid_source + q_B * valid_target)) / count(valid_mix)',
+                  classmix='per_image_ceil_half', mix_input='strong_mix', weak='source_without_smartcrop')
+    return method
+
+
+def check_recipe(recipe, size):
+    require(recipe == uda_recipe(size), INCOMPATIBLE)
+
+
+def _method(args, cfg):
+    if args.mode == 'source_only':
+        require(args.run_purpose is None and args.target_batch_size is None, 'UDA options require --mode uda')
+        return
+    size = cfg['data']['train_batch_size']
+    require(args.target_batch_size in (None, size), 'Require Bs = Bt')
+    method = uda_recipe(size)
     purpose = args.run_purpose or 'train'
     if purpose == 'smoke':
         args.trace_batches = True
@@ -123,6 +135,7 @@ def _method(args, cfg):
 def resolve(args):
     task = load_config(args.config)
     cfg = _read(RECIPE, 'seed device precision deterministic cudnn_benchmark selection ' + ' '.join(SECTIONS))
+    require(cfg['runner']['max_iters'] == FORMAL_ITERS, 'Schedule differs from the registered comparison budget')
     for key in ('seed', 'precision'):
         if getattr(args, key) is not None:
             cfg[key] = getattr(args, key)
@@ -134,7 +147,7 @@ def resolve(args):
     budget = cfg['runner']['max_iters']
     require(args.stop_after_iters is None or 0 < args.stop_after_iters < budget,
             '--stop-after-iters requires 0 < K < max_iters')
-    info = plan(task, args.mode, cfg['seed'], args.datasets_root)
+    info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget)
     model = json.loads(MODEL.read_text(encoding='utf-8'))
     source = info['source']
     model['num_classes_source'] = f"{source['domain']}/{source['view']}:num_classes"

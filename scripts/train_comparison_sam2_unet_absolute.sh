@@ -1,127 +1,134 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 12 组命令按方向排列。单独执行时从 python -u 开始复制，直到 --work-dir 行末。
-# Source Only 仅记录原始训练命令和历史路径，不执行。UDA 序号为 1–6。
+# 12 组命令按训练方法排列。单独执行时从 python -u 开始复制，直到 --work-dir 行末。
+# 正式 15K 对比共 12 项。1–6 为 UDA，7–12 为 Source Only，均从 Hiera 独立初始化。
+# UDA 使用动态教师、批级可靠性加权与完整强增强 ClassMix。历史输出保持原样。
 # 在远端激活 doris 后执行。--plan 只打印，--from N --to M 选择闭区间。
 commands() {
 
-    # 01  A1  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only
-
-    # 02  A1  UDA（第 1/6 项）
-    run 1 A1 \
+    # 01  A1_uda_15k
+    run 1 A1 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_uda_15k
 
-    # 03  A3  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_source_only
-
-    # 04  A3  UDA（第 2/6 项）
-    run 2 A3 \
+    # 02  A3_uda_15k
+    run 2 A3 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_uda_15k
 
-    # 05  A4  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/potsdamRGB2vaihingenIRRG/potsdamRGB2vaihingenIRRG_sam2_unet_source_only
-
-    # 06  A4  UDA（第 3/6 项）
-    run 3 A4 \
+    # 03  A4_uda_15k
+    run 3 A4 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/potsdamRGB2vaihingenIRRG/potsdamRGB2vaihingenIRRG_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/potsdamRGB2vaihingenIRRG/potsdamRGB2vaihingenIRRG_sam2_unet_uda_15k
 
-    # 07  C1  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji30IRRG2goji26IRRG/goji30IRRG2goji26IRRG_sam2_unet_source_only
-
-    # 08  C1  UDA（第 4/6 项）
-    run 4 C1 \
+    # 04  C1_uda_15k
+    run 4 C1 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji30IRRG2goji26IRRG/goji30IRRG2goji26IRRG_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji30IRRG2goji26IRRG/goji30IRRG2goji26IRRG_sam2_unet_uda_15k
 
-    # 09  C2  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30IRRG/goji26IRRG2goji30IRRG_sam2_unet_source_only
-
-    # 10  C2  UDA（第 5/6 项）
-    run 5 C2 \
+    # 05  C2_uda_15k
+    run 5 C2 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30IRRG/goji26IRRG2goji30IRRG_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30IRRG/goji26IRRG2goji30IRRG_sam2_unet_uda_15k
 
-    # 11  C3  Source Only（已完成）
-    # python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-    #     /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py \
-    #     --mode source_only --seed 2026 \
-    #     --datasets-root /root/shared-nvme/datasets \
-    #     --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-    #     --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30RGB/goji26IRRG2goji30RGB_sam2_unet_source_only
-
-    # 12  C3  UDA（第 6/6 项）
-    run 6 C3 \
+    # 06  C3_uda_15k
+    run 6 C3 uda \
         python -u /root/projects/Local_SAM2_UNet/tools/train.py \
             /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py \
-            --mode uda --seed 2026 \
+            --mode uda --seed 2026 --max-iters 15000 \
             --datasets-root /root/shared-nvme/datasets \
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30RGB/goji26IRRG2goji30RGB_sam2_unet_uda
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30RGB/goji26IRRG2goji30RGB_sam2_unet_uda_15k
+
+    # 07  A1_source_only_15k
+    run 7 A1 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamIRRG_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_source_only_15k
+
+    # 08  A3_source_only_15k
+    run 8 A3 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_source_only_15k
+
+    # 09  A4_source_only_15k
+    run 9 A4 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/potsdamRGB2vaihingenIRRG_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/potsdamRGB2vaihingenIRRG/potsdamRGB2vaihingenIRRG_sam2_unet_source_only_15k
+
+    # 10  C1_source_only_15k
+    run 10 C1 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji30IRRG2goji26IRRG_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji30IRRG2goji26IRRG/goji30IRRG2goji26IRRG_sam2_unet_source_only_15k
+
+    # 11  C2_source_only_15k
+    run 11 C2 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30IRRG_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30IRRG/goji26IRRG2goji30IRRG_sam2_unet_source_only_15k
+
+    # 12  C3_source_only_15k
+    run 12 C3 source_only \
+        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+            /root/projects/Local_SAM2_UNet/configs/sam2_unet/goji26IRRG2goji30RGB_sam2_unet.py \
+            --mode source_only --seed 2026 --max-iters 15000 \
+            --datasets-root /root/shared-nvme/datasets \
+            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/goji26IRRG2goji30RGB/goji26IRRG2goji30RGB_sam2_unet_source_only_15k
 }
 
 from=1
-to=6
+to=12
 plan=0
 while (($#)); do
     case "$1" in
         --plan) plan=1 ;;
         --from|--to)
-            [[ ${2:-} =~ ^[1-6]$ ]] || { echo "$1 requires 1–6" >&2; exit 2; }
+            [[ ${2:-} =~ ^([1-9]|1[0-2])$ ]] || { echo "$1 requires 1–12" >&2; exit 2; }
             if [[ $1 == --from ]]; then from=$2; else to=$2; fi
             shift ;;
         -h|--help)
-            echo "Usage: bash $0 [--plan] [--from 1-6] [--to 1-6]"
-            echo "UDA only: 1 A1, 2 A3, 3 A4, 4 C1, 5 C2, 6 C3"
+            echo "Usage: bash $0 [--plan] [--from 1-12] [--to 1-12]"
+            echo "15K: 1-6 UDA, 7-12 Source Only. Each group runs A1, A3, A4, C1, C2, C3."
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -133,35 +140,37 @@ done
 shopt -s nullglob dotglob
 declare -A seen=()
 run() {
-    local n=$1 id=$2 dir parent
-    shift 2
+    local n=$1 id=$2 mode=$3 dir parent
+    shift 3
     ((n >= from && n <= to)) || return 0
     dir=${!#}
-    [[ " $* " == *" --mode uda "* && $dir == /root/shared-nvme/experiments/sam2_unet/work_dirs/*/*_sam2_unet_uda ]] ||
-        { echo "[$n/6] $id invalid UDA command" >&2; exit 2; }
+    [[ $mode == source_only || $mode == uda ]] &&
+        [[ " $* " == *" --mode $mode --seed 2026 --max-iters 15000 "* &&
+           $dir == /root/shared-nvme/experiments/sam2_unet/work_dirs/*/*_sam2_unet_${mode}_15k ]] ||
+        { echo "[$n/12] $id invalid 15K command" >&2; exit 2; }
     if [[ $phase == check ]]; then
         [[ ! ${seen[$dir]+exists} ]] || { echo "Duplicate work-dir: $dir" >&2; exit 2; }
         seen[$dir]=1
         if ((plan)); then
-            printf '[%s/6] %s uda  %s\n' "$n" "$id" "$*"
+            printf '[%s/12] %s_%s_15k  %s\n' "$n" "$id" "$mode" "$*"
             return 0
         fi
         parent=$dir
         while [[ $parent != / ]]; do
             if [[ -L $parent || ( -e $parent && ! -d $parent ) || -e $parent/run_state.json ||
                   -e $parent/.sam2unet-run || -e $parent/baseline_snapshot.json ]]; then
-                echo "[$n/6] $id unsafe output: $parent" >&2
+                echo "[$n/12] $id unsafe output: $parent" >&2
                 exit 1
             fi
             parent=${parent%/*}
             parent=${parent:-/}
         done
         local files=("$dir"/*)
-        ((${#files[@]} == 0)) || { echo "[$n/6] $id occupied: $dir" >&2; exit 1; }
+        ((${#files[@]} == 0)) || { echo "[$n/12] $id occupied: $dir" >&2; exit 1; }
         return 0
     fi
-    printf '[%s/6] %s uda  %s\n' "$n" "$id" "$*"
-    "$@" || { echo "[$n/6] $id failed: $dir" >&2; exit 1; }
+    printf '[%s/12] %s_%s_15k  %s\n' "$n" "$id" "$mode" "$*"
+    "$@" || { echo "[$n/12] $id failed: $dir" >&2; exit 1; }
 }
 
 phase=check

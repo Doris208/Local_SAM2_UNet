@@ -1,4 +1,4 @@
-"""Independent teacher. Confidence is observed only, never used to filter supervision."""
+"""Independent teacher with a successful-update EMA and batch reliability."""
 
 from copy import deepcopy
 
@@ -53,6 +53,11 @@ def clone_teacher(student, equal=None):
     return teacher
 
 
+def decay(n, cap):
+    require(type(n) is int and n >= 0 and 0 < cap < 1, 'Invalid teacher step or decay cap')
+    return min(cap, 1. - 1. / (n + 1)) if n else None
+
+
 def average(dst, src, decay):
     return dst.mul_(decay).add_(src, alpha=1-decay)
 
@@ -90,10 +95,18 @@ def check_tensor(x, shape, device, name):
         raise FloatingPointError(f'Non-finite {name}')
 
 
-def pseudo(logits, valid, threshold):
+def pseudo(logits, valid):
     confidence, labels = logits.detach().float().softmax(dim=1).max(dim=1)
-    q = ((confidence > threshold) & valid).sum((1, 2)).float() / valid.sum((1, 2)).clamp_min(1)
-    return labels.masked_fill(~valid, 255), confidence, q
+    return labels.masked_fill(~valid, 255), confidence
+
+
+def reliability(confidence, valid, ok, threshold):
+    """Per-image diagnostics include all images. The batch scalar pools only eligible pairs."""
+    high = (confidence >= threshold) & valid
+    q = high.sum((1, 2)).float() / valid.sum((1, 2)).clamp_min(1)
+    pool = valid.bool() & ok[:, None, None]
+    num, den = int((high & pool).sum()), int(pool.sum())
+    return q, num, den, num / den if den else None
 
 
 def predict(teacher, image, valid, cfg):
@@ -106,7 +119,7 @@ def predict(teacher, image, valid, cfg):
         with autocast(cfg['precision']):
             outputs = teacher(image, role='teacher')
         check_heads(outputs, image, 'teacher')
-        return pseudo(outputs[0], valid, cfg['uda']['diagnostic_threshold'])
+        return pseudo(outputs[0], valid)
 
 
 def check_heads(outputs, image, role):

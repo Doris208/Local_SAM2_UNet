@@ -7,10 +7,10 @@ from time import perf_counter
 from uuid import uuid4
 
 from uda import checkpoint as ck, run_io
-from uda.config import EVAL_SPLITS, EXPERIMENTS, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
-from uda.protocol import (batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
+from uda.config import EVAL_SPLITS, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
+from uda.protocol import (RESULTS, batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
-from uda.train_config import _MethodOption, _path
+from uda.train_config import UDA_VERSION, INCOMPATIBLE, _MethodOption, _path
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
 
 
@@ -46,6 +46,8 @@ def options(args):
             require(args.run_dir, 'target_val requires --run-dir for committed selection evidence')
     task = load_config(args.config)
     info = plan(task, args.mode, args.seed, args.datasets_root)
+    if args.mode == 'uda':
+        info['uda_version'] = UDA_VERSION
     for path in (args.run_dir, args.checkpoint, args.manifest, args.show_dir, info['datasets_root']):
         if path is not None:
             _path(path)
@@ -164,7 +166,7 @@ def evidence(args, task, info):
         if path is None:
             path = best_path(run, record['best'])
     elif run:
-        from uda.diagnostics import history, selection
+        from uda.diagnostics import aggregate, best_checkpoint, history, selection
         events, state, cfg, identity, _ = history(run)
         require(cfg['task_id'] == info['task_id'] and cfg['mode'] == args.mode and cfg['seed'] == args.seed
                 and cfg.get('run_purpose', 'train') in ('train', 'smoke'), 'Wrong replay run')
@@ -172,6 +174,9 @@ def evidence(args, task, info):
         if not args.datasets_root:
             info.update(plan(task, args.mode, args.seed, cfg['datasets_root']))
         chosen = selection(events, state['best'], identity['selection_identity'])
+        if args.mode == 'uda':
+            aggregate(events, cfg, identity)
+            best_checkpoint(events, chosen)
         if args.split == 'target_val':
             replay = chosen
         path = best_path(run, state['best'])
@@ -180,11 +185,14 @@ def evidence(args, task, info):
     require(not record or sha == record['sha256'], 'Best digest differs from lock')
     best = ck.load_file(path, 'best', args.mode)
     check_best(best, info, task, record)
+    budget = best['source_identity']['runner']['max_iters']
+    info.update(plan(task, args.mode, args.seed, info['datasets_root'], max_iters=budget))
     if not record and run:
         require(sha == chosen['best_sha256'] == state['best_sha256'], 'Student digest differs from selection commit')
         names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'uda' else [])
         identities = run_io.configuration(run, state, *names, reader=read)
-        require(best['best'] == chosen['best'] and all(best[k] == v for k, v in identities.items()),
+        require(best['best'] == chosen['best'] and all(best[k] == v for k, v in identities.items())
+                and (args.mode != 'uda' or best['run_purpose'] == cfg['run_purpose']),
                 'Student does not belong to replay logs')
     return path, sha, best, protocol, record, replay
 
@@ -285,12 +293,15 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
     timing.update(end_to_end_s=perf_counter()-start, includes_export=True, warmup='source audit only' if args.audit_source else 'none',
                   gpu=env['gpu_name'], precision=cfg['precision'], patch_wh=ds_cfg['clip_size'], **runtime.cuda_memory(device))
     result = dict(mode=args.mode, split=args.split, seed=args.seed, group=info['group'], direction=info['name_dataset'],
+                  experiment_id=info['experiment_id'], max_iters=src['runner']['max_iters'],
                   train_task_id=info['task_id'], selection_sha256=best['selection_identity']['sha256'], eval_task_id=info['task_id'],
                   source=info['source'], target=info['target'], checkpoint=str(path), sha256=sha, best=best['best'],
                   protocol_id=protocol['protocol_id'] if protocol else None, data_identity=data, files_sha256=files_sha,
                   metrics=m, tiles=writer.tiles, tile_count=tiles, patch_count=len(ds), patch_ce=losses,
                   patch_valid_pixels=pixels, resources=timing, audit=audit, exported_patches=writer.patches,
                   formal=bool(record and not args.show_dir))
+    if args.mode == 'uda':
+        result['uda_version'] = best['adaptation_identity']['recipe']['version']
     write_json(output / 'metrics.json', result)
     return result
 
@@ -314,9 +325,13 @@ def verify_result(root, lock, name):
     r = read(root/'metrics.json')
     origin = lock['matrix']['evaluations'][name]
     run = lock['runs'][origin]
+    if run['mode'] == 'uda':
+        require(r.get('uda_version') == lock['matrix']['protocol'] == UDA_VERSION, INCOMPATIBLE)
     task = load_config(lock['matrix']['training'][name]['config'])
     info = plan(task, r['mode'], r['seed'])
     require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
+            and r['experiment_id'] == info['experiment_id'] == run['diagnostic']['experiment_id']
+            and r['max_iters'] == lock['matrix']['max_iters']
             and key(r['eval_task_id'], r['mode'], r['seed']) == name and r['train_task_id'] == run['train_task_id']
             and r['selection_sha256'] == run['selection_identity']['sha256'] and r['data_identity']['split'] == 'test'
             and {t['tile_id'] for t in r['tiles']} == set(run['selection_identity']['splits']['test'])
@@ -356,7 +371,7 @@ def run(args, *, restart=False):
     if args.plan:
         root = Path(args.manifest).parent if args.manifest else batch_dir('comparison', [args.seed])
         if args.split != 'target_test':
-            root = Path(EXPERIMENTS)/'results'/'li_uda'/'replays'
+            root = RESULTS/'replays'
         print(json.dumps(dict(info, target_test_enabled=args.split == 'target_test', runtime_checked=False, action='plan', split=args.split,
                               selected=eval_paths(info, args.split), formal=False,
                               requires_manifest=args.split == 'target_test',
@@ -365,7 +380,7 @@ def run(args, *, restart=False):
     evidence_tuple = evidence(args, task, info)
     path, sha, best, lock, record, replay = evidence_tuple
     name = key(info['task_id'], args.mode, args.seed)
-    base = Path(args.manifest).resolve().parent if lock else Path(EXPERIMENTS)/'results'/'li_uda'/'replays'
+    base = Path(args.manifest).resolve().parent if lock else RESULTS/'replays'
     dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
     if args.show_dir:
         dest = safe_output(args.show_dir, base if lock else None)

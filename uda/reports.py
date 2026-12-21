@@ -38,20 +38,23 @@ def diagnostic_plots(out, curves, matrix):
         score.plot([e['iter'] for e in val], [100*e[ck.METRIC] for e in val], 'o-')
         if target:
             x, windows = zip(*[(e['iter'], e['window']) for e in target])
-            for field in ('loss_src', 'loss_mix', 'loss_total'):
+            for field in ('loss_src', 'loss_mix', 'loss_mix_target', 'loss_total'):
                 loss.plot(x, [w[field] for w in windows], label=field)
-            coverage.plot(x, [w['q_mean'] for w in windows])
+            for field in ('q_mean', 'batch_q_mean', 'effective_target_fraction'):
+                coverage.plot(x, [w[field] for w in windows], label=field)
+            coverage.plot(x, [w['positive_target_updates']/w['updates'] for w in windows], label='positive step fraction')
+            coverage.legend(fontsize=8)
             for i, label in enumerate(matrix['training'][name]['settings']['classes']):
-                classes.plot(x, [w['mix_tgt_hist'][i]/w['mix_tgt_pixels'] for w in windows], label=label)
+                classes.plot(x, [w['effective_tgt_hist'][i]/w['mix_tgt_pixels'] for w in windows], label=label)
             classes.legend(fontsize=8)
         else:
             coverage.set_visible(False)
             classes.set_visible(False)
         loss.legend(fontsize=8)
         for ax, title in zip((loss, score, coverage, classes),
-                             ('Loss', 'Target Val tile mIoU (%)', 'Mean per-image q', 'Mixed target fractions')):
+                             ('Loss', 'Target Val tile mIoU (%)', 'Target reliability', 'Weighted pixels / mixed target pixels')):
             ax.set(xlabel='Successful step', title=title)
-        fig.suptitle(name)
+        fig.suptitle(matrix['training'][name]['settings']['experiment_id'])
         save(fig, out/(name.replace('/', '_')+'.png'))
 
 
@@ -140,6 +143,7 @@ def rows_for(records):
     for name, r in records.items():
         m = r['metrics']
         ctx = dict(group=r['group'], task=r['eval_task_id'], mode=r['mode'], seed=r['seed'],
+                   experiment_id=r['experiment_id'], max_iters=r['max_iters'],
                    train_task_id=r['train_task_id'], direction=r['direction'], target_view=r['target']['view'],
                    best_iter=r['best']['iter'], target_val_best_mIoU=r['best']['score'], target_test_mIoU=m['mIoU'], best_run_id=r['best']['run_id'],
                    valid_pixels=m['valid_pixels'], tiles=r['tile_count'], patches=r['patch_count'],
