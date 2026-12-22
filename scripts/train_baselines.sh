@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 12 组命令按训练方法排列。单独执行时从 python -u 开始复制，直到 --work-dir 行末。
-# 正式 15K 对比共 12 项。1–6 为 UDA，7–12 为 Source Only，均从 Hiera 独立初始化。
-# 两组共用 1500 步线性预热和余弦日程。UDA 教师使用目标批统计。单独验证请用 train_uda_validation.sh。
-# 在远端激活 doris 后执行。--plan 只打印，--from N --to M 选择闭区间。
+# 在远端激活 doris 后执行 bash scripts/train_baselines.sh。
+# 保留 12 项原编号。02 已由 train_uda_validation.sh --task A3 完成，本轮先跑 5 项 UDA，再跑 6 项 Source Only。
+# 各项从 Hiera 独立初始化，沿用 A3 的输出目录结构和 15K 预热余弦日程。
+# --plan 只打印命令，--from N --to M 按原编号选择闭区间。
 commands() {
 
     # 01  A1_uda_targetbn_warm_15k
@@ -16,14 +16,14 @@ commands() {
             --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
             --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamIRRG/vaihingenIRRG2potsdamIRRG_sam2_unet_uda_targetbn_warm_15k
 
-    # 02  A3_uda_targetbn_warm_15k
-    run 2 A3 uda \
-        python -u /root/projects/Local_SAM2_UNet/tools/train.py \
-            /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py \
-            --mode uda --seed 2026 --max-iters 15000 \
-            --datasets-root /root/shared-nvme/datasets \
-            --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
-            --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_uda_targetbn_warm_15k
+    # 02  A3_uda_targetbn_warm_15k（已完成，跳过目录预检和训练）
+    # run 2 A3 uda \
+    #     python -u /root/projects/Local_SAM2_UNet/tools/train.py \
+    #         /root/projects/Local_SAM2_UNet/configs/sam2_unet/vaihingenIRRG2potsdamRGB_sam2_unet.py \
+    #         --mode uda --seed 2026 --max-iters 15000 \
+    #         --datasets-root /root/shared-nvme/datasets \
+    #         --hiera-checkpoint /root/shared-nvme/weights/sam2_hiera_large.pt \
+    #         --work-dir /root/shared-nvme/experiments/sam2_unet/work_dirs/vaihingenIRRG2potsdamRGB/vaihingenIRRG2potsdamRGB_sam2_unet_uda_targetbn_warm_15k
 
     # 03  A4_uda_targetbn_warm_15k
     run 3 A4 uda \
@@ -128,7 +128,8 @@ while (($#)); do
             shift ;;
         -h|--help)
             echo "Usage: bash $0 [--plan] [--from 1-12] [--to 1-12]"
-            echo "15K: 1-6 UDA, 7-12 Source Only. Each group runs A1, A3, A4, C1, C2, C3."
+            echo "15K UDA (1,3-6): A1, A4, C1, C2, C3. Job 2 (A3 UDA) is complete and skipped."
+            echo "15K Source Only (7-12): A1, A3, A4, C1, C2, C3."
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -180,6 +181,10 @@ run() {
 
 phase=check
 commands
+if ((${#seen[@]} == 0)); then
+    echo "No active jobs in this range. Job 2 (A3 UDA) is disabled."
+    exit 0
+fi
 if ((!plan)); then
     phase=train
     commands

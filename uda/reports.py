@@ -106,7 +106,10 @@ def collect(root, lock):
         task = load_config(m['training'][name]['config'])
         info = plan(task, mode, int(seed[5:]), warm_source=True)
         path = result_dir(root, info, matrix=m)
-        path = child(root, path.relative_to(root))
+        if m.get('result_layout') == 'run_preds':
+            require(path == child(lock['runs'][name]['run_dir'], 'preds'), f'{name}: invalid result path')
+        else:
+            path = child(root, path.relative_to(root))
         if not (path/'run_state.json').exists() or read(path/'run_state.json')['status'] != 'completed':
             missing.append(name)
             continue
@@ -166,6 +169,8 @@ def compare_images(out, records, paths, gains):
     for g in gains:
         tid, seed = g['task'], g['seed']
         a, b = (key(tid, mode, seed) for mode in MODES)
+        if any(records[name].get('color_patches_only', False) for name in (a, b)):
+            continue
         identity = records[a]['data_identity']
         legend = Image.new('RGB', (240, 130), 'white')
         draw = ImageDraw.Draw(legend)

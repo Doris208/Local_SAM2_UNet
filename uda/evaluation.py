@@ -25,6 +25,8 @@ def parser():
     cli.add_argument('--seed', type=int, default=2026)
     cli.add_argument('--num-workers', type=int)
     cli.add_argument('--eval', choices=['mIoU'], default='mIoU')
+    cli.add_argument('--color-patches-only', action='store_true',
+                     help='Export only color PNG patches from fused predictions, keeping all metrics')
     for flag in ('plan', 'export-patches', 'audit-source'):
         cli.add_argument('--'+flag, action='store_true')
     return cli
@@ -32,6 +34,9 @@ def parser():
 
 def options(args):
     source = args.split == 'source_val'
+    if args.color_patches_only:
+        require(not args.audit_source, 'Source audit requires whole-tile exports')
+        args.export_patches = True
     require(not (args.checkpoint and args.run_dir), 'Choose a best file or --run-dir')
     require(not args.manifest or args.split == 'target_test', 'Manifest only applies to target_test')
     require(not args.audit_source or (source and (args.plan or args.run_dir)), 'Source audit needs --run-dir')
@@ -268,7 +273,8 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
     write_json(output/'configs/effective_config.json', dict(info=info, runtime=cfg,
                args={k: v for k, v in vars(args).items() if not k.startswith('_')}))
     write_json(output/'configs/dataset.json', ds_cfg)
-    writer = TileWriter(output, ds, ds_cfg, info, args.export_patches or args.audit_source, args.audit_source, event)
+    writer = TileWriter(output, ds, ds_cfg, info, args.export_patches or args.audit_source, args.audit_source,
+                        event, color_patches_only=args.color_patches_only)
     audit = {}
     if args.audit_source:
         fixed = next(iter(loader))['image'].to(device)
@@ -300,7 +306,7 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
                   protocol_id=protocol['protocol_id'] if protocol else None, data_identity=data, files_sha256=files_sha,
                   metrics=m, tiles=writer.tiles, tile_count=tiles, patch_count=len(ds), patch_ce=losses,
                   patch_valid_pixels=pixels, resources=timing, audit=audit, exported_patches=writer.patches,
-                  formal=bool(record and not args.show_dir))
+                  color_patches_only=writer.color_patches_only, formal=bool(record and not args.show_dir))
     if args.mode == 'uda':
         result['uda_version'] = best['adaptation_identity']['recipe']['version']
     write_json(output / 'metrics.json', result)
@@ -347,16 +353,25 @@ def verify_result(root, lock, name):
             digest([index['tiles'], index['patches']]) == r['data_identity']['spatial_sha256'], 'Spatial index mismatch')
     require(set(index['tiles']) == {t['tile_id'] for t in r['tiles']} and
             len({p['stem'] for p in index['patches']}) == r['patch_count'], 'Duplicate tile or patch')
+    color_only = r.get('color_patches_only', False)
+    require(type(color_only) is bool and (not color_only or r['exported_patches'])
+            and all(bool(index[k]) == (not color_only) for k in ('tile_index', 'tile_color', 'gt'))
+            and bool(index['patch_index']) == (r['exported_patches'] and not color_only)
+            and bool(index['patch_color']) == r['exported_patches'], 'Inconsistent prediction export metadata')
     if r['exported_patches']:
+        formats = [('target_prediction', '.png')]
+        if not color_only:
+            formats.append(('target_prediction_index', '.tif'))
         for patch in index['patches']:
-            for folder, ext in [('target_prediction_index', '.tif'), ('target_prediction', '.png')]:
+            for folder, ext in formats:
                 require(child(root, folder+'/'+patch['stem']+ext).is_file(), f'Missing fused patch {patch}')
     for t in r['tiles']:
         tile = t['tile_id']
-        for folder, ext in [('tile_prediction_index', '.tif'), ('tile_prediction', '.png'), ('tile_gt', '.png'),
-                            ('comparisons', '.png'), ('previews/input', '.png'), ('previews/gt', '.png'),
-                            ('previews/prediction', '.png')]:
-            require(child(root, f'{folder}/{tile}{ext}').is_file(), f'Missing {folder}/{tile}')
+        if not color_only:
+            for folder, ext in [('tile_prediction_index', '.tif'), ('tile_prediction', '.png'), ('tile_gt', '.png'),
+                                ('comparisons', '.png'), ('previews/input', '.png'), ('previews/gt', '.png'),
+                                ('previews/prediction', '.png')]:
+                require(child(root, f'{folder}/{tile}{ext}').is_file(), f'Missing {folder}/{tile}')
         actual = metrics(t['metrics']['confusion_matrix'], info['classes'], task['group'], allow_empty=True)
         require(actual == t['metrics'], f'{tile}: inconsistent scores')
         for row, values in zip(matrix, actual['confusion_matrix']):
@@ -383,19 +398,26 @@ def run(args, *, restart=False):
     name = key(info['task_id'], args.mode, args.seed)
     base = Path(args.manifest).resolve().parent if lock else RESULTS/'replays'
     dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
+    preds_run = None
     if args.show_dir:
         dest = safe_output(args.show_dir, base if lock else None)
+    elif lock and lock['matrix'].get('result_layout') == 'run_preds':
+        preds_run = Path(record['run_dir'])
+        require(dest == child(preds_run, 'preds'), f'{name}: invalid registered output: {dest}')
     else:
         dest = child(base, dest.relative_to(base))
     if restart and lock and dest.exists():
         result = verify_result(dest, lock, name)
         cfg, ds = selected_data(task, info, args.split)
-        require(fingerprint(ds, cfg) == result['files_sha256'] and
-                (not args.export_patches or result['exported_patches']), f'{name}: changed inputs or export contract')
+        require(fingerprint(ds, cfg) == result['files_sha256']
+                and (args.color_patches_only or not result.get('color_patches_only', False))
+                and (not args.export_patches or result['exported_patches']), f'{name}: changed inputs or export contract')
         print('Verified completed result', dest)
         return
-    protected = [r['run_dir'] for r in lock['runs'].values()] if lock else []
-    output = safe_output(dest, info['datasets_root'], task['datasets_root'], info['work_dir'], *protected)
+    protected = [Path(r['run_dir']) for r in lock['runs'].values()] if lock else []
+    protected.append(Path(info['work_dir']))
+    output = safe_output(dest, info['datasets_root'], task['datasets_root'],
+                         *(p for p in protected if p.resolve() != preds_run), preds_run=preds_run)
     require(not output.exists(), f'{output} exists. Reuse through batch test or set a new output.')
     claim_output_dirs(output)
     (output/'configs').mkdir()

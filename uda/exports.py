@@ -70,19 +70,21 @@ def verify_masks(root, name, expected, colors, index_dir, rgb_dir):
 
 
 class TileWriter:
-    def __init__(self, output, data, cfg, info, export_patches, audit, event):
+    def __init__(self, output, data, cfg, info, export_patches, audit, event, *, color_patches_only=False):
         from tools.prepare_vaihingen import label_colors
 
         self.root, self.data, self.cfg, self.info = output, data, cfg, info
         self.patches, self.audit, self.event = export_patches, audit, event
+        self.color_patches_only = color_patches_only
         self.colors = label_colors(cfg)
         self.extents = read_extents(data.data_root / 'metadata/tile_manifest.csv', data)
         self.canvas = self.covered = None
         self.tiles, self.index = [], []
         self.inputs, self.truth = sha256(), sha256()
         if export_patches:
-            for folder in ('target_prediction', 'target_prediction_index'):
-                (output / folder).mkdir()
+            (output / 'target_prediction').mkdir()
+            if not color_patches_only:
+                (output / 'target_prediction_index').mkdir()
 
     def on_input(self, meta, image, label):
         tile, stem = meta['tile_id'][0], meta['stem'][0]
@@ -113,9 +115,26 @@ class TileWriter:
         values = metrics(counts['confusion_matrix'], spec['classes'], spec['group'], allow_empty=True)
         require(values['valid_pixels'] == int(np.count_nonzero(labels != 255)), f'{tile}: invalid support')
         self.tiles.append(dict(tile_id=tile, **ext, metrics=values))
+        if not self.color_patches_only:
+            self._save_tile_images(tile, prediction, labels)
+        self.canvas = None
+        if self.patches:
+            for stem, (x1, y1, x2, y2) in patches:
+                index = prediction[y1:y2, x1:x2]
+                rgb = colorize_labels(index, self.colors, stem)
+                if not self.color_patches_only:
+                    save_image(root / 'target_prediction_index' / f'{stem}.tif', Image.fromarray(index))
+                save_image(root / 'target_prediction' / f'{stem}.png', Image.fromarray(rgb))
+                if self.audit:
+                    verify_masks(root, stem, index, self.colors, 'target_prediction_index', 'target_prediction')
+        self.event('tile', tile_id=tile, patches=len(patches), valid_pixels=values['valid_pixels'], mIoU=values['mIoU'])
+
+    def _save_tile_images(self, tile, prediction, labels):
+        from tools.prepare_vaihingen import colorize_labels
+
+        root, spec, ext = self.root, self.info, self.extents[tile]
         save_image(root / 'tile_prediction_index' / (tile+'.tif'), Image.fromarray(prediction))
         images = [preview(self.canvas)]
-        self.canvas = None
         for directory, arr in [('tile_gt', labels), ('tile_prediction', prediction)]:
             rgb = colorize_labels(arr, self.colors, tile)
             save_image(root / directory / (tile+'.png'), Image.fromarray(rgb))
@@ -136,15 +155,6 @@ class TileWriter:
               f"{spec['name_dataset']} {spec['mode']} seed {spec['seed']} tile {tile} {ext['extent_source']}")
         if self.audit:
             verify_masks(root, tile, prediction, self.colors, 'tile_prediction_index', 'tile_prediction')
-        if self.patches:
-            for stem, (x1, y1, x2, y2) in patches:
-                index = prediction[y1:y2, x1:x2]
-                rgb = colorize_labels(index, self.colors, stem)
-                save_image(root / 'target_prediction_index' / f'{stem}.tif', Image.fromarray(index))
-                save_image(root / 'target_prediction' / f'{stem}.png', Image.fromarray(rgb))
-                if self.audit:
-                    verify_masks(root, stem, index, self.colors, 'target_prediction_index', 'target_prediction')
-        self.event('tile', tile_id=tile, patches=len(patches), valid_pixels=values['valid_pixels'], mIoU=values['mIoU'])
 
     def finish(self, global_metrics):
         from utils.confusion_plot import save_confusion_matrix
@@ -169,8 +179,11 @@ class TileWriter:
         title = (f"{context['direction']} / {context['mode']} / seed {context['seed']}\n"
                  f"{self.data.split} / {self.cfg['domain']} {self.cfg['view']} / GT row (%)")
         save_confusion_matrix(root / 'confusion_matrix.png', classes, total, title=title)
+        full = not self.color_patches_only
         write_json(root / 'prediction_index.json', dict(tiles=self.extents, patches=self.index,
-                   tile_index='tile_prediction_index/<tile_id>.tif', tile_color='tile_prediction/<tile_id>.png',
-                   gt='tile_gt/<tile_id>.png', patch_index='target_prediction_index/<stem>.tif' if self.patches else None,
+                   tile_index='tile_prediction_index/<tile_id>.tif' if full else None,
+                   tile_color='tile_prediction/<tile_id>.png' if full else None,
+                   gt='tile_gt/<tile_id>.png' if full else None,
+                   patch_index='target_prediction_index/<stem>.tif' if self.patches and full else None,
                    patch_color='target_prediction/<stem>.png' if self.patches else None))
         return m, identity

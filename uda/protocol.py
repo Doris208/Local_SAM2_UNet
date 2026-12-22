@@ -85,20 +85,24 @@ def check_reference(record):
             f"{tid}: historical identity, budget, event log, selection or student SHA-256 mismatch")
 
 
-def safe_output(path, *protected):
+def safe_output(path, *protected, preds_run=None):
     p = Path(path)
     require(str(path).strip() and '..' not in p.parts and not any(a.is_symlink() for a in (p, *p.parents)),
             f'Unsafe output: {p}')
     resolved = p.resolve()
     require(resolved != Path(resolved.anchor), 'Refusing filesystem root')
+    if preds_run is not None:
+        require(resolved == preds_run / 'preds' and (preds_run / 'run_state.json').is_file(),
+                f'Expected preds/ directly under the registered training run: {preds_run}')
     for root in protected:
         if root:
             root = Path(root).resolve()
             require(resolved != root and root not in resolved.parents and resolved not in root.parents,
                     f'Output {p} overlaps protected path {root}')
     for ancestor in (resolved, *resolved.parents):
-        require(not (ancestor / '.sam2unet-run').exists() and not (ancestor / 'baseline_snapshot.json').exists()
-                and not (ancestor / 'run_state.json').exists(),
+        require(not (ancestor / 'baseline_snapshot.json').exists()
+                and (ancestor == preds_run or (not (ancestor / '.sam2unet-run').exists()
+                                              and not (ancestor / 'run_state.json').exists())),
                 f'Output inside existing run or frozen archive: {ancestor}')
     return resolved
 
@@ -130,6 +134,9 @@ def result_dir(root, info, split='target_test', matrix=None, replay_id=None):
     direction, mode, seed = info['name_dataset'], info['mode'], info['seed']
     if split in ('source_val', 'target_val'):
         return Path(root)/split/direction/(mode+'_'+(replay_id or '<run_id>'))
+    if matrix is not None and matrix.get('result_layout') == 'run_preds':
+        job = matrix['training'][key(info['task_id'], mode, seed)]
+        return Path(job['run_dir']) / 'preds'
     if matrix is not None and 'result_layout' not in matrix:
         return Path(root)/'evaluations'/info['group']/direction/mode/f'seed_{seed}'/split
     return Path(root)/direction/f'{mode}_seed_{seed}'

@@ -36,6 +36,8 @@ def parser():
     for opt in ('protocol-dir', 'datasets-root', 'run-map', 'write-run-map', 'revision-note'):
         cli.add_argument('--'+opt)
     cli.add_argument('--num-workers', type=int, help='locked test only')
+    cli.add_argument('--preds-in-run', action='store_true',
+                     help='Plan or lock Target Test outputs under each training run in preds/')
     for flag in ('plan', 'export-patches', 'plots', 'export-val-history', 'test-informed-design'):
         cli.add_argument('--'+flag, action='store_true')
     return cli
@@ -456,6 +458,7 @@ def main(argv=None):
     require(not args.write_run_map or action == 'plan' and not args.plan and not args.run_map,
             'Use plan --write-run-map FILE explicitly, without --plan or --run-map')
     require(not args.export_patches or action in ('test', 'plan'), 'Patch export is a test option')
+    require(not args.preds_in_run or action in ('lock', 'plan'), 'Set --preds-in-run when locking the comparison')
     if action in ('plan', 'train', 'diagnose', 'verify-source', 'lock'):
         require(args.num_workers is None or args.action == 'test', 'Comparison uses the fixed student recipe')
         matrix = make_matrix(args, seeds)
@@ -463,6 +466,12 @@ def main(argv=None):
             matrix = historical_sources(matrix)
         if args.run_map:
             apply_map(matrix, read(args.run_map))
+        if args.preds_in_run:
+            matrix['result_layout'] = 'run_preds'
+            matrix['result_paths'] = {
+                name: result_dir(args.protocol_dir, job['settings'], matrix=matrix).as_posix()
+                for name, job in matrix['training'].items()
+            }
         if args.action == 'train':
             require(not args.write_run_map and not args.export_patches and not args.plots
                     and not args.export_val_history, 'Training options only')
