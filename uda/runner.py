@@ -8,7 +8,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from uda import checkpoint as ck, teacher, mecm, run_io
-from uda.config import PROJECT, BASES, require
+from uda.config import DINO, PROJECT, BASES, require
 from uda.schedule import WarmCosine
 from uda.train_config import UDA_RECIPE, RECIPE, common_recipe
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
@@ -20,6 +20,8 @@ def source_stream(task, cfg, factory=None):
     dual = cfg['mode'] == 'uda'
     require(cfg['mode'] in ck.FORMATS and cfg['target']['active'] is dual, 'Unexpected target activation')
     extra = dict(target_batch_size=cfg['uda']['target_batch_size'], recipe=cfg['uda']) if dual else {}
+    if cfg.get('backbone') == DINO:
+        extra['backbone'] = DINO
     data = cfg['data']
     return factory(task, mode=cfg['mode'], seed=cfg['seed'], source_batch_size=data['train_batch_size'],
                    num_workers=data['num_workers'], pin_memory=data['pin_memory'], datasets_root=cfg['datasets_root'],
@@ -278,7 +280,7 @@ class Session:
         self.export_history()
 
     def prepare(self, task):
-        from SAM2UNet import SAM2UNet
+        from uda.models import build_student
         from utils.checkpoint import restore_rng
 
         from uda.evaluation import selected_data, selection_identity
@@ -303,7 +305,7 @@ class Session:
             resume = ck.load_file(cfg['resume_from'], 'latest', cfg['mode'])
             self.initialization = resume['initialization']
         else:
-            path = cfg['hiera_checkpoint']
+            path = cfg['dinov2_checkpoint' if cfg.get('backbone') == DINO else 'hiera_checkpoint']
             self.initialization = dict(path=path, sha256=ck.file_digest(path))
         self.source_id, self.resume_id = ck.identities(cfg, self.stream, self.initialization['sha256'],
                                                        self.selection_identity)
@@ -313,8 +315,8 @@ class Session:
             self.p.update(resume['progress'])
             self.state['parent'] = dict(run_id=resume['run_id'], path=cfg['resume_from'], iter=self.p['iter'],
                                         attempted_batches=self.p['attempted_batches'])
-        self.model = SAM2UNet(checkpoint_path=None if resume else cfg['hiera_checkpoint'],
-                              num_classes=self.stream.source_train.num_classes).to(self.device)
+        self.model = build_student(cfg['model'], cfg['source'], self.stream.source_train.num_classes,
+                                   None if resume else self.initialization['path']).to(self.device)
         self.pretrained_eval = [m for m in self.model.modules() if not m.training]
         if cfg['mode'] == 'uda':
             self.teacher = teacher.clone_teacher(self.model, torch.equal if self.audit else None)
@@ -346,6 +348,22 @@ class Session:
                     layer.register_forward_hook(lambda m, x, y, key=name:
                                                 self.student_hits.append(key) if m.training else None)
         self.snapshot(task, params)
+        if cfg.get('backbone') == DINO and cfg['trace_batches']:
+            observed = set()
+
+            def log_geometry(module, inputs, outputs):
+                size = tuple(inputs[0].shape)
+                if size in observed:
+                    return
+                observed.add(size)
+                b, _, h, w = size
+                grid = ((h + 13) // 14, (w + 13) // 14)
+                levels = [(b, p.out_channels, (h+s-1)//s, (w+s-1)//s)
+                          for p, s in zip(module.projections, module.strides)]
+                self.logger.info('%s input=%s checked grid=%s levels=%s logits=%s',
+                                 DINO, size, grid, levels, [tuple(t.shape) for t in outputs])
+
+            self.model.register_forward_hook(log_geometry)
         self.logger.info('Selection SHA256 %s | schedule %s | next_lr %.10g | recipe %s',
                          self.selection_identity['sha256'], schedule, self.lr, cfg.get('recipe_sha256', 'default'))
         self.logger.info('Train samples source=%d target=%d | normalization %s | declared channels %s | '
@@ -435,6 +453,15 @@ class Session:
         env.update(trainable_parameters=sum(p.numel() for p in params),
                    total_parameters=sum(p.numel() for p in self.model.parameters()),
                    pretrained_eval_modules=len(self.pretrained_eval))
+        if self.cfg.get('backbone') == DINO:
+            details.setdefault('implementation_sha256', {}).update(self.cfg['model']['implementation_sha256'])
+            counts = {k: sum(p.numel() for p in group)
+                      for k, group in self.baseline.parameter_groups(self.model).items()}
+            env.update(backbone=DINO, attention=self.cfg['model']['attention'], parameter_groups=counts,
+                       active_trainable_parameters=env['trainable_parameters'] - counts['up4_unused'])
+            self.logger.info('%s | attention=%s | total=%d active=%d | groups=%s | initialization=%s',
+                             DINO, env['attention'], env['total_parameters'], env['active_trainable_parameters'],
+                             counts, self.initialization)
         files = {p.relative_to(PROJECT).as_posix(): p.read_text(encoding='utf-8') for p in paths}
         write_json(self.work / 'config.json', run_io.snapshot(
             self.cfg, self.resume_id, source=self.stream.source_config, recipes=files, environment=env,
@@ -536,6 +563,8 @@ class Session:
             meta = source['meta']
             details = dict(batch_size=size, valid_pixels=valid, status=skipped or 'updated', losses=losses,
                            lr=lr, next_lr=self.lr, scheduler_step=self.scheduler.last_epoch, seconds=elapsed)
+            if self.cfg.get('backbone') == DINO:
+                details.update(self.baseline.cuda_memory(self.device))
             if self.cfg['mode'] == 'uda':
                 stats = self.batch_stats
                 details.update(self.trace, mix_attempt=mecm.summarize(stats) if stats else None)
@@ -544,6 +573,10 @@ class Session:
             if skipped:
                 self.event('skip', **details)
             if self.cfg['trace_batches']:
+                if self.cfg.get('backbone') == DINO:
+                    self.logger.info('%s step=%d status=%s seconds=%.3f peak=%.1f MiB q_B=%s',
+                                     DINO, self.p['iter'], details['status'], elapsed, details['peak_allocated_mib'],
+                                     details.get('batch_q', 'N/A'))
                 self.event('batch', **details, stems=meta['stem'], tile_ids=meta['tile_id'],
                            windows=meta['window'].tolist(), crops=meta['crop_bbox'].tolist())
 
@@ -586,6 +619,9 @@ class Session:
                    if key.startswith('val_patch_loss') and value is not None):
                 raise FloatingPointError('Non-finite Target Val patch loss')
             result.update(ck.selection_fields(self.selection_identity))
+            if self.cfg.get('backbone') == DINO and self.cfg['trace_batches']:
+                self.logger.info('%s native Target Val seconds=%.3f peak=%.1f MiB', DINO,
+                                 result['val_time_s'], result['val_peak_allocated_mib'])
             result['tree_errors'] = run_io.tree_errors(metrics, self.cfg['classes'])
             return result, metrics
         finally:
@@ -707,7 +743,10 @@ def run(task, cfg):
         except BaseException as error:
             state.update(status='failed', failure=f'{type(error).__name__}: {error}')
             if 'out of memory' in str(error).lower():
-                logger.warning('Out of memory. Check GPU usage and batch sizes before restarting.')
+                if cfg.get('backbone') == DINO:
+                    logger.warning('DINOv2 OOM. Check the failing stage, native resolution and SDPA backend.')
+                else:
+                    logger.warning('Out of memory. Check GPU usage and batch sizes before restarting.')
             logger.exception('%s failed', cfg['mode'])
             raise
         finally:

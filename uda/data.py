@@ -14,7 +14,7 @@ from datasets import build_dataset
 from datasets.rs_views import VIEWS
 from datasets.uda_dataset import TargetTrainDataset, checked_path
 from uda import srcs
-from uda.config import PROJECT, plan, require
+from uda.config import DINO, HIERA, PROJECT, plan, require
 from utils.inference import check_hiera_size
 
 
@@ -65,8 +65,9 @@ def labeled_config(task, info, role):
                 f'{path}: incompatible NGMSeg labels')
     require(loader['val']['spatial_mode'] == 'native' and loader['train']['spatial_mode'] ==
             ('native' if task['group'] == 'ngmseg' else 'random_crop'), f'{path}: invalid labeled geometry')
-    check_hiera_size(cfg['clip_size'][::-1])
-    check_hiera_size(loader['train'].get('crop_size', cfg['clip_size'][::-1]))
+    if info.get('backbone') != DINO:
+        check_hiera_size(cfg['clip_size'][::-1])
+        check_hiera_size(loader['train'].get('crop_size', cfg['clip_size'][::-1]))
     cfg['data_root'] = str(root)
     return cfg
 
@@ -246,8 +247,8 @@ class TrainStream:
 
 
 def build_train_stream(task, mode='source_only', seed=2026, source_batch_size=1, target_batch_size=1,
-                       num_workers=0, pin_memory=False, datasets_root=None, recipe=None):
-    info = plan(task, mode, seed, datasets_root)
+                       num_workers=0, pin_memory=False, datasets_root=None, recipe=None, backbone=HIERA):
+    info = plan(task, mode, seed, datasets_root, backbone=backbone)
     return TrainStream(task, info, source_batch_size, target_batch_size, num_workers, pin_memory, recipe)
 
 

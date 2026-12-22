@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 
 from uda import checkpoint as ck
-from uda.config import (COMPARISON_TASKS, EXPERIMENTS, FORMAL_ITERS, PROJECT, MODES, SELECTION,
-                        budget_tag, list_configs, method_tag, plan, require)
+from uda.config import (BACKBONES, COMPARISON_TASKS, DINO, DINO_NAME, EXPERIMENTS, FORMAL_ITERS, HIERA,
+                        PROJECT, MODES, SELECTION, budget_tag, check_run_path, list_configs, plan, require)
+from uda.models import DINO_FILES, definition
 from uda.train_config import UDA_VERSION, INCOMPATIBLE, check_common, check_recipe
 from utils.logging_utils import atomic_file
 from utils.metrics import MulticlassConfusion
@@ -18,7 +19,9 @@ from utils.metrics import MulticlassConfusion
 GROUPS = {'isprs': ('isprs',), 'goji': ('ngmseg',), 'comparison': ('isprs', 'ngmseg')}
 REFERENCE = PROJECT / 'configs/source_only_comparison.json'
 HISTORICAL_SOURCE_ITERS = 10_000  # Read-only audit of the original Source Only manifest.
-RESULTS = Path(EXPERIMENTS) / 'results' / 'uda_targetbn_warm' / budget_tag(FORMAL_ITERS)
+RESULTS_BASE = Path(EXPERIMENTS) / 'results'
+RESULTS_SUFFIX = Path('uda_targetbn_warm') / budget_tag(FORMAL_ITERS)
+RESULTS = RESULTS_BASE / RESULTS_SUFFIX
 LOCK_VERSION = 7
 SCORES = ('mIoU', 'mF1', 'OA', 'mAcc', 'mPrecision')
 SOURCE_FIELDS = ('group', 'model', 'seed', 'precision', 'deterministic', 'cudnn_benchmark', 'data',
@@ -119,8 +122,13 @@ def key(task, mode, seed):
     return f'{task}/{mode}/seed_{seed}'
 
 
-def batch_dir(group, seeds):
-    return RESULTS/group/('seed_'+'_'.join(map(str, seeds)))
+def results_root(backbone):
+    require(backbone in BACKBONES, 'Unknown results backbone')
+    return RESULTS if backbone == HIERA else RESULTS_BASE / DINO_NAME / RESULTS_SUFFIX
+
+
+def batch_dir(group, seeds, backbone=HIERA):
+    return results_root(backbone)/group/('seed_'+'_'.join(map(str, seeds)))
 
 
 def fresh_dir(root, name):
@@ -157,9 +165,7 @@ def check_source(src, info, task):
     loader = p['loader']
     reduced = spec['dataset'] == 'ngmseg' and p['source_labels']['classes'] == base['classes']
     labels = {k: base[k] for k in ('classes', 'palette', 'ignore_index', 'ignore_color')} if reduced else base['source_labels']
-    expected_model = read(PROJECT / 'configs/models/sam2_unet_hiera_large.json')
-    expected_model.pop('pretrained_checkpoint')
-    expected_model['num_classes_source'] = f"{spec['domain']}/{spec['view']}:num_classes"
+    expected_model, _ = definition(info.get('backbone', HIERA), spec)
     require(src['model'] == expected_model and src['group'] == info['group'] and src['seed'] == info['seed']
             and p['dataset_name'] == spec['dataset'] and all(p[k] == spec[k] for k in ('domain', 'view', 'channel_order'))
             and p['classes'] == info['classes'] and p['num_classes'] == 5 and p['ignore_index'] == 255
@@ -328,10 +334,13 @@ def check_matrix(manifest, *, require_positive=True):
     from uda.comparison import compare_training, same
 
     matrix, runs = manifest['matrix'], manifest['runs']
+    backbone = matrix.get('backbone', HIERA)
+    require(backbone in BACKBONES, 'Unsupported matrix backbone')
     seeds, group = matrix['seeds'], matrix['group']
     require(group == 'comparison' and seeds == [2026], 'Only the six seed-2026 pairs can be locked')
     expected = {}
-    for t in list_configs():
+    tasks = {t['task_id']: t for t in list_configs()}
+    for t in tasks.values():
         if t['task_id'] in COMPARISON_TASKS:
             for seed in seeds:
                 for mode in MODES:
@@ -354,6 +363,15 @@ def check_matrix(manifest, *, require_positive=True):
                 and r['seed'] == int(seed[5:]) and r['status'] == 'completed', f'{name}: invalid training record')
         job = matrix['training'][origin]
         cfg = job['settings']
+        info = plan(tasks[tid], mode, int(seed[5:]), matrix['datasets_root'], warm_source=True, backbone=backbone)
+        require(cfg.get('backbone', HIERA) == backbone and cfg['model'] == r['source_identity']['model']
+                == definition(backbone, info['source'])[0], f'{name}: mixed or changed {backbone} model')
+        check_run_path(Path(job['run_dir']), info)
+        if backbone == DINO:
+            from uda.train_config import parser, resolve
+            _, planned = resolve(parser().parse_args(job['command']))
+            require(planned == cfg and cfg['work_dir'] == info['work_dir']
+                    and r['initialization']['path'] == cfg['dinov2_checkpoint'], f'{name}: changed DINOv2 plan')
         check_common(cfg)
         require(('--warm-source' in job['command']) == (mode == 'source_only')
                 and cfg['lr_scheduler'] == r['source_identity']['lr_scheduler'],
@@ -362,7 +380,7 @@ def check_matrix(manifest, *, require_positive=True):
                 and cfg['runner']['max_iters'] == cfg['lr_scheduler']['T_max'] == FORMAL_ITERS
                 and r['diagnostic']['iter'] == r['source_identity']['runner']['max_iters'] == FORMAL_ITERS
                 and r['source_identity']['lr_scheduler']['T_max'] == FORMAL_ITERS
-                and r['diagnostic']['experiment_id'] == cfg['experiment_id'] == f'{tid}_{method_tag(mode, True)}_{budget_tag(FORMAL_ITERS)}',
+                and r['diagnostic']['experiment_id'] == cfg['experiment_id'] == info['experiment_id'],
                 f'{name}: expected an independent full {budget_tag(FORMAL_ITERS)} training run')
         if mode == 'source_only':
             paired = f'{tid}/uda/{seed}'
@@ -392,7 +410,7 @@ def validate_registration(data):
         job = data['matrix']['training'][name]
         cfg = job['settings']
         task = tasks[run['train_task_id']]
-        info = plan(task, run['mode'], run['seed'], warm_source=True)
+        info = plan(task, run['mode'], run['seed'], warm_source=True, backbone=data['matrix'].get('backbone', HIERA))
         check_source(run['source_identity'], info, task)
         identity = run['selection_identity']
         check_selection(identity, info, task)
@@ -440,6 +458,8 @@ def load_lock(path):
             and digest(data) == identity and read(path.with_name('protocol.sha256.json')) == {'sha256': ck.file_digest(path)},
             f'Not a valid locked protocol: {path}')
     require(validate_registration(data) == data.get('not_verified'), 'Training comparison status changed')
+    if data['matrix'].get('backbone') == DINO:
+        require(set(DINO_FILES) <= data['code_sha256'].keys(), 'Incomplete DINOv2 code manifest')
     locked_files = ((child(PROJECT, k), v) for k, v in data['code_sha256'].items())
     require(data['code_sha256'] and all(p.is_file() and ck.file_digest(p) == v for p, v in locked_files),
             'Locked code/config changed. Use the matching project version.')

@@ -7,8 +7,9 @@ from time import perf_counter
 from uuid import uuid4
 
 from uda import checkpoint as ck, run_io
-from uda.config import EVAL_SPLITS, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
-from uda.protocol import (RESULTS, batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
+from uda.config import BACKBONES, DINO, EVAL_SPLITS, HIERA, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
+from uda.models import build_student, identify
+from uda.protocol import (results_root, batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
 from uda.train_config import UDA_VERSION, INCOMPATIBLE, _MethodOption, _path
 from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
@@ -18,6 +19,7 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument('config')
     cli.add_argument('checkpoint', nargs='?')
+    cli.add_argument('--backbone', choices=BACKBONES, action=_MethodOption)
     cli.add_argument('--mode', required=True, choices=MODES, action=_MethodOption)
     cli.add_argument('--split', required=True, choices=tuple(EVAL_SPLITS), action=_MethodOption)
     for name in ('run-dir', 'manifest', 'datasets-root', 'show-dir'):
@@ -50,7 +52,8 @@ def options(args):
         else:
             require(args.run_dir, 'target_val requires --run-dir for committed selection evidence')
     task = load_config(args.config)
-    info = plan(task, args.mode, args.seed, args.datasets_root, warm_source=args.split == 'target_test')
+    info = plan(task, args.mode, args.seed, args.datasets_root, backbone=args.backbone or HIERA,
+                warm_source=args.split == 'target_test')
     if args.mode == 'uda':
         info['uda_version'] = UDA_VERSION
     for path in (args.run_dir, args.checkpoint, args.manifest, args.show_dir, info['datasets_root']):
@@ -164,7 +167,7 @@ def evidence(args, task, info):
         require(not run or run == Path(record['run_dir']), 'Run differs from lock')
         run = Path(record['run_dir'])
         if not args.datasets_root:
-            info.update(plan(task, args.mode, args.seed, protocol['matrix']['datasets_root']))
+            info['datasets_root'] = protocol['matrix']['datasets_root']
         require(not (Path(args.manifest).parent / 'frozen').exists(), 'Frozen protocol is read-only')
         if args.run_dir:
             require(read(run / 'run_state.json')['best'] == record['best'], 'Run best changed')
@@ -177,7 +180,7 @@ def evidence(args, task, info):
                 and cfg.get('run_purpose', 'train') in ('train', 'smoke'), 'Wrong replay run')
         require(cfg['selection'] == SELECTION, 'Legacy source selection cannot be replayed as Target Val')
         if not args.datasets_root:
-            info.update(plan(task, args.mode, args.seed, cfg['datasets_root']))
+            info['datasets_root'] = cfg['datasets_root']
         chosen = selection(events, state['best'], identity['selection_identity'])
         if args.mode == 'uda':
             aggregate(events, cfg, identity)
@@ -189,10 +192,11 @@ def evidence(args, task, info):
     sha = ck.file_digest(path)
     require(not record or sha == record['sha256'], 'Best digest differs from lock')
     best = ck.load_file(path, 'best', args.mode)
+    src = best['source_identity']
+    backbone = identify(src['model'], src['protocol'], args.backbone)
+    info.update(plan(task, args.mode, args.seed, info['datasets_root'], backbone=backbone,
+                     max_iters=src['runner']['max_iters'], warm_source='warmup_iters' in src['lr_scheduler']))
     check_best(best, info, task, record)
-    budget = best['source_identity']['runner']['max_iters']
-    info.update(plan(task, args.mode, args.seed, info['datasets_root'], max_iters=budget,
-                     warm_source='warmup_iters' in best['source_identity']['lr_scheduler']))
     if not record and run:
         require(sha == chosen['best_sha256'] == state['best_sha256'], 'Student digest differs from selection commit')
         names = ['source_identity', 'selection_identity'] + (['adaptation_identity'] if args.mode == 'uda' else [])
@@ -204,9 +208,8 @@ def evidence(args, task, info):
 
 
 def student_from_best(best, device):
-    from SAM2UNet import SAM2UNet
-
-    student = SAM2UNet(checkpoint_path=None, num_classes=best['source_identity']['protocol']['num_classes'])
+    src = best['source_identity']
+    student = build_student(src['model'], src['protocol'], src['protocol']['num_classes'])
     ck.check_parameters(student.state_dict(), best['model_state_dict'])
     student.load_state_dict(best['model_state_dict'], strict=True)
     return student.to(device).requires_grad_(False).eval()
@@ -269,9 +272,11 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
     loader = runtime.prepare_tile_loader(cfg, ds, torch.Generator().manual_seed(args.seed))
     criterion = DeepSupervisionCE(ds.num_classes, ds.ignore_index, src['loss']['head_weights'])
     env = environment_info(torch, device)
+    if info.get('backbone') == DINO:
+        env.update(backbone=DINO, attention=src['model']['attention'])
     write_json(output/'configs/environment.json', env)
     write_json(output/'configs/effective_config.json', dict(info=info, runtime=cfg,
-               args={k: v for k, v in vars(args).items() if not k.startswith('_')}))
+               args={k: v for k, v in vars(args).items() if not k.startswith('_') and (k != 'backbone' or v)}))
     write_json(output/'configs/dataset.json', ds_cfg)
     writer = TileWriter(output, ds, ds_cfg, info, args.export_patches or args.audit_source, args.audit_source,
                         event, color_patches_only=args.color_patches_only)
@@ -335,7 +340,7 @@ def verify_result(root, lock, name):
     if run['mode'] == 'uda':
         require(r.get('uda_version') == lock['matrix']['protocol'] == UDA_VERSION, INCOMPATIBLE)
     task = load_config(lock['matrix']['training'][name]['config'])
-    info = plan(task, r['mode'], r['seed'], warm_source=True)
+    info = plan(task, r['mode'], r['seed'], warm_source=True, backbone=lock['matrix'].get('backbone', HIERA))
     require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
             and r['experiment_id'] == info['experiment_id'] == run['diagnostic']['experiment_id']
             and r['max_iters'] == lock['matrix']['max_iters']
@@ -385,9 +390,9 @@ def verify_result(root, lock, name):
 def run(args, *, restart=False):
     task, info = options(args)
     if args.plan:
-        root = Path(args.manifest).parent if args.manifest else batch_dir('comparison', [args.seed])
+        root = Path(args.manifest).parent if args.manifest else batch_dir('comparison', [args.seed], args.backbone or HIERA)
         if args.split != 'target_test':
-            root = RESULTS/'replays'
+            root = results_root(args.backbone or HIERA)/'replays'
         print(json.dumps(dict(info, target_test_enabled=args.split == 'target_test', runtime_checked=False, action='plan', split=args.split,
                               selected=eval_paths(info, args.split), formal=False,
                               requires_manifest=args.split == 'target_test',
@@ -396,7 +401,7 @@ def run(args, *, restart=False):
     evidence_tuple = evidence(args, task, info)
     path, sha, best, lock, record, replay = evidence_tuple
     name = key(info['task_id'], args.mode, args.seed)
-    base = Path(args.manifest).resolve().parent if lock else RESULTS/'replays'
+    base = Path(args.manifest).resolve().parent if lock else results_root(info.get('backbone', HIERA))/'replays'
     dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
     preds_run = None
     if args.show_dir:

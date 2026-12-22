@@ -45,6 +45,11 @@ def set_train_mode(model, pretrained_eval):
     model.train()
     for module in pretrained_eval:
         module.training = False
+    if hasattr(model, 'projections'):
+        require(not model.encoder.training and all(not b.block.training and b.prompt_learn.training
+                for b in model.encoder.blocks) and all(m.training for m in model.children() if m is not model.encoder),
+                'Unexpected DINOv2/Adapter or decoder mode after train()')
+        parameter_groups(model)
 
 
 def autocast(precision):
@@ -197,16 +202,20 @@ def parameter_groups(model):
         'up4_unused': list(model.up4.parameters()),
     }
     adapter_parameters = {id(p) for p in groups['adapter_prompt_learn']}
-    groups['hiera_original'] = [p for p in model.encoder.parameters() if id(p) not in adapter_parameters]
+    frozen = 'hiera_original'
+    if hasattr(model, 'projections'):
+        frozen = 'dinov2_original'
+        groups['projections'] = list(model.projections.parameters())
+    groups[frozen] = [p for p in model.encoder.parameters() if id(p) not in adapter_parameters]
     grouped_ids = [id(p) for params in groups.values() for p in params]
     if len(grouped_ids) != len(set(grouped_ids)) or set(grouped_ids) != {id(p) for p in model.parameters()}:
         raise RuntimeError('Parameter groups must cover each model parameter exactly once')
     for name, params in groups.items():
-        expected_trainable = name != 'hiera_original'
+        expected_trainable = name != frozen
         if not params or any(p.requires_grad != expected_trainable for p in params):
             raise RuntimeError(f'Parameter freeze policy failed for {name}')
     if any(p.requires_grad for wrapper in model.encoder.blocks for p in wrapper.block.parameters()):
-        raise RuntimeError('An original Hiera block inside an Adapter is trainable')
+        raise RuntimeError(f'{frozen}: trainable block inside an Adapter')
     return groups
 
 
@@ -214,12 +223,12 @@ def check_gradients(model):
     import torch
 
     require(not model.encoder.training and all(not b.block.training and b.prompt_learn.training
-                                               for b in model.encoder.blocks), 'Unexpected Hiera/Adapter mode')
+                                               for b in model.encoder.blocks), 'Unexpected encoder/Adapter mode')
     groups = parameter_groups(model)
     results = {}
     for name, params in groups.items():
         gradients = [p.grad for p in params if p.grad is not None]
-        if name in ('hiera_original', 'up4_unused'):
+        if name in ('hiera_original', 'dinov2_original', 'up4_unused'):
             if gradients:
                 raise RuntimeError(f'{name}: unexpected gradients')
             results[name] = {'tensors_with_gradient': 0}

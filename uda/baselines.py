@@ -10,7 +10,9 @@ import sys
 from uda import checkpoint as ck, diagnostics, evaluation, run_io, train_config
 from uda.schedule import schedule_for
 from uda.protocol import HISTORICAL_SOURCE_ITERS, REFERENCE, LOCK_VERSION, check_reference, check_output
-from uda.config import COMPARISON_TASKS, FORMAL_ITERS, MODES, PROJECT, SELECTION, list_configs, require
+from uda.config import (BACKBONES, COMPARISON_TASKS, DINO, DINO_NAME, FORMAL_ITERS, HIERA, MODES,
+                        PROJECT, SELECTION, check_run_path, list_configs, require)
+from uda.models import DINO_FILES, model_config
 from uda.protocol import (batch_dir, fresh_dir, GROUPS, best_path, check_matrix, child, digest, key,
                           load_lock, read, result_dir, safe_output, table, validate_registration, write_text)
 from utils.logging_utils import timestamp, write_json
@@ -19,7 +21,8 @@ from utils.logging_utils import timestamp, write_json
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                   epilog='15K pairs in order A1, A3, A4, C1, C2, C3. '
-                                         'Each runs Source Only then UDA. Use train --plan to preview commands.')
+                                         'Hiera runs pairs, DINOv2 runs all UDA then all Source Only. '
+                                         'Use train --plan to preview commands.')
     cli.add_argument('action', choices=('plan', 'train', 'diagnose', 'verify-source', 'verify-resume',
                                         'val-history', 'lock', 'test', 'summarize', 'freeze'))
     cli.add_argument('--from', dest='start', type=int, default=1, help='first job (1–12, subgroup 1–6)')
@@ -33,6 +36,7 @@ def parser():
     view.add_argument('--full', action='store_true', help='also export high-precision details with --out-dir')
     cli.add_argument('--group', choices=tuple(GROUPS), default='comparison', help='default: comparison')
     cli.add_argument('--seed', type=int, default=2026)
+    cli.add_argument('--backbone', choices=BACKBONES, default=HIERA, action=train_config._MethodOption)
     for opt in ('protocol-dir', 'datasets-root', 'run-map', 'write-run-map', 'revision-note'):
         cli.add_argument('--'+opt)
     cli.add_argument('--num-workers', type=int, help='locked test only')
@@ -47,7 +51,11 @@ def arguments(args, task, mode, seed):
     cmd = [task['config'], '--mode', mode, '--seed', str(seed), '--max-iters', str(FORMAL_ITERS)]
     if mode == 'source_only':
         cmd.append('--warm-source')
-    if args.datasets_root:
+    if args.backbone == DINO:
+        weights = model_config(DINO)['pretrained_checkpoint']
+        cmd.extend(['--backbone', DINO, '--dinov2-checkpoint', weights,
+                    '--datasets-root', args.datasets_root or task['datasets_root']])
+    elif args.datasets_root:
         cmd.extend(['--datasets-root', args.datasets_root])
     return cmd
 
@@ -55,6 +63,7 @@ def arguments(args, task, mode, seed):
 def make_matrix(args, seeds):
     training, evaluations, paths = {}, {}, {}
     available = {t['task_id']: t for t in list_configs()}
+    require(set(COMPARISON_TASKS) <= available.keys(), 'Missing comparison direction')
     for seed in seeds:
         for tid in COMPARISON_TASKS:
             task = available[tid]
@@ -68,7 +77,12 @@ def make_matrix(args, seeds):
                 paths[name] = str(result_dir(args.protocol_dir, cfg).as_posix())
                 training[name] = dict(config=task['config'], settings=cfg, run_dir=cfg['work_dir'],
                                       action='train', command=cmd)
-    return dict(group=args.group, seeds=seeds, result_layout='flat', protocol=train_config.UDA_VERSION, training=training,
+    extra = {}
+    if args.backbone == DINO:
+        extra['backbone'] = DINO
+        # Keep the historical Python order for Hiera. DINOv2 matches the numbered shell jobs.
+        training = dict(sorted(training.items(), key=lambda item: item[1]['settings']['mode'] != 'uda'))
+    return dict(**extra, group=args.group, seeds=seeds, result_layout='flat', protocol=train_config.UDA_VERSION, training=training,
                 datasets_root=cfg['datasets_root'], evaluations=evaluations, result_paths=paths,
                 max_iters=FORMAL_ITERS, train_count=len(training), reuse_count=0,
                 evaluation_count=len(evaluations), pairs=len(evaluations)//2)
@@ -76,6 +90,7 @@ def make_matrix(args, seeds):
 
 def historical_sources(matrix):
     """Build read-only audit inputs, isolated from training and registration."""
+    require(matrix.get('backbone', HIERA) == HIERA, 'Historical runs are Hiera only')
     jobs = {}
     for name, job in matrix['training'].items():
         cfg = job['settings']
@@ -92,22 +107,24 @@ def historical_sources(matrix):
     return dict(training=jobs, datasets_root=matrix['datasets_root'], pairs=matrix['pairs'])
 
 
-def apply_map(matrix, mapping):
+def apply_map(matrix, mapping, *, preview=False):
     require(isinstance(mapping, dict) and set(mapping) <= matrix['training'].keys(), 'Unknown run-map keys')
     for name, path in mapping.items():
-        require(isinstance(path, str) and Path(path).is_absolute() and '..' not in Path(path).parts,
+        require(isinstance(path, str) and train_config._path(path).is_absolute()
+                and (preview or Path(path).is_absolute()),
                 f'{name}: expected an absolute run directory')
         job = matrix['training'][name]
+        check_run_path(train_config._path(path), job['settings'])
         job['run_dir'] = path
         if job['action'] == 'audit':
             job['candidates'] = [path]
-    paths = [Path(path).resolve() for t in matrix['training'].values()
+    paths = [train_config._path(path) if preview else Path(path).resolve() for t in matrix['training'].values()
              for path in t.get('candidates', [t['run_dir']])]
     require(len(paths) == len(set(paths)) and not any(parent in paths for p in paths for parent in p.parents),
             f'Duplicate or nested training directories: {paths}')
 
 
-def hashes():
+def hashes(backbone=HIERA):
     paths = ['SAM2UNet.py', 'tools/train.py', 'tools/test.py', 'tools/run_uda_baselines.py',
              'tools/prepare_vaihingen.py', 'utils/logging_utils.py',
              'datasets/rs_dataset.py', 'datasets/rs_views.py', 'datasets/transforms.py', 'datasets/uda_dataset.py',
@@ -117,6 +134,10 @@ def hashes():
     for pattern in ('uda/*.py', 'configs/sam2_unet/*_sam2_unet.py', 'configs/_base_/datasets/uda_*.py',
                     'configs/datasets/*.json'):
         paths.extend(p.relative_to(PROJECT).as_posix() for p in sorted(PROJECT.glob(pattern)))
+    if backbone == DINO:
+        paths.remove('configs/models/sam2_unet_hiera_large.json')
+        paths.extend((*DINO_FILES, 'sam2/__init__.py', 'sam2/build_sam.py', 'sam2_configs/__init__.py',
+                      'scripts/train_baselines_dinov2.sh', 'scripts/smoke_baselines_dinov2.sh'))
     return {name: ck.file_digest(PROJECT/name) for name in paths}
 
 
@@ -157,10 +178,19 @@ def training(matrix, start=1, end=None, *, preview=False):
     selected = jobs(matrix, start, end)
     if not preview:
         apply_map(matrix, {})
+        if matrix.get('backbone') == DINO:
+            weights = Path(next(iter(matrix['training'].values()))['settings']['dinov2_checkpoint'])
+            require(weights.is_file() and not weights.is_symlink() and weights.stat().st_size > 0,
+                    f'Missing, linked or empty DINOv2 weights: {weights}')
+            with weights.open('rb') as stream:
+                require(stream.read(1), f'Unreadable DINOv2 weights: {weights}')
         for tag, _, path in selected:
             try:
                 check_output(path)
                 safe_output(path, matrix['datasets_root'])
+                if matrix.get('backbone') == DINO:
+                    for parent in Path(path).parents:
+                        require(not parent.exists() or parent.is_dir(), f'Not a directory: {parent}')
             except (ValueError, OSError) as exc:
                 raise ValueError(f'{tag} {path}: {exc}') from exc
     for tag, cmd, path in selected:
@@ -312,6 +342,8 @@ def resources(out, reports):
               'target_samples', 'iter', 'attempted_batches', 'train_window_s', 'wall_span_s', 'data_wait_s',
               'source_samples_per_s', 'val_s', 'peak_allocated_mib', 'peak_reserved_mib',
               'val_peak_allocated_mib', 'val_peak_reserved_mib')
+    if any(r.get('backbone') == DINO for r in reports):
+        fields += ('backbone', 'attention', 'active_trainable_parameters')
     table(out/'training_resources.csv', [{k: row.get(k) for k in fields} for row in reports])
 
 
@@ -331,7 +363,8 @@ def lock_runs(root, matrix, args):
     rule['uda'] = 'Teacher uses target-batch BN for pseudo labels. Positive target weight required by best step.'
     rule['lr_scheduler'] = schedule_for(FORMAL_ITERS, True)
     data = dict(version=LOCK_VERSION, status='locked', created=timestamp(), matrix=matrix, runs=records, rules=rule,
-                test_informed_design=args.test_informed_design, revision_note=args.revision_note, code_sha256=hashes())
+                test_informed_design=args.test_informed_design, revision_note=args.revision_note,
+                code_sha256=hashes(args.backbone))
     data['not_verified'] = validate_registration(data)
     data['protocol_id'] = digest(data)
     lock = child(root, 'protocol.lock.json')
@@ -373,6 +406,8 @@ def evaluate_all(path, lock, args):
             continue
         config = lock['matrix']['training'][name]['config']
         cli = [config, '--mode', mode, '--seed', seed[5:], '--manifest', str(path), '--split', 'target_test']
+        if args.backbone == DINO:
+            cli.extend(['--backbone', DINO])
         for k in ('datasets_root', 'num_workers'):
             if getattr(args, k) is not None:
                 cli.extend(['--'+k.replace('_', '-'), getattr(args, k)])
@@ -431,6 +466,7 @@ def val_history(root, out_dir=None, full=False):
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    require(not args.historical or args.backbone == HIERA, 'No historical DINOv2 reuse')
     require(not args.historical or (args.action == 'verify-source' and not args.plan),
             '--historical is only for read-only verify-source audits')
     if args.action == 'val-history':
@@ -445,7 +481,7 @@ def main(argv=None):
             cli.error(f'Cannot read or export validation history: {exc}')
     if args.action == 'verify-resume':
         require(args.direct_run and args.resumed_run, 'Specify --direct-run and --resumed-run')
-        return diagnostics.verify_resume(args.direct_run, args.resumed_run)
+        return diagnostics.verify_resume(args.direct_run, args.resumed_run, args.backbone)
     require(not (args.direct_run or args.resumed_run or args.run_dir or args.out_dir or args.full),
             'Inapplicable run options')
     seeds = [args.seed]
@@ -453,7 +489,9 @@ def main(argv=None):
     require(args.action == 'train' or (args.start == 1 and args.end is None), 'Ranges apply to train only')
     require(args.seed == 2026 or args.action == 'train', 'The registered comparison requires seed 2026')
     group = 'comparison' if args.action == 'test' else args.group
-    args.protocol_dir = args.protocol_dir or batch_dir(group, seeds).as_posix()
+    args.protocol_dir = args.protocol_dir or batch_dir(group, seeds, args.backbone).as_posix()
+    require((DINO_NAME in train_config._path(args.protocol_dir).parts) == (args.backbone == DINO),
+            f'Protocol directory must match {args.backbone}')
     require(not (args.plots or args.export_val_history) or action in ('diagnose', 'plan'), 'Diagnostic options only')
     require(not args.write_run_map or action == 'plan' and not args.plan and not args.run_map,
             'Use plan --write-run-map FILE explicitly, without --plan or --run-map')
@@ -465,7 +503,7 @@ def main(argv=None):
         if args.historical:
             matrix = historical_sources(matrix)
         if args.run_map:
-            apply_map(matrix, read(args.run_map))
+            apply_map(matrix, read(args.run_map), preview=action == 'plan')
         if args.preds_in_run:
             matrix['result_layout'] = 'run_preds'
             matrix['result_paths'] = {
@@ -508,6 +546,7 @@ def main(argv=None):
     root = safe_output(args.protocol_dir, list_configs()[0]['datasets_root'], args.datasets_root)
     path = child(root, 'protocol.lock.json')
     lock = load_lock(path)
+    require(lock['matrix'].get('backbone', HIERA) == args.backbone, 'Wrong locked backbone')
     require(lock['matrix']['group'] == group and lock['matrix']['seeds'] == seeds, 'Wrong group or seeds')
     require(not (root/'frozen').exists(), 'Frozen protocol is read-only')
     if action == 'test':

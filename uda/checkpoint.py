@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 
 from uda import mecm
-from uda.config import ALIASES, CLASSES, SELECTION, require
+from uda.config import ALIASES, CLASSES, DINO, SELECTION, require
+from uda.models import identify, model_config
 from uda.teacher import decay
 from uda.schedule import check_rates, lr_at, schedule_for
 from uda.train_config import INCOMPATIBLE, check_common, check_recipe
@@ -187,6 +188,10 @@ def validate_header(payload, kind, mode='source_only'):
             and payload['initialization']['path'], 'Missing or inconsistent initialization provenance')
     selection = payload['selection_identity']
     source = payload['source_identity']
+    if source['model'].get('backbone') == DINO:
+        identify(source['model'], source['protocol'], DINO)
+        require(payload['initialization']['path'] == model_config(DINO)['pretrained_checkpoint']
+                and valid_digest(payload['initialization']['sha256']), 'Invalid DINOv2 initialization provenance')
     require(selection['selection'] == source['selection'] == SELECTION and selection['split'] == 'val'
             and selection['role'] == 'target' and selection['classes'] == source['protocol']['classes']
             and selection['direction'] == '2'.join(ALIASES[s['domain']] + s['view'].upper()
@@ -244,7 +249,7 @@ def validate_latest(payload, cfg, identity, *, resume=True):
     original = payload['effective_config']
     require(original['runner']['max_iters'] == cfg['runner']['max_iters']
             and original['lr_scheduler']['T_max'] == cfg['lr_scheduler']['T_max'],
-            'Training budget changed. Start a fresh run from Hiera pretraining.')
+            'Training budget changed. Start a fresh run from the selected backbone pretraining.')
     if 'experiment_id' in original:
         require(original['experiment_id'] == cfg['experiment_id'], 'Changed experiment ID')
     source = identity['source']

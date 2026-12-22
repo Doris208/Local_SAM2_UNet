@@ -12,6 +12,10 @@ EXPERIMENTS = '/root/shared-nvme/experiments/sam2_unet'
 SELECTION = 'target_val/global_tile_mIoU/strict_max'
 EVAL_SPLITS = {'source_val': ('source', 'val'), 'target_val': ('target', 'val'), 'target_test': ('target', 'test')}
 MODES = ('source_only', 'uda')
+HIERA = 'hiera_large'
+DINO = 'dinov2_vitl14'
+DINO_NAME = DINO + '_unet'
+BACKBONES = (HIERA, DINO)
 COMPARISON_TASKS = ('A1', 'A3', 'A4', 'C1', 'C2', 'C3')
 FORMAL_ITERS = 15000
 CLASSES = {
@@ -130,7 +134,20 @@ def method_tag(mode, warm_source=False):
     return 'source_only_warm' if warm_source else mode
 
 
-def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=FORMAL_ITERS, warm_source=False):
+def check_run_path(path, info):
+    """Lexical guard also used by plans, before any run directory is touched."""
+    if info.get('backbone') == DINO:
+        base = PurePosixPath(info['work_dir']).name
+        require((path.name == base or path.name.startswith(base + '_'))
+                and not any('_sam2_unet_' in p or p.endswith('_sam2_unet') for p in path.parts),
+                f'Expected an isolated {base} directory: {path}')
+    else:
+        require(not any(DINO_NAME in p for p in path.parts), f'Hiera cannot use a DINOv2 run: {path}')
+
+
+def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=FORMAL_ITERS, warm_source=False,
+         backbone=HIERA):
+    require(backbone in BACKBONES, f'Unknown backbone: {backbone}')
     require(mode in MODES and type(seed) is int and seed >= 0, 'Invalid mode or seed')
     root = task['datasets_root'] if datasets_root is None else str(datasets_root)
     require(bool(root), 'Empty datasets root')
@@ -139,8 +156,12 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=F
     suffix = '_' + budget_tag(max_iters) + ('' if seed == 2026 else f'_seed_{seed}')
     parent = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset']
     tag = method_tag(mode, warm_source)
-    work = parent / (task['name'] + '_' + tag + suffix)
-    result.update(mode=mode, seed=seed, experiment_id=task['task_id'] + '_' + tag + suffix,
+    prefix = task['task_id']
+    if backbone == DINO:
+        result.update(backbone=DINO, name=task['name_dataset'] + '_' + DINO_NAME)
+        prefix += '_' + DINO_NAME
+    work = parent / (result['name'] + '_' + tag + suffix)
+    result.update(mode=mode, seed=seed, experiment_id=prefix + '_' + tag + suffix,
                   datasets_root=mount.as_posix(), work_dir=work.as_posix(),
                   classes=CLASSES[task['group']])
     for role, selected in task['data']['train'].items():

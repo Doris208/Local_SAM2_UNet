@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 from uda import checkpoint as ck, mecm, run_io
-from uda.config import SELECTION, load_config, require
+from uda.config import DINO, HIERA, SELECTION, load_config, require
 from uda.teacher import decay
 from uda.train_config import INCOMPATIBLE, UDA_VERSION, check_common, check_recipe
 from uda.protocol import (SCORES, SOURCE_FIELDS, best_path, check_best, check_selection, check_source, decode,
@@ -46,6 +46,10 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     log, events = run_io.logs(state)
     data = run_io.configuration(root, state, 'effective_config', 'resume_identity', reader=read)
     cfg, identity = data['effective_config'], data['resume_identity']
+    if cfg.get('backbone') == DINO:
+        from uda.models import identify
+        identify(cfg['model'], cfg['source'], DINO)
+        require(Path(cfg['work_dir']).resolve() == root, f'{root}: wrong DINOv2 run directory')
     require(cfg['mode'] in ck.FORMATS, f'{root}: unsupported method')
     warm = 'warmup_iters' in cfg['lr_scheduler']
     if warm:
@@ -325,6 +329,9 @@ def summarize_log(rows, cfg, state, env, resume):
                   best_iter=(best or {}).get('iter'), target_val_best_mIoU=(best or {}).get('score'),
                   best_run_id=(best or {}).get('run_id'),
                   best_class_iou=[c['iou'] for c in selected['metrics']['per_class']] if best else None)
+    if cfg.get('backbone') == DINO:
+        report.update(backbone=DINO, active_trainable_parameters=env['active_trainable_parameters'],
+                      attention=env['attention'])
     for k in ('total_parameters', 'trainable_parameters', 'gpu_name'):
         report[k] = env.get(k)
     report['wall_span_s'] = (datetime.fromisoformat(rows[-1]['timestamp']) -
@@ -427,10 +434,11 @@ def inspect(root, expected, *, formal=False, export_csv=None):
     return record
 
 
-def verify_resume(direct, resumed):
+def verify_resume(direct, resumed, backbone=HIERA):
     """Compare observed events and tensor digests. No model, data or optimizer is run here."""
     def collect(root, segments):
         rows, state, cfg, identity, chain = history(root)
+        require(cfg.get('backbone', HIERA) == backbone, f'{root}: expected {backbone} smoke run')
         require(cfg['mode'] == 'uda' and cfg['run_purpose'] == 'smoke'
                 and cfg['runner']['max_iters'] == 4 and cfg['evaluation']['interval'] == 2
                 and cfg['checkpoint']['interval'] == 2 and cfg['logging']['interval'] == 10

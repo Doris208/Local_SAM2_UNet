@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from uda import checkpoint as ck
 from uda.comparison import SPECTRAL
-from uda.config import CLASSES, MODES, load_config, plan, require
+from uda.config import CLASSES, HIERA, MODES, load_config, plan, require
 from uda.evaluation import verify_result
 from uda.protocol import (SCORES, check_matrix, child, fresh_dir, key, load_lock, mean, read, result_dir, table, write_text)
 from utils.logging_utils import atomic_file, timestamp, write_json
@@ -104,7 +104,7 @@ def collect(root, lock):
     for name in m['evaluations']:
         tid, mode, seed = name.split('/')
         task = load_config(m['training'][name]['config'])
-        info = plan(task, mode, int(seed[5:]), warm_source=True)
+        info = plan(task, mode, int(seed[5:]), warm_source=True, backbone=m.get('backbone', HIERA))
         path = result_dir(root, info, matrix=m)
         if m.get('result_layout') == 'run_preds':
             require(path == child(lock['runs'][name]['run_dir'], 'preds'), f'{name}: invalid result path')

@@ -6,15 +6,16 @@ import json
 import math
 from pathlib import PurePosixPath, PureWindowsPath
 
-from uda.config import CHANNELS, FORMAL_ITERS, PROJECT, SELECTION, _fields, _read, load_config, plan, require
+from uda.config import (BACKBONES, CHANNELS, DINO, FORMAL_ITERS, HIERA, PROJECT, SELECTION,
+                        _fields, _read, check_run_path, load_config, plan, require)
+from uda.models import definition
 from uda.schedule import lr_at, schedule_for
 
 
 RECIPE = PROJECT / 'configs/_base_/schedules/adamw_cosine_iter.py'
 UDA_RECIPE = PROJECT / 'configs/_base_/uda/uda.py'
 UDA_VERSION = 'uda-classmix-targetbn-warm-v1'
-INCOMPATIBLE = f'Incompatible UDA artifact. Start {UDA_VERSION} from Hiera pretraining.'
-MODEL = PROJECT / 'configs/models/sam2_unet_hiera_large.json'
+INCOMPATIBLE = f'Incompatible UDA artifact. Start {UDA_VERSION} from the selected backbone pretraining.'
 SECTIONS = {
     'runner': 'max_iters max_consecutive_skips',
     'data': 'train_batch_size val_batch_size num_workers pin_memory drop_last',
@@ -51,7 +52,11 @@ def parser():
     cli.add_argument('--plan', action='store_true')
     cli.add_argument('--trace-batches', action='store_true')
     cli.add_argument('--precision', choices=('bf16', 'fp16', 'fp32'))
-    for key in ('datasets-root', 'work-dir', 'hiera-checkpoint', 'resume-from'):
+    cli.add_argument('--backbone', choices=BACKBONES, default=HIERA, action=_MethodOption)
+    init = cli.add_mutually_exclusive_group()
+    for key in ('hiera-checkpoint', 'dinov2-checkpoint', 'resume-from'):
+        init.add_argument('--' + key)
+    for key in ('datasets-root', 'work-dir'):
         cli.add_argument('--' + key)
     for key in ('seed', 'stop_after_iters', *OVERRIDES):
         cli.add_argument('--' + key.replace('_', '-'), type=int)
@@ -182,22 +187,28 @@ def resolve(args):
     budget = cfg['runner']['max_iters']
     require(args.stop_after_iters is None or 0 < args.stop_after_iters < budget,
             '--stop-after-iters requires 0 < K < max_iters')
-    info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget, warm_source=args.warm_source)
-    model = json.loads(MODEL.read_text(encoding='utf-8'))
-    source = info['source']
-    model['num_classes_source'] = f"{source['domain']}/{source['view']}:num_classes"
-    default_weights = model.pop('pretrained_checkpoint')
+    info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget,
+                warm_source=args.warm_source, backbone=args.backbone)
+    model, default_weights = definition(args.backbone, info['source'])
+    dino = args.backbone == DINO
+    require((args.hiera_checkpoint if dino else args.dinov2_checkpoint) is None,
+            f'Wrong initialization option for {args.backbone}')
+    require(not dino or args.mode == 'uda' or args.warm_source, 'DINOv2 Source Only requires --warm-source')
+    init_key = 'dinov2_checkpoint' if dino else 'hiera_checkpoint'
+    supplied = getattr(args, init_key)
     work = _path(info['work_dir'] if args.work_dir is None else args.work_dir)
+    check_run_path(work, info)
     mount = _path(info['datasets_root'])
     require(args.resume_from is None or args.work_dir is not None, 'Resume requires an explicit new --work-dir')
     resume = _path(args.resume_from) if args.resume_from is not None else None
     if resume:
+        check_run_path(resume.parent, info)
         require(resume.name == 'latest.pth' and resume.parent != work and resume.parent not in work.parents,
                 'Resume requires latest.pth and a work directory outside the parent run')
-    weights = _path(default_weights if args.hiera_checkpoint is None else args.hiera_checkpoint)
+    weights = _path(default_weights if supplied is None else supplied)
+    if dino or args.mode == 'uda':
+        require(weights.as_posix() == default_weights, f'{args.backbone} requires {default_weights} or its own latest')
     if args.mode == 'uda':
-        require(weights.as_posix() == default_weights and not (resume and args.hiera_checkpoint),
-                'UDA requires the configured Hiera pretraining or its own latest')
         formal_root = _path(info['work_dir']).parent.parent
         require(cfg['run_purpose'] != 'smoke' or not (
                 work == formal_root or formal_root in work.parents),
@@ -206,7 +217,7 @@ def resolve(args):
         require(mount != path and mount not in path.parents, 'Training artifacts cannot be inside the data mount')
     cfg.update(info)
     cfg.update(work_dir=work.as_posix(), resume_from=resume.as_posix() if resume else None,
-               hiera_checkpoint=None if resume else weights.as_posix(), model=model,
+               **{init_key: None if resume else weights.as_posix()}, model=model,
                stop_after_iters=args.stop_after_iters, trace_batches=args.trace_batches,
                schedule=RECIPE.relative_to(PROJECT).as_posix())
     cfg['lr_scheduler']['T_max'] = budget
@@ -217,6 +228,5 @@ def resolve(args):
         cfg.update(ablation='baseline', recipe_sha256=recipe_digest(cfg),
                    initial_update_lr=lr_at(0, cfg['optimizer']['lr'], cfg['lr_scheduler']))
         if resume:
-            require(resume.parent.parent == work.parent and not args.hiera_checkpoint,
-                    'Resume into a new sibling directory without --hiera-checkpoint')
+            require(resume.parent.parent == work.parent, 'Resume into a new sibling directory without initialization')
     return task, cfg

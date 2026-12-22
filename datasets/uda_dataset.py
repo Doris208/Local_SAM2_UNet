@@ -12,7 +12,7 @@ from torch.utils.data import Dataset
 from datasets.rs_dataset import read_raster
 from datasets.rs_views import VIEWS, check_band_source, train_images
 from datasets.transforms import SegmentationTransform, validate_size
-from uda.config import require
+from uda.config import DINO, require
 from utils.inference import check_hiera_size
 
 
@@ -115,7 +115,8 @@ class TargetTrainDataset(Dataset):
                 validate_record(row, self.spec)
                 require(sample not in records, 'Duplicate sample ID')
                 shape = (row['height'], row['width'])
-                check_hiera_size(self.crop or shape)
+                if plan.get('backbone') != DINO:
+                    check_hiera_size(self.crop or shape)
                 if not self.crop:
                     require(native is None or native == shape, f'Mixed native sizes: {native}, {shape}')
                     native = shape
