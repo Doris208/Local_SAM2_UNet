@@ -47,6 +47,8 @@ def parser():
     cli.add_argument('config')
     cli.add_argument('--mode', choices=('source_only', 'uda'), default='source_only', action=_MethodOption)
     cli.add_argument('--run-purpose', choices=('train', 'smoke'), action=_MethodOption)
+    cli.add_argument('--deterministic-smoke', action='store_true',
+                     help='Use deterministic algorithms for the DINOv2 4-step UDA resume comparison')
     cli.add_argument('--target-batch-size', type=int, action=_MethodOption)
     cli.add_argument('--warm-source', action='store_true', help='Explicitly match the UDA LR schedule for Source Only')
     cli.add_argument('--plan', action='store_true')
@@ -182,6 +184,11 @@ def resolve(args):
     for arg, (section, field) in OVERRIDES.items():
         if getattr(args, arg) is not None:
             cfg[section][field] = getattr(args, arg)
+    if args.deterministic_smoke:
+        require(args.backbone == DINO and args.mode == 'uda' and args.run_purpose == 'smoke'
+                and cfg['runner']['max_iters'] == 4,
+                '--deterministic-smoke requires a DINOv2 4-step UDA smoke run')
+        cfg['deterministic'] = True
     _validate(cfg)
     _method(args, cfg)
     budget = cfg['runner']['max_iters']

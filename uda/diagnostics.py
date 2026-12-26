@@ -1,8 +1,10 @@
 """Audit committed intervals and successful windows. Formal admission also loads the student."""
 
 from datetime import datetime
+from itertools import zip_longest
 import math
 from pathlib import Path
+import re
 
 from uda import checkpoint as ck, mecm, run_io
 from uda.config import DINO, HIERA, SELECTION, load_config, require
@@ -434,6 +436,67 @@ def inspect(root, expected, *, formal=False, export_csv=None):
     return record
 
 
+_SMOKE_FLOAT = re.compile(
+    r'(?:mix_attempt|mix_totals|pending_mix)\.(?:'
+    r'confidence_sum|confidence_mean|source_sum|mix_sum|total_sum|mix_source_loss_sum|target_loss_sum|'
+    r'head_sums\[\d+\]|loss_src|loss_src_main|loss_src_aux[12]|loss_mix|loss_mix_source|loss_mix_target|loss_total)'
+    r'|pending_target_batches\[\d+\]\.confidence|losses\.loss(?:_main|_aux[12])?'
+)
+_MISSING = object()
+
+
+def _smoke_diff(left, right, path=''):
+    """Yield (within tolerance, detail) for each unequal leaf of two JSON records."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in dict.fromkeys((*left, *right)):
+            name = f'{path}.{key}' if path else key
+            yield from _smoke_diff(left.get(key, _MISSING), right.get(key, _MISSING), name)
+        return
+    if isinstance(left, list) and isinstance(right, list):
+        for i, (a, b) in enumerate(zip_longest(left, right, fillvalue=_MISSING)):
+            yield from _smoke_diff(a, b, f'{path}[{i}]')
+        return
+    # Python treats True == 1 == 1.0. Evidence types are part of the contract.
+    if type(left) is type(right) and left == right:
+        return
+    close = (type(left) is type(right) is float and _SMOKE_FLOAT.fullmatch(path) is not None
+             and math.isclose(left, right, rel_tol=1e-5, abs_tol=1e-7))
+    errors = 'abs_diff=N/A rel_diff=N/A'
+    if type(left) in (int, float) and type(right) in (int, float):
+        delta, scale = abs(left-right), max(abs(left), abs(right))
+        errors = f'abs_diff={delta:.9g} rel_diff={delta/scale if scale else 0:.9g}'
+    a = '<missing>' if left is _MISSING else repr(left)
+    b = '<missing>' if right is _MISSING else repr(right)
+    yield close, f'{path} Direct={a} Resumed={b} {errors}'
+
+
+def _compare_dino_smoke(direct, resumed):
+    """Compare only across runs, after each run's exact internal checks."""
+    boundary = resumed['checkpoint'][0]['attempted_batches']
+    failures, tolerated = [], []
+    for kind, rows in direct.items():
+        for i, (left, right) in enumerate(zip_longest(rows, resumed[kind]), 1):
+            row = right if right is not None else left
+            batch = row['attempted_batches']
+            # The first post-resume attempt can still have iter=2 if it was skipped.
+            phase = 'pre-resume' if batch <= boundary else 'post-resume'
+            tag = f"{kind} #{i} batch={batch} iter={row['iter']} {phase}"
+            if left is None or right is None:
+                failures.append(f"{tag} missing {'Direct' if left is None else 'Resumed'} event")
+                continue
+            for close, detail in _smoke_diff(left, right):
+                (tolerated if close else failures).append(f'{tag} {detail}')
+            if kind == 'checkpoint':
+                keys = ('student_sha256', 'teacher_sha256', 'optimizer_sha256', 'stream_sha256')
+                print(tag, *(f"{k}={'same' if left[k] == right[k] else 'DIFF'}" for k in keys))
+    print(f'DINOv2 resume comparison: {len(failures)} mismatches, {len(tolerated)} within tolerance '
+          '(rtol=1e-5, atol=1e-7, whitelisted floating statistics only).')
+    for line in tolerated:
+        print('Within tolerance:', line)
+    if failures:
+        raise ValueError('DINOv2 resume comparison failed:\n' + '\n'.join(failures))
+
+
 def verify_resume(direct, resumed, backbone=HIERA):
     """Compare observed events and tensor digests. No model, data or optimizer is run here."""
     def collect(root, segments):
@@ -445,7 +508,14 @@ def verify_resume(direct, resumed, backbone=HIERA):
                 and state['status'] == 'completed' and state['progress']['iter'] == 4
                 and len(chain) == segments and (segments == 1 or chain[-1]['parent']['iter'] == 2),
                 f'{root}: expected direct or 2+2 smoke')
-        selection(rows, state['best'], identity['selection_identity'])
+        chosen = selection(rows, state['best'], identity['selection_identity'])
+        if backbone == DINO:
+            print(f"{root} seed={cfg['seed']} precision={cfg['precision']} "
+                  f"deterministic={cfg['deterministic']} cudnn_benchmark={cfg['cudnn_benchmark']}")
+            require(chosen['best_sha256'] == state['best_sha256']
+                    and rows[-1]['event'] == 'completed' and rows[-2]['event'] == 'checkpoint'
+                    and rows[-2]['best'] == state['best'] and rows[-2]['best_sha256'] == state['best_sha256'],
+                    f'{root}: incomplete final checkpoint or inconsistent best student')
         stats = aggregate(rows, cfg, identity)
         require(stats['updates'] == 4 and all(r['independent'] and r['resting_eval'] and r['no_grad']
                 and r['pseudo_bn'] == 'target_batch_no_tracking' and r['bn_names'] and not r['teacher_in_optimizer']
@@ -467,8 +537,24 @@ def verify_resume(direct, resumed, backbone=HIERA):
                            'next_lr', 'teacher_decay', 'mix_totals', 'pending_mix', 'pending_target_batches', 'stream_sha256'),
             'target_val': ('iter', 'selection_sha256', ck.METRIC, 'metrics', 'improved'),
         }
+        if backbone == DINO:
+            fields['batch'] += ('tile_ids', 'windows', 'srcs_hit', 'srcs_single', 'srcs_attempts', 'excluded',
+                                'batch_size', 'target_batch_size', 'valid_pixels', 'losses')
+            fields['checkpoint'] += ('attempted_batches', 'teacher_updates', 'mix_updates', 'selection_sha256')
+            fields['target_val'] += ('attempted_batches', 'val_tiles', 'val_samples', 'val_tile_valid_pixels',
+                                     'val_patch_valid_pixels', 'best')
         evidence = {name: [{k: row.get(k) for k in keys} for row in rows if row['event'] == name]
                     for name, keys in fields.items()}
+        if backbone == DINO:
+            for batch in evidence['batch']:
+                require(all(batch[k] is not None for k in ('stems', 'tile_ids', 'windows', 'crops', 'srcs_class',
+                            'positions', 'target_meta', 'valid_pixels', 'scheduler_step'))
+                        and batch['target_meta'].get('sample_id'),
+                        f"{root}: missing sample or stream evidence at batch {batch['attempted_batches']}")
+            # selection() validates the owner and committed file digest within each run.
+            # Independent runs have different UUIDs even when the selected tensors match.
+            for val in evidence['target_val']:
+                val['best'] = {k: v for k, v in val['best'].items() if k != 'run_id'}
         require(len(evidence['batch']) == state['progress']['attempted_batches']
                 and sum(r['mix_committed'] for r in evidence['batch']) == 4
                 and all(r['mix_committed'] == (r['status'] == 'updated') for r in evidence['batch'])
@@ -501,6 +587,13 @@ def verify_resume(direct, resumed, backbone=HIERA):
 
     first, a = collect(direct, 1)
     second, b = collect(resumed, 2)
+    if backbone == DINO:
+        differences = [detail for _, detail in _smoke_diff(first, second, 'resume_identity')]
+        if differences:
+            raise ValueError('Smoke run identities differ:\n' + '\n'.join(differences))
+        _compare_dino_smoke(a, b)
+        print('DINOv2 resume verified. State digests, data order, ClassMix masks and Target Val agree.')
+        return
     require(first == second, 'Smoke run identities differ')
     for kind, rows in a.items():
         require(len(rows) == len(b[kind]), f'{kind} length mismatch')

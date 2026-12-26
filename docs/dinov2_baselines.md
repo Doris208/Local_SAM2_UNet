@@ -68,6 +68,23 @@ bash scripts/smoke_baselines_dinov2.sh
 - 时间戳 `.log.json` 的 model_check、teacher_check、tail_check、batch、target_val、checkpoint 核对冻结与梯度、师生独立、EMA、目标 BN 恢复、有效区、每步秒数、训练与验证峰值显存。短跑含审计开销。q_B 为零照实记录，正式锁定要求截至最佳步已有正权重目标贡献。严格恢复核验若失败，检查首个不同的事件、GPU 算子和随机状态。
 - 重点看 ISPRS 1024 验证峰值。若显存不足，按报错区分前向、反传和验证，检查 SDPA 内核，必要时评估仅对学生 Transformer block 启用非重入激活检查点。本版未自动开启，也不会改变批量、分辨率或整图评价。
 
+若旧版短跑停在 `verify-resume`，先复用原始 A3 UDA 的 `_4steps`、`_4steps_pause`、`_4steps_resume` 三个目录。通过后才回放 Target Val，回放结果写入独立的 `results/dinov2_vitl14_unet/uda_targetbn_warm/15k/replays` 目录。原短跑目录只读，不启动训练或 Test。
+
+```bash
+bash scripts/smoke_baselines_dinov2.sh --verify-only
+```
+
+若旧记录缺失或需要排查非确定性，以下命令只重做 A3 UDA 的 4 步直跑与 2+2 步分段训练，再核验并回放 Target Val。新目录以 `_4steps_deterministic`、`_4steps_deterministic_pause`、`_4steps_deterministic_resume` 结尾。若新目录已有完整结果，使用 `--verify-only --deterministic` 复查。
+
+```bash
+bash scripts/smoke_baselines_dinov2.sh --resume-check-only --plan
+bash scripts/smoke_baselines_dinov2.sh --resume-check-only
+```
+
+只有脚本内的 A3 UDA 恢复对照启用 `--deterministic-smoke` 和 `CUBLAS_WORKSPACE_CONFIG=:4096:8`。独立回放继承检查点中的确定性设置，正式训练保留原配方。
+
+DINOv2 跨运行比较仅对列入白名单的浮点损失、置信度和分支损失统计使用 `rtol=1e-5`、`atol=1e-7`。数据顺序、掩膜、类别统计、q_B、调度、状态摘要和 Target Val 选权证据仍须严格一致。日志按暂停时已消费的批次数区分 `pre-resume` 和 `post-resume`。若第 2 步摘要已不同，先排查两次独立启动的输入和计算环境。若第 2 步相同而第 4 步不同，优先检查恢复后首批、数据流位置、教师更新和优化器状态。
+
 正式训练在以下两种方式中选一种。单项可用相同起止编号，如 `--from 02 --to 02`。若部分任务已经启动，请只指定剩余范围。
 
 ```bash

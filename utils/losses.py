@@ -21,6 +21,11 @@ class DeepSupervisionCE:
         if len(outputs) != len(HEADS) or any(out.shape != shape or not out.is_floating_point() for out in outputs):
             raise ValueError(f'Expected {len(HEADS)} floating-point logits of shape {shape}')
         # Sum in FP32 even when inference returned half-precision logits.
+        if target.is_cuda and torch.are_deterministic_algorithms_enabled():
+            # CUDA NLLLoss2d with reduction='sum' uses unordered atomic adds.
+            # Keep the same valid-pixel denominator and reduce the FP32 map separately.
+            return torch.stack([F.cross_entropy(out.float(), target, ignore_index=self.ignore_index,
+                                                reduction='none').sum() for out in outputs])
         return torch.stack([F.cross_entropy(out.float(), target, ignore_index=self.ignore_index, reduction='sum')
                             for out in outputs])
 
