@@ -164,13 +164,31 @@ def predict(teacher, image, valid, cfg, pairs, trace):
                     lambda layer, inputs, key=name: observe(layer, inputs, key)))
             require(all(m.training == (m in flags) for m in teacher.modules()), 'Unexpected teacher mode')
             with autocast(cfg['precision']):
-                outputs = teacher(weak, role='teacher')
+                if 'modules' in cfg:
+                    probe = {} if audit and all(cfg['modules'].values()) else None
+                    prediction = teacher(weak, role='teacher', valid=valid[keep], details=True,
+                                         evidence=cfg['modules']['M2'], monitor=cfg['modules']['M1'], probe=probe)
+                    outputs = prediction.heads
+                else:
+                    outputs = teacher(weak, role='teacher')
             require(len(hits) == len(pairs) and set(hits) == pairs.keys(), 'Incomplete target BN forward')
             check_heads(outputs, weak, 'teacher')
-            labels, confidence = pseudo(outputs[0], valid[keep])
+            if 'modules' in cfg:
+                probabilities = outputs[0].float().softmax(1)
+                confidence, y = probabilities.max(1)
+                labels = y.masked_fill(~valid[keep], 255)
+            else:
+                labels, confidence = pseudo(outputs[0], valid[keep])
             full_labels = labels.new_full(valid.shape, 255)
             full_conf = confidence.new_zeros(valid.shape)
             full_labels[keep], full_conf[keep] = labels, confidence
+            if 'modules' in cfg:
+                from uda.reliability import observe as observe_reliability
+                extra, maps = observe_reliability(prediction, probabilities, y, valid, keep, cfg, trace, probe)
+                if audit:
+                    require(torch.equal(full_labels[valid], outputs[0].float().softmax(1).argmax(1)[valid[keep]]),
+                            'Teacher hard labels changed')
+                return full_labels, full_conf, extra, maps
             return full_labels, full_conf
     finally:
         for handle in handles:

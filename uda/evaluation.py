@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from uda import checkpoint as ck, run_io
 from uda.config import BACKBONES, DINO, EVAL_SPLITS, HIERA, MODES, PROJECT, SELECTION, eval_paths, load_config, plan, require
-from uda.models import build_student, identify
+from uda.variants import build_student, identify
 from uda.protocol import (results_root, batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
 from uda.train_config import UDA_VERSION, INCOMPATIBLE, _MethodOption, _path
@@ -156,12 +156,20 @@ def evidence(args, task, info):
     run = Path(args.run_dir).resolve() if args.run_dir else None
     path = Path(args.checkpoint) if args.checkpoint else None
     if args.split == 'target_test':
-        protocol = load_lock(args.manifest)
-        entry = key(info['task_id'], args.mode, args.seed)
+        if Path(args.manifest).name == 'ablation.lock.json':
+            from uda.ablation_protocol import load
+            protocol = load(args.manifest)
+        else:
+            protocol = load_lock(args.manifest)
+        entry = key(info['task_id'], args.mode, args.seed, info.get('ablation', 'baseline'))
         origin = protocol['matrix']['evaluations'].get(entry)
         require(origin is not None, f'{entry} is not registered')
         record = protocol['runs'][origin]
         registered = protocol['matrix']['training'][entry]['settings']
+        if protocol['matrix'].get('result_layout') == 'ablation':
+            from uda.ablation_protocol import check_files
+            require(args.config == registered['config'] or task['config'] == registered['config'], 'Wrong lock entry')
+            check_files(entry, record)
         require(all(info[role][k] == registered[role][k] for role in ('source', 'target')
                     for k in ('domain', 'view', 'channel_order', 'dataset')), 'Direction changed after lock')
         require(not run or run == Path(record['run_dir']), 'Run differs from lock')
@@ -312,6 +320,9 @@ def _evaluate(args, task, info, output, evidence_tuple, event):
                   metrics=m, tiles=writer.tiles, tile_count=tiles, patch_count=len(ds), patch_ce=losses,
                   patch_valid_pixels=pixels, resources=timing, audit=audit, exported_patches=writer.patches,
                   color_patches_only=writer.color_patches_only, formal=bool(record and not args.show_dir))
+    if 'modules' in info:
+        result.update(ablation=info['ablation'], structure_source=info['structure_source'],
+                      recipe_sha256=best['adaptation_identity']['recipe_sha256'])
     if args.mode == 'uda':
         result['uda_version'] = best['adaptation_identity']['recipe']['version']
     write_json(output / 'metrics.json', result)
@@ -341,10 +352,13 @@ def verify_result(root, lock, name):
         require(r.get('uda_version') == lock['matrix']['protocol'] == UDA_VERSION, INCOMPATIBLE)
     task = load_config(lock['matrix']['training'][name]['config'])
     info = plan(task, r['mode'], r['seed'], warm_source=True, backbone=lock['matrix'].get('backbone', HIERA))
+    if 'modules' in info:
+        require(r.get('ablation') == info['ablation'] and r.get('structure_source') == info['structure_source']
+                and r.get('recipe_sha256') == run['adaptation_identity']['recipe_sha256'], 'Wrong ablation result')
     require(r['formal'] and r['split'] == 'target_test' and r['protocol_id'] == lock['protocol_id']
             and r['experiment_id'] == info['experiment_id'] == run['diagnostic']['experiment_id']
             and r['max_iters'] == lock['matrix']['max_iters']
-            and key(r['eval_task_id'], r['mode'], r['seed']) == name and r['train_task_id'] == run['train_task_id']
+            and key(r['eval_task_id'], r['mode'], r['seed'], info.get('ablation', 'baseline')) == name and r['train_task_id'] == run['train_task_id']
             and r['selection_sha256'] == run['selection_identity']['sha256'] and r['data_identity']['split'] == 'test'
             and {t['tile_id'] for t in r['tiles']} == set(run['selection_identity']['splits']['test'])
             and r['sha256'] == run['sha256'] and r['best'] == run['best'] and r['direction'] == info['name_dataset']
@@ -398,9 +412,12 @@ def run(args, *, restart=False):
                               requires_manifest=args.split == 'target_test',
                               output=args.show_dir or result_dir(root, info, args.split).as_posix()), allow_nan=False))
         return
+    if 'modules' in info and args.split == 'target_val':
+        import os
+        os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
     evidence_tuple = evidence(args, task, info)
     path, sha, best, lock, record, replay = evidence_tuple
-    name = key(info['task_id'], args.mode, args.seed)
+    name = key(info['task_id'], args.mode, args.seed, info.get('ablation', 'baseline'))
     base = Path(args.manifest).resolve().parent if lock else results_root(info.get('backbone', HIERA))/'replays'
     dest = result_dir(base, info, args.split, lock['matrix'] if lock else None, uuid4().hex[:12] if not lock else None)
     preds_run = None

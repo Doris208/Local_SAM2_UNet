@@ -61,7 +61,7 @@ def history(root, seen=(), *, until=None, snapshot_notes=None):
     if cfg['mode'] == 'uda':
         require(warm and identity['adaptation']['recipe_sha256'] == cfg['recipe_sha256']
                 and identity['adaptation']['ablation'] == cfg['ablation'], INCOMPATIBLE)
-        check_recipe(cfg.get('uda'), cfg['data']['train_batch_size'])
+        check_recipe(cfg.get('uda'), cfg['data']['train_batch_size'], cfg['ablation'])
         require('layout' in state and state.get('uda_version') == UDA_VERSION
                 and identity['adaptation']['recipe'] == cfg['uda']
                 and state['run_purpose'] == identity['run_purpose'] == cfg['run_purpose']
@@ -172,7 +172,7 @@ def selection(rows, ref, identity):
 
 def aggregate(rows, cfg, identity):
     """Reconcile committed windows with every partial checkpoint, across resumes."""
-    total = mecm.empty_stats()
+    total = mecm.empty_stats(cfg['ablation'])
     latest = None
     previous = pixels = 0
     for row in rows:
@@ -186,9 +186,9 @@ def aggregate(rows, cfg, identity):
         if row['event'] == 'mix_train':
             w = row['window']
             raw = {k: w[k] for k in total}
-            mecm.validate_stats(raw, step-total['updates'])
+            mecm.validate_stats(raw, step-total['updates'], cfg['ablation'])
             mecm.check_observations(row['target_batches'], raw)
-            require(w == mecm.summarize(raw) and all(row[k] == w[k] for k in
+            require(w == mecm.summarize(raw, cfg['ablation']) and all(row[k] == w[k] for k in
                     ('loss_src', 'loss_mix', 'loss_mix_source', 'loss_mix_target', 'loss_total')),
                     'Corrupt Mix window')
             mecm.accumulate(total, raw)
@@ -197,12 +197,12 @@ def aggregate(rows, cfg, identity):
             partial = row['pending_mix']
             pending = 0 if step == cfg['runner']['max_iters'] else step % cfg['logging']['interval']
             require(step - total['updates'] == pending, 'Incomplete or duplicated Mix window')
-            mecm.validate_stats(partial, step-total['updates'])
+            mecm.validate_stats(partial, step-total['updates'], cfg['ablation'])
             mecm.check_observations(row['pending_target_batches'], partial)
             check = {**total}
             mecm.accumulate(check, partial)
             saved = row['mix_totals']
-            mecm.validate_stats(saved, step)
+            mecm.validate_stats(saved, step, cfg['ablation'])
             if latest is not None:
                 require(all(saved[k] >= latest[k] for k in ('positive_target_updates', 'effective_target_pixels')),
                         'Target contribution decreased across checkpoints')
@@ -218,7 +218,7 @@ def aggregate(rows, cfg, identity):
                                  identity['source']['train_samples'], resume=False,
                                  target_size=identity['adaptation']['target_size'])
     # A pause can precede the first log. Never add a pending window to its later full window.
-    return mecm.summarize(latest if latest and latest['updates'] >= total['updates'] else total)
+    return mecm.summarize(latest if latest and latest['updates'] >= total['updates'] else total, cfg['ablation'])
 
 
 def best_checkpoint(rows, chosen):
@@ -227,7 +227,7 @@ def best_checkpoint(rows, chosen):
     require(len(commits) == 1 and all(commits[0].get(k) == chosen[k] for k in
                                       ('run_id', 'best', 'best_sha256', 'mix_updates', 'teacher_updates', 'mixed_target_pixels')),
             f"Missing or inconsistent best checkpoint at {chosen['run_id']}/{chosen['iter']}")
-    mecm.validate_stats(commits[0]['mix_totals'], chosen['iter'])
+    mecm.validate_stats(commits[0]['mix_totals'], chosen['iter'], chosen['ablation'])
     require(commits[0]['mix_totals']['mix_tgt_pixels'] == chosen['mixed_target_pixels'],
             'Selected Mix pixels differ from committed totals')
     return commits[0]
@@ -331,6 +331,8 @@ def summarize_log(rows, cfg, state, env, resume):
                   best_iter=(best or {}).get('iter'), target_val_best_mIoU=(best or {}).get('score'),
                   best_run_id=(best or {}).get('run_id'),
                   best_class_iou=[c['iou'] for c in selected['metrics']['per_class']] if best else None)
+    if 'modules' in cfg:
+        report.update(structure_source=cfg['structure_source'], additional_parameters=env['additional_parameters'])
     if cfg.get('backbone') == DINO:
         report.update(backbone=DINO, active_trainable_parameters=env['active_trainable_parameters'],
                       attention=env['attention'])
@@ -543,6 +545,14 @@ def verify_resume(direct, resumed, backbone=HIERA):
             fields['checkpoint'] += ('attempted_batches', 'teacher_updates', 'mix_updates', 'selection_sha256')
             fields['target_val'] += ('attempted_batches', 'val_tiles', 'val_samples', 'val_tile_valid_pixels',
                                      'val_patch_valid_pixels', 'best')
+        if 'modules' in cfg:
+            fields['checkpoint'] += ('scheduler_state', 'amp_state', 'rng_sha256', 'host_rng_sha256')
+            fields['batch'] += ('windows', 'tile_ids', 'student_bn_increments', 'weights_sha256', 'shared_affinity', 'support_delta_max',
+                                'weight_delta_max', 'fallback_fraction', 'srcs_attempts', 'excluded', 'losses',
+                                'dynamic_mix_gradient', 'evidence_mix_gradient')
+            if cfg['modules']['M2']:
+                require(all(ck.valid_digest(r.get('weights_sha256')) for r in rows
+                            if r['event'] == 'batch' and r['mix_committed']), 'Missing mixed weights')
         evidence = {name: [{k: row.get(k) for k in keys} for row in rows if row['event'] == name]
                     for name, keys in fields.items()}
         if backbone == DINO:
@@ -561,27 +571,27 @@ def verify_resume(direct, resumed, backbone=HIERA):
                 and all([r['iter'] for r in evidence[event]] == [2, 4] for event in ('target_val', 'checkpoint'))
                 and all(ck.valid_digest(row[k]) for row in evidence['checkpoint']
                         for k in ('teacher_sha256', 'student_sha256', 'optimizer_sha256')), 'Incomplete smoke trace')
-        totals = mecm.empty_stats()
+        totals = mecm.empty_stats(cfg['ablation'])
         commits = {r['iter']: r for r in evidence['checkpoint']}
         for r in evidence['batch']:
             if not r['mix_committed']:
                 continue
             raw = {k: r['mix_attempt'][k] for k in totals}
-            mecm.validate_stats(raw, 1)
+            mecm.validate_stats(raw, 1, cfg['ablation'])
             ck.check_rates(r, cfg)
             require(r['teacher_unchanged'] and r['pseudo_no_grad'] and r['bn_restored']
                     and r['target_bn_hits'] and r['student_bn_hits'] == r['target_bn_hits'] * 2
                     and all(sorted(r['target_bn_hits']) == e['bn_names'] for e in rows if e['event'] == 'teacher_check'),
                     'Missing target BN evidence')
             require(ck.valid_digest(r['classmix_sha256']) and r['batch_q'] == raw['batch_q_sum']
-                    and r['mix_attempt'] == mecm.summarize(raw) and r['strong_input_verified']
+                    and r['mix_attempt'] == mecm.summarize(raw, cfg['ablation']) and r['strong_input_verified']
                     and r['forwards'] == ['teacher', 'student', 'student'] and r['mix_backward']
                     and r['iter'] == totals['updates'] + 1 == r['scheduler_step'], 'Invalid ClassMix smoke step')
             mecm.accumulate(totals, raw)
             if r['iter'] in commits:
                 saved = commits[r['iter']]
                 require(saved['mix_totals'] == totals
-                        and saved['pending_mix'] == (totals if r['iter'] == 2 else mecm.empty_stats()),
+                        and saved['pending_mix'] == (totals if r['iter'] == 2 else mecm.empty_stats(cfg['ablation'])),
                         f"Smoke totals or unfinished window differ at step {r['iter']}")
         return identity, evidence
 
@@ -594,6 +604,11 @@ def verify_resume(direct, resumed, backbone=HIERA):
         _compare_dino_smoke(a, b)
         print('DINOv2 resume verified. State digests, data order, ClassMix masks and Target Val agree.')
         return
+    if first['ablation'] != 'baseline':
+        for name, left, right in (('identity', first, second), ('events', a, b)):
+            diff = next(_smoke_diff(left, right, name), None)
+            if diff:
+                raise ValueError('First resume difference: '+diff[1])
     require(first == second, 'Smoke run identities differ')
     for kind, rows in a.items():
         require(len(rows) == len(b[kind]), f'{kind} length mismatch')

@@ -17,7 +17,15 @@ DINO = 'dinov2_vitl14'
 DINO_NAME = DINO + '_unet'
 BACKBONES = (HIERA, DINO)
 COMPARISON_TASKS = ('A1', 'A3', 'A4', 'C1', 'C2', 'C3')
+VARIANTS = ('M1', 'M2', 'M1_M2')
 FORMAL_ITERS = 15000
+
+
+def switches(variant):
+    require(variant in VARIANTS, f'Unknown SAM2 ablation: {variant}')
+    return {name: name in variant.split('_') for name in ('M1', 'M2')}
+
+
 CLASSES = {
     'isprs': ['impervious_surface', 'building', 'low_vegetation', 'tree', 'car'],
     'ngmseg': ['goji', 'vegetation', 'building', 'water', 'road'],
@@ -86,7 +94,8 @@ def load_config(config):
     require(path.parent.resolve() == DIRECTIONS.resolve() and path.suffix == '.py'
             and path.resolve().parent == DIRECTIONS.resolve() and not path.is_symlink(),
             f'Expected a direction in {DIRECTIONS}: {path}')
-    entry = _read(path, '_base_ task_id name name_dataset data')
+    variant = next((v for v in VARIANTS if path.stem.endswith('_sam2_unet_'+v)), None)
+    entry = _read(path, '_base_ task_id name name_dataset data' + (' modules' if variant else ''))
     refs = entry.pop('_base_')
     require(isinstance(refs, list) and len(refs) == 1 and refs[0] in
             ('../_base_/datasets/uda_isprs.py', '../_base_/datasets/uda_goji.py'), f'{path}: invalid _base_')
@@ -111,9 +120,26 @@ def load_config(config):
         names.append(ALIASES[domain] + view.upper())
     require(train['source']['domain'] != train['target']['domain'], f'{path}: same domain')
     direction = '2'.join(names)
-    require(entry['name_dataset'] == direction and entry['name'] == path.stem == direction + '_sam2_unet',
+    require(entry['name_dataset'] == direction and entry['name'] == path.stem == direction + '_sam2_unet' + ('_'+variant if variant else ''),
             f'{path}: direction conflicts with filename or name fields')
+    if variant:
+        flags = entry['modules']
+        require(entry['task_id'] in COMPARISON_TASKS and flags == switches(variant)
+                and all(type(v) is bool for v in flags.values()), f'{path}: invalid modules or task')
+        original = DIRECTIONS / (direction + '_sam2_unet.py')
+        other = load_config(original)
+        require(all(entry[k] == other[k] for k in ('task_id', 'name_dataset', 'data'))
+                and refs == _read(original, '_base_ task_id name name_dataset data')['_base_'],
+                f'{path}: variant differs from its original direction')
+        entry['ablation'] = variant
     return dict(base, **entry, config='configs/sam2_unet/' + path.name)
+
+
+def list_variants():
+    tasks = [load_config(p) for p in DIRECTIONS.glob('*_sam2_unet_*.py')]
+    expected = [(tid, v) for tid in COMPARISON_TASKS for v in VARIANTS]
+    require(sorted((t['task_id'], t['ablation']) for t in tasks) == sorted(expected), 'Invalid ablation grid')
+    return sorted(tasks, key=lambda t: expected.index((t['task_id'], t['ablation'])))
 
 
 def list_configs():
@@ -136,6 +162,13 @@ def method_tag(mode, warm_source=False):
 
 def check_run_path(path, info):
     """Lexical guard also used by plans, before any run directory is touched."""
+    marked = [p for p in path.parts if re.search(r'_sam2_unet_M[12](?:_|$)', p)]
+    if info.get('ablation') in VARIANTS:
+        base = PurePosixPath(info['work_dir']).name
+        require(marked == [path.name] and re.fullmatch(re.escape(base)+r'(?:_[A-Za-z0-9.-]+)*', path.name),
+                f'Expected isolated {base} run: {path}')
+    else:
+        require(not marked, f'Baseline cannot use variant path: {path}')
     if info.get('backbone') == DINO:
         base = PurePosixPath(info['work_dir']).name
         require((path.name == base or path.name.startswith(base + '_'))
@@ -157,6 +190,14 @@ def plan(task, mode='source_only', seed=2026, datasets_root=None, *, max_iters=F
     parent = PurePosixPath(EXPERIMENTS) / 'work_dirs' / task['name_dataset']
     tag = method_tag(mode, warm_source)
     prefix = task['task_id']
+    if 'modules' in task or 'ablation' in task:
+        v = task['ablation']
+        require(mode == 'uda' and backbone == HIERA and task['modules'] == switches(v)
+                and task['task_id'] in COMPARISON_TASKS and task['name'] == task['name_dataset']+'_sam2_unet_'+v,
+                'Ablations require a registered Hiera UDA direction and matching switches')
+        result.update(ablation=v, modules=task['modules'], structure_source=(
+            'm1_shared' if v == 'M1_M2' else 'raw_hiera' if v == 'M2' else 'adapter_only'))
+        prefix += '_sam2_unet_'+v
     if backbone == DINO:
         result.update(backbone=DINO, name=task['name_dataset'] + '_' + DINO_NAME)
         prefix += '_' + DINO_NAME

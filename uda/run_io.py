@@ -93,7 +93,7 @@ def committed_vals(rows, *, mode=None, legacy=False):
                         and row['mixed_target_pixels'] == val['mixed_target_pixels'] == row['mix_totals']['mix_tgt_pixels']
                         and row['mix_totals']['updates'] == step > 0,
                         'Invalid Mix contribution at validation commit')
-                totals = mecm.summarize(row['mix_totals'])
+                totals = mecm.summarize(row['mix_totals'], row.get('ablation', 'baseline'))
                 val = dict(val, mix_cumulative={k: totals[k] for k in MIX_COLUMNS})
             if not legacy:
                 require(ck.valid_digest(row['best_sha256']) and val['eval_split'] == kind

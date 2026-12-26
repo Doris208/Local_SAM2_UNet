@@ -45,6 +45,10 @@ def set_train_mode(model, pretrained_eval):
     model.train()
     for module in pretrained_eval:
         module.training = False
+    if hasattr(model, 'options'):
+        require(not model.encoder.training and all(not b.block.training and b.prompt_learn.training
+                for b in model.encoder.blocks) and all(m.training for m in model.children() if m is not model.encoder),
+                'Unexpected variant mode')
     if hasattr(model, 'projections'):
         require(not model.encoder.training and all(not b.block.training and b.prompt_learn.training
                 for b in model.encoder.blocks) and all(m.training for m in model.children() if m is not model.encoder),
@@ -201,6 +205,10 @@ def parameter_groups(model):
         'side2': list(model.side2.parameters()),
         'up4_unused': list(model.up4.parameters()),
     }
+    for i, module in enumerate(getattr(model, 'dynamic', ()), 1):
+        groups[f'dynamic_{i}'] = list(module.parameters())
+    if hasattr(model, 'evidence_head'):
+        groups['evidence_head'] = list(model.evidence_head.parameters())
     adapter_parameters = {id(p) for p in groups['adapter_prompt_learn']}
     frozen = 'hiera_original'
     if hasattr(model, 'projections'):
@@ -267,6 +275,13 @@ def audit_pair(student, teacher, optimizer):
     require(trained == {id(p) for p in student.parameters() if p.requires_grad}
             and trained.isdisjoint(id(p) for p in teacher.parameters()), 'Unexpected AdamW membership')
     return dict(rfb_inputs=list(channels), rfb_outputs=[64]*4, teacher_in_optimizer=False)
+
+
+def save_support(root, maps):
+    root.mkdir(parents=True, exist_ok=False)
+    for name, tensor in maps.items():
+        pixels = (tensor.detach().clamp(0, 1)*255).round().byte().cpu().numpy()
+        Image.fromarray(pixels).save(root/(name+'.png'))
 
 
 def save_mix(root, panels, norm, colors):

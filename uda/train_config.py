@@ -8,7 +8,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 from uda.config import (BACKBONES, CHANNELS, DINO, FORMAL_ITERS, HIERA, PROJECT, SELECTION,
                         _fields, _read, check_run_path, load_config, plan, require)
-from uda.models import definition
+from uda.variants import definition, options, VERSION
 from uda.schedule import lr_at, schedule_for
 
 
@@ -100,7 +100,7 @@ def _path(value):
     return path
 
 
-def uda_recipe(size):
+def uda_recipe(size, variant='baseline'):
     method = _read(UDA_RECIPE, 'teacher_decay_cap pseudo_threshold target_batch_size buffer_policy srcs '
                    'teacher_pseudo_bn student_bn mix_coefficient '
                    'jitter_probability factors blur_probability kernel sigma')
@@ -125,21 +125,25 @@ def uda_recipe(size):
                   reliability='fraction(conf >= pseudo_threshold) over valid weak target pixels of eligible pairs before ClassMix',
                   mix_loss='sum(main_ce * (valid_source + q_B * valid_target)) / count(valid_mix)',
                   classmix='per_image_ceil_half', mix_input='strong_mix', weak='source_without_smartcrop')
+    if variant != 'baseline':
+        method.update(ablation=variant, variant_version=VERSION, options=options(variant))
+        if 'M2' in method['options']:
+            method.update(mix_loss=method['mix_loss'].replace('q_B *', 'q_B * r *'))
     return method
 
 
-def check_recipe(recipe, size):
-    require(recipe == uda_recipe(size), INCOMPATIBLE)
+def check_recipe(recipe, size, variant='baseline'):
+    require(recipe == uda_recipe(size, variant), INCOMPATIBLE)
 
 
-def _method(args, cfg):
+def _method(args, cfg, variant):
     if args.mode == 'source_only':
         require(args.run_purpose is None and args.target_batch_size is None, 'UDA options require --mode uda')
         return
     require(not args.warm_source, '--warm-source is exclusive to Source Only')
     size = cfg['data']['train_batch_size']
     require(args.target_batch_size in (None, size), 'Require Bs = Bt')
-    method = uda_recipe(size)
+    method = uda_recipe(size, variant)
     purpose = args.run_purpose or 'train'
     if purpose == 'smoke':
         args.trace_batches = True
@@ -168,8 +172,18 @@ def recipe_digest(cfg):
 
 
 def check_common(cfg):
+    variant = cfg['ablation']
+    if variant != 'baseline':
+        model = definition(HIERA, cfg['source'], variant, cfg['seed'])[0]
+        task = load_config(cfg['config'])
+        info = plan(task, 'uda', cfg['seed'], cfg['datasets_root'], max_iters=cfg['runner']['max_iters'])
+        require(cfg['mode'] == 'uda' and cfg.get('backbone', HIERA) == HIERA and cfg['model'] == model
+                and all(cfg[k] == v for k, v in info.items() if k != 'work_dir')
+                and info.get('ablation') == variant, INCOMPATIBLE)
+        check_recipe(cfg['uda'], cfg['data']['train_batch_size'], variant)
+        check_run_path(_path(cfg['work_dir']), info)
     require(cfg['lr_scheduler'] == schedule_for(cfg['runner']['max_iters'], True)
-            and cfg['optimizer']['lr'] == .0006 and cfg['ablation'] == 'baseline'
+            and cfg['optimizer']['lr'] == .0006 and cfg['model'].get('ablation', 'baseline') == variant
             and cfg['initial_update_lr'] == lr_at(0, cfg['optimizer']['lr'], cfg['lr_scheduler'])
             and cfg['recipe_sha256'] == recipe_digest(cfg), 'Incompatible baseline or LR schedule')
 
@@ -190,13 +204,14 @@ def resolve(args):
                 '--deterministic-smoke requires a DINOv2 4-step UDA smoke run')
         cfg['deterministic'] = True
     _validate(cfg)
-    _method(args, cfg)
+    variant = task.get('ablation', 'baseline')
+    _method(args, cfg, variant)
     budget = cfg['runner']['max_iters']
     require(args.stop_after_iters is None or 0 < args.stop_after_iters < budget,
             '--stop-after-iters requires 0 < K < max_iters')
     info = plan(task, args.mode, cfg['seed'], args.datasets_root, max_iters=budget,
                 warm_source=args.warm_source, backbone=args.backbone)
-    model, default_weights = definition(args.backbone, info['source'])
+    model, default_weights = definition(args.backbone, info['source'], variant, cfg['seed'])
     dino = args.backbone == DINO
     require((args.hiera_checkpoint if dino else args.dinov2_checkpoint) is None,
             f'Wrong initialization option for {args.backbone}')
@@ -205,6 +220,17 @@ def resolve(args):
     supplied = getattr(args, init_key)
     work = _path(info['work_dir'] if args.work_dir is None else args.work_dir)
     check_run_path(work, info)
+    if variant != 'baseline':
+        smoke = cfg['run_purpose'] == 'smoke'
+        expected = _path(info['work_dir']).parent
+        if smoke:
+            cfg['deterministic'] = True
+            expected = expected.parent.parent / 'smoke'
+        require((work.parent == expected or smoke and expected in work.parents)
+                and budget == (4 if smoke else FORMAL_ITERS)
+                and cfg['evaluation']['interval'] == cfg['checkpoint']['interval'] == (2 if smoke else 500)
+                and cfg['data']['train_batch_size'] == 4 and cfg['precision'] == 'bf16'
+                and cfg['logging']['interval'] == 10, 'Wrong ablation directory or training protocol')
     mount = _path(info['datasets_root'])
     require(args.resume_from is None or args.work_dir is not None, 'Resume requires an explicit new --work-dir')
     resume = _path(args.resume_from) if args.resume_from is not None else None
@@ -232,7 +258,7 @@ def resolve(args):
         require(cfg['lr_scheduler'] == schedule_for(budget, False) and cfg['optimizer']['lr'] == .0006,
                 'Unexpected baseline cosine or AdamW learning rate')
         cfg['lr_scheduler'] = schedule_for(budget, True)
-        cfg.update(ablation='baseline', recipe_sha256=recipe_digest(cfg),
+        cfg.update(ablation=variant, recipe_sha256=recipe_digest(cfg),
                    initial_update_lr=lr_at(0, cfg['optimizer']['lr'], cfg['lr_scheduler']))
         if resume:
             require(resume.parent.parent == work.parent, 'Resume into a new sibling directory without initialization')

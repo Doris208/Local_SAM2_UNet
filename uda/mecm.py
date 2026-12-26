@@ -52,6 +52,8 @@ class Prepared:
     stats: dict
     panels: list[Tensor] | None
     expected: Tensor | None = None
+    weights: Tensor | None = None
+    maps: dict | None = None
 
 
 def strong_input(aug, valid):
@@ -104,7 +106,9 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
     trace.update(excluded=reasons, mixed_indices=indices)
     if not indices:
         return None
-    yt, conf = teacher.predict(model, xt, vt, cfg, bn_pairs, trace)
+    result = teacher.predict(model, xt, vt, cfg, bn_pairs, trace)
+    yt, conf = result[:2]
+    extra, maps = result[2:] if 'modules' in cfg else ({}, {})
     trace['teacher_attempted'] = True
     q, num, den, batch_q = teacher.reliability(conf, vt, ok, recipe['pseudo_threshold'])
     if batch_q is None:
@@ -123,7 +127,8 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
     src, tgt = valid & c, valid & ~c
     hist = histogram(ym[tgt])
     target_count = sum(hist)
-    stats = empty_stats()
+    stats = empty_stats(cfg['ablation'])
+    stats.update(extra)
     high = vt & (conf >= recipe['pseudo_threshold'])
     stats.update(teacher_images=int(has_target.sum()), target_pixels=vt.numel(),
                  high_hist=histogram(yt[high]), source_hist=histogram(ys[ys != 255]),
@@ -135,6 +140,10 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
                  high_conf_pixels=num, reliability_pixels=den, batch_q_sum=batch_q,
                  positive_target_updates=int(batch_q > 0 and target_count > 0),
                  effective_target_pixels=batch_q * target_count, effective_tgt_hist=[batch_q*v for v in hist])
+    weights = None
+    if maps:
+        from uda.reliability import target_weights
+        weights = target_weights(maps, ok, src, tgt, ym, batch_q, stats, trace, cfg['run_purpose'] == 'smoke')
     meta = source['meta']
     stats.update(srcs_draws=histogram(meta['srcs_class']), crop_hits=int(meta['srcs_hit'].sum()),
                  crop_misses=int((~meta['srcs_hit']).sum()), single_fallbacks=int(meta['srcs_single'].sum()),
@@ -142,11 +151,17 @@ def prepare(source, target, model, cfg, device, delivered, norm, trace, visualiz
     panels = None
     if cfg['trace_batches']:
         from uda.runtime import state_digest
+        if weights is not None:
+            trace['weights_sha256'] = state_digest({'weight': weights})
         trace.update(q=q.tolist(), batch_q=batch_q, classmix_sha256=state_digest({'C': c, 'valid': valid}))
     if visualize:
         i = indices[0]
         panels = [xs[i], ys[i], xt[i], yt[i], c[0], xm[i], xin[0], ym[0]]
-    return Prepared(xin, ym, valid, c, batch_q, stats, panels, expected)
+    images = None
+    if maps and visualize:
+        images = dict(structure_support=maps['support'][i], gate_valid=maps['gate'][i].gt(0).float(),
+                      target_weight=maps['r'][i]*batch_q)
+    return Prepared(xin, ym, valid, c, batch_q, stats, panels, expected, weights, images)
 
 
 def reduce_ce(ce, valid, c, batch_q, *, audit=False):
@@ -184,7 +199,7 @@ def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
         hook = student.register_forward_pre_hook(verify_input)
     try:
         with autocast(cfg['precision']):
-            outputs = student(image)
+            outputs = student(image, valid=valid) if 'modules' in cfg else student(image)
     finally:
         if audit:
             hook.remove()
@@ -194,24 +209,47 @@ def mix_backward(student, prepared, cfg, scaler, src_loss, heads, trace):
                 'Missing strong input check or misaligned supervision')
     teacher.check_heads(outputs, image, 'mix')
     ce = F.cross_entropy(outputs[0].float(), labels, ignore_index=255, reduction='none')
-    loss, parts = reduce_ce(ce, valid, prepared.classes, prepared.batch_q, audit=audit)
+    if prepared.weights is None:
+        require(not cfg.get('modules', {}).get('M2'), 'Missing M2 weights')
+        loss, parts = reduce_ce(ce, valid, prepared.classes, prepared.batch_q, audit=audit)
+    else:
+        from uda.reliability import weighted_ce
+        loss, parts = weighted_ce(ce, valid, prepared.classes, prepared.weights, audit)
     value = loss.detach().item()
     require(math.isfinite(value), 'Non-finite Mix loss')
     stats.update(parts, source_sum=src_loss, mix_sum=value, total_sum=src_loss+value, head_sums=heads)
-    validate_stats(stats, 1)
+    validate_stats(stats, 1, cfg['ablation'])
     if panels is not None:
         panels.append(outputs[0][0].detach().argmax(0))
     if audit and scaler is None:
         before = student.head.weight.grad.clone()
+        if 'modules' in cfg:
+            dynamic = [layer.value.weight for layer in getattr(student, 'dynamic', ())]
+            evidence = list(student.evidence_head.parameters()) if cfg['modules']['M2'] else []
+            checked = dynamic + evidence
+            require(all(p.grad is not None for p in checked), 'Source did not reach enabled modules')
+            prior = [p.grad.clone() for p in checked]
     teacher.backward(loss, scaler)
     trace['mix_backward'] = True
     if audit and scaler is None:
         require(not torch.equal(before, student.head.weight.grad), 'Mix did not contribute to accumulated gradients')
+        if 'modules' in cfg:
+            changes = [float((p.grad-old).abs().max()) for p, old in zip(checked, prior)]
+            require(all(math.isfinite(v) and v > 0 for v in changes[:len(dynamic)])
+                    and not any(changes[len(dynamic):]), 'Unexpected dynamic/evidence gradient after mixed CE')
+            trace.update(dynamic_mix_gradient=changes[:len(dynamic)], evidence_mix_gradient=changes[len(dynamic):])
     return stats
 
 
-def empty_stats():
-    return dict(updates=0, mix_updates=0, images=0, pairs=0, q_sum=0., confidence_sum=0., target_valid_pixels=0,
+def empty_stats(variant='baseline'):
+    extra = {}
+    if variant in ('M1', 'M1_M2'):
+        extra['transition_sums'] = [0.]*24
+    if variant in ('M2', 'M1_M2'):
+        extra.update(source_seg_sum=0., evidence_raw_sum=0., evidence_weighted_sum=0.,
+                     E_sum=0., D_sum=0., conflict_sum=0., structure_pixels=0, support_sum=0., r_sum=0.,
+                     E_hist=[0]*10, D_hist=[0]*10, undiscounted_hist=[0.]*5)
+    return dict(**extra, updates=0, mix_updates=0, images=0, pairs=0, q_sum=0., confidence_sum=0., target_valid_pixels=0,
                 teacher_images=0, target_pixels=0, high_hist=[0]*5, source_hist=[0]*5,
                 mix_src_hist=[0]*5, mix_source_loss_sum=0., pseudo_hist=[0]*5, mix_tgt_hist=[0]*5, mix_src_pixels=0, mix_tgt_pixels=0, mix_valid_pixels=0,
                 high_conf_pixels=0, reliability_pixels=0, batch_q_sum=0., positive_target_updates=0,
@@ -231,15 +269,29 @@ def accumulate(total, stats):
             total[key] += value
 
 
-def validate_stats(s, steps):
-    require(s.keys() == empty_stats().keys(), 'Incomplete Mix evidence')
-    for key, default in empty_stats().items():
+def validate_stats(s, steps, variant='baseline'):
+    schema = empty_stats(variant)
+    require(s.keys() == schema.keys(), 'Incomplete Mix evidence')
+    for key, default in schema.items():
         values = s[key] if isinstance(default, list) else [s[key]]
         if isinstance(default, list):
             require(len(values) == len(default), f'Bad histogram length: {key}')
             default = default[0]
         require(all((type(v) is int if type(default) is int else type(v) in (float, int))
                     and math.isfinite(v) and v >= 0 for v in values), f'Invalid Mix statistic: {key}')
+    m2 = 'evidence_raw_sum' in schema
+    if m2:
+        from uda.variants import options
+        coeff = options(variant)['M2']['evidence_loss']
+        n = s['target_valid_pixels']
+        require(all(sum(s[k+'_hist']) == n for k in ('E', 'D'))
+                and all(s[k+'_sum'] <= n for k in ('E', 'D', 'r', 'conflict'))
+                and s['r_sum'] >= n*.5 and s['support_sum'] <= s['structure_pixels'] <= n
+                and math.isclose(s['evidence_raw_sum']*coeff, s['evidence_weighted_sum'], rel_tol=1e-6)
+                and math.isclose(s['source_seg_sum']+s['evidence_weighted_sum'], s['source_sum'], rel_tol=1e-6)
+                and all(.5*q-1e-6*v <= w <= q+1e-6*v and q <= v
+                        for q, w, v in zip(s['undiscounted_hist'], s['effective_tgt_hist'], s['mix_tgt_hist'])),
+                'Invalid evidence supervision or effective M2 weights')
     require(s['pairs'] <= s['teacher_images'] <= s['images']
             and s['teacher_images'] <= s['target_valid_pixels'] <= s['target_pixels']
             and sum(s['mix_src_hist']) == s['mix_src_pixels']
@@ -264,13 +316,17 @@ def validate_stats(s, steps):
             and sum(s['srcs_draws']) == s['images'] == s['crop_hits'] + s['crop_misses']
             == s['pairs'] + s['single_class'] + s['no_source'] + s['invalid_target'] + s['covered_target']
             and s['q_sum'] <= s['images'] and s['confidence_sum'] <= s['target_valid_pixels']
-            and math.isclose(s['source_sum'], s['head_sums'][0]+.4*sum(s['head_sums'][1:]), rel_tol=1e-6)
+            and math.isclose(s.get('source_seg_sum', s['source_sum']), s['head_sums'][0]+.4*sum(s['head_sums'][1:]), rel_tol=1e-6)
             and math.isclose(s['source_sum'] + s['mix_sum'], s['total_sum'], rel_tol=1e-7)
-            and (steps or s == empty_stats()), 'Inconsistent Mix updates, pixels or losses')
+            and (steps or s == schema), 'Inconsistent Mix updates, pixels or losses')
     if steps == 1:
         q = s['high_conf_pixels'] / s['reliability_pixels']
-        require(s['batch_q_sum'] == q and effective == q * s['mix_tgt_pixels']
-                and s['effective_tgt_hist'] == [q*v for v in s['mix_tgt_hist']], 'Wrong batch weight')
+        require(s['batch_q_sum'] == q, 'Wrong batch q')
+        if m2:
+            require(s['undiscounted_hist'] == [q*v for v in s['mix_tgt_hist']], 'Wrong pre-discount histogram')
+        else:
+            require(effective == q * s['mix_tgt_pixels']
+                    and s['effective_tgt_hist'] == [q*v for v in s['mix_tgt_hist']], 'Wrong batch weight')
 
 
 def batch_observation(s):
@@ -289,16 +345,32 @@ def check_observations(batches, stats):
         'Invalid target batch observations')
 
 
-def summarize(s):
+def summarize(s, variant='baseline'):
     n = s['updates']
-    validate_stats(s, n)
+    validate_stats(s, n, variant)
     if not n:
         return dict(s)
     def shares(hist):
         total = sum(hist)
         return [v / total if total else None for v in hist]
 
-    return dict(s, teacher_batch_mean=s['teacher_images']/n, target_batch_mean=s['images']/n,
+    extra = {}
+    if 'transition_sums' in s:
+        values = s['transition_sums']
+        stages = []
+        for i in range(0, 24, 8):
+            change, base, gates, cells, edges, possible, kernel, strength = values[i:i+8]
+            stages.append(dict(residual_ratio=change/base if base else None, gate=gates/cells if cells else None,
+                               valid_ratio=edges/possible if possible else None,
+                               concentration=kernel/cells if cells else None, strength=strength/n))
+        extra['transitions'] = stages
+    if 'evidence_raw_sum' in s:
+        total, count = s['target_valid_pixels'], s['structure_pixels']
+        extra.update({k+'_mean': s[k+'_sum']/total for k in ('E', 'D', 'conflict', 'r')})
+        extra.update(structure_fraction=count/total, support_mean=s['support_sum']/count if count else None,
+                     source_seg=s['source_seg_sum']/n, evidence_raw=s['evidence_raw_sum']/n,
+                     evidence_weighted=s['evidence_weighted_sum']/n, source_total=s['source_sum']/n)
+    return dict(s, **extra, teacher_batch_mean=s['teacher_images']/n, target_batch_mean=s['images']/n,
                 target_valid_fraction=s['target_valid_pixels']/s['target_pixels'],
                 teacher_class_fraction=shares(s['pseudo_hist']), source_class_fraction=shares(s['source_hist']),
                 high_fraction_by_class=[h/v if v else None for h, v in zip(s['high_hist'], s['pseudo_hist'])],

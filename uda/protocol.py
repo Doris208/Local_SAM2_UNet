@@ -118,8 +118,9 @@ def child(root, relative):
     return p
 
 
-def key(task, mode, seed):
-    return f'{task}/{mode}/seed_{seed}'
+def key(task, mode, seed, variant='baseline'):
+    suffix = '' if variant == 'baseline' else '/'+variant
+    return f'{task}/{mode}/seed_{seed}'+suffix
 
 
 def results_root(backbone):
@@ -140,6 +141,8 @@ def fresh_dir(root, name):
 
 def result_dir(root, info, split='target_test', matrix=None, replay_id=None):
     direction, mode, seed = info['name_dataset'], info['mode'], info['seed']
+    if info.get('ablation', 'baseline') != 'baseline':
+        mode += '_'+info['ablation']
     if split in ('source_val', 'target_val'):
         return Path(root)/split/direction/(mode+'_'+(replay_id or '<run_id>'))
     if matrix is not None and matrix.get('result_layout') == 'run_preds':
@@ -165,7 +168,8 @@ def check_source(src, info, task):
     loader = p['loader']
     reduced = spec['dataset'] == 'ngmseg' and p['source_labels']['classes'] == base['classes']
     labels = {k: base[k] for k in ('classes', 'palette', 'ignore_index', 'ignore_color')} if reduced else base['source_labels']
-    expected_model, _ = definition(info.get('backbone', HIERA), spec)
+    from uda.variants import definition as model_definition
+    expected_model, _ = model_definition(info.get('backbone', HIERA), spec, task.get('ablation', 'baseline'))
     require(src['model'] == expected_model and src['group'] == info['group'] and src['seed'] == info['seed']
             and p['dataset_name'] == spec['dataset'] and all(p[k] == spec[k] for k in ('domain', 'view', 'channel_order'))
             and p['classes'] == info['classes'] and p['num_classes'] == 5 and p['ignore_index'] == 255
@@ -218,7 +222,8 @@ def check_selection(identity, info, task):
 
 
 def check_adaptation(a, info, task, src):
-    check_recipe(a.get('recipe'), src['data']['train_batch_size'])
+    require(a['ablation'] == task.get('ablation', 'baseline'), INCOMPATIBLE)
+    check_recipe(a.get('recipe'), src['data']['train_batch_size'], a['ablation'])
     target = a['target']
     settings = src['protocol']['loader']['train']
     geometry, photo = dict(task['target_geometry']), {}

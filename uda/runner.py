@@ -109,7 +109,7 @@ def run_updates(cfg, stream, p, session):
     return 'completed'
 
 
-def source_loss(model, source, valid, criterion, device, cfg):
+def source_loss(model, source, valid, criterion, device, cfg, stats=None):
     """Return a differentiable scalar and detached monitoring values from one forward."""
     from uda.runtime import autocast
 
@@ -122,12 +122,26 @@ def source_loss(model, source, valid, criterion, device, cfg):
                 and labels.shape[0] == len(source['meta']['stem']), 'Invalid source labels')
         teacher.check_tensor(image, (labels.shape[0], 3, *labels.shape[1:]), device, 'source image')
     with autocast(cfg['precision']):
-        outputs = model(image)
+        if 'modules' in cfg:
+            from uda.structure import source_footprint
+            result = model(image, valid=source_footprint(source['meta'], image), details=True,
+                           evidence=cfg['modules']['M2'])
+            outputs = result.heads
+        else:
+            outputs = model(image)
     if cfg['mode'] == 'uda':
         for i, out in enumerate(outputs):
             teacher.check_tensor(out, (labels.shape[0], 5, *labels.shape[1:]), device, f'source logits {i}')
     sums = criterion.sums(outputs, labels)
-    return criterion.objective(sums, valid), sums.detach(), outputs[0].detach().argmax(dim=1), labels
+    objective = criterion.objective(sums, valid)
+    if cfg.get('modules', {}).get('M2'):
+        from uda.reliability import evidence_loss
+        raw = evidence_loss(result.evidence, labels)
+        weighted = raw * cfg['uda']['options']['M2']['evidence_loss']
+        stats.update(source_seg_sum=objective.detach().item(), evidence_raw_sum=raw.detach().item(),
+                     evidence_weighted_sum=weighted.detach().item())
+        objective = objective + weighted
+    return objective, sums.detach(), outputs[0].detach().argmax(dim=1), labels
 
 
 def commit_step(optimizer, scaler):
@@ -171,7 +185,7 @@ class Session:
         self.updates, self.seconds = 0, 0.
         self.data_wait_s = 0.
         if cfg['mode'] == 'uda':
-            self.mix_totals, self.mix_window = mecm.empty_stats(), mecm.empty_stats()
+            self.mix_totals, self.mix_window = mecm.empty_stats(cfg['ablation']), mecm.empty_stats(cfg['ablation'])
             self.batch_window = []
             self.audit = cfg['run_purpose'] == 'smoke'
             self.audit_model = self.audit or self.audit_model
@@ -200,6 +214,11 @@ class Session:
                 self.logger.info(run_io.window_line(record))
         elif event == 'mix_train':
             self.logger.info(run_io.window_line(self.source_record, record['window']))
+            if 'modules' in self.cfg:
+                keys = ('transitions', 'source_seg', 'evidence_raw', 'evidence_weighted', 'source_total',
+                        'E_mean', 'D_mean', 'structure_fraction', 'support_mean', 'r_mean', 'conflict_mean')
+                self.logger.info('%s %s', self.cfg['ablation'], {k: record['window'][k] for k in keys
+                                                                 if k in record['window']})
         elif event == 'skip':
             self.logger.warning('Skipped batch %d (%s)', record['attempted_batches'], record['status'])
         elif event == 'target_val':
@@ -280,7 +299,7 @@ class Session:
         self.export_history()
 
     def prepare(self, task):
-        from uda.models import build_student
+        from uda.variants import build_student
         from utils.checkpoint import restore_rng
 
         from uda.evaluation import selected_data, selection_identity
@@ -318,6 +337,8 @@ class Session:
         self.model = build_student(cfg['model'], cfg['source'], self.stream.source_train.num_classes,
                                    None if resume else self.initialization['path']).to(self.device)
         self.pretrained_eval = [m for m in self.model.modules() if not m.training]
+        if 'modules' in cfg:
+            self.baseline.parameter_groups(self.model)
         if cfg['mode'] == 'uda':
             self.teacher = teacher.clone_teacher(self.model, torch.equal if self.audit else None)
         trainable = {name: p for name, p in self.model.named_parameters() if p.requires_grad}
@@ -462,6 +483,15 @@ class Session:
             self.logger.info('%s | attention=%s | total=%d active=%d | groups=%s | initialization=%s',
                              DINO, env['attention'], env['total_parameters'], env['active_trainable_parameters'],
                              counts, self.initialization)
+        if 'modules' in self.cfg:
+            from uda.variants import SETTINGS
+            paths.append(SETTINGS)
+            details['implementation_sha256'].update(self.cfg['model']['implementation_sha256'])
+            counts = {k: sum(p.numel() for p in group)
+                      for k, group in self.baseline.parameter_groups(self.model).items()}
+            env.update(parameter_groups=counts, additional_parameters=sum(
+                n for k, n in counts.items() if k.startswith('dynamic_') or k == 'evidence_head'))
+            self.logger.info('%s | groups=%s | additional=%d', self.cfg['ablation'], counts, env['additional_parameters'])
         files = {p.relative_to(PROJECT).as_posix(): p.read_text(encoding='utf-8') for p in paths}
         write_json(self.work / 'config.json', run_io.snapshot(
             self.cfg, self.resume_id, source=self.stream.source_config, recipes=files, environment=env,
@@ -479,6 +509,9 @@ class Session:
             if self.audit:
                 self.calls.clear()
                 self.student_hits.clear()
+                if 'modules' in self.cfg:
+                    counters = {name: layer.num_batches_tracked.clone()
+                                for name, (layer, _) in self.bn_pairs.items()}
             self.batch_stats = None
             self.trace = dict(target_batch_size=len(target['image']), teacher_attempted=False, mix_backward=False, mix_committed=False)
             meta = source['meta']
@@ -496,7 +529,7 @@ class Session:
                 return valid, 'no_mix', None
         self.optimizer.zero_grad(set_to_none=True)
         supervised, sums, prediction, labels = source_loss(
-            self.model, source, valid, self.criterion, self.device, self.cfg)
+            self.model, source, valid, self.criterion, self.device, self.cfg, prepared.stats if target is not None else None)
         source_value = supervised.detach().item()
         if not math.isfinite(source_value):
             raise FloatingPointError(f'Non-finite source loss at delivered batch {self.stream.delivered}')
@@ -514,6 +547,11 @@ class Session:
                 require(self.calls == ['teacher', 'student', 'student'], 'Invalid forward count or order')
                 require(self.student_hits == self.trace['target_bn_hits'] * 2,
                         'Student source/mix BN paths differ from teacher')
+                if 'modules' in self.cfg:
+                    require(self.torch.stack([layer.num_batches_tracked == counters[name]+2
+                                              for name, (layer, _) in self.bn_pairs.items()]).all(),
+                            'Student BN must track source and mixed batches exactly once each')
+                    self.trace['student_bn_increments'] = 2
                 self.trace.update(forwards=list(self.calls), student_bn_hits=self.student_hits.copy())
             skipped = commit_step(self.optimizer, self.scaler)
             if not skipped:
@@ -526,6 +564,8 @@ class Session:
                 if prepared.panels is not None:
                     self.baseline.save_mix(self.work/'vis'/f"mix_{self.p['iter']+1}", prepared.panels,
                                            self.norm, self.colors)
+                    if self.p['iter'] == 0 and prepared.maps:
+                        self.baseline.save_support(self.work/'vis'/'weak_support', prepared.maps)
         if target is None or not skipped:
             self.totals.update(sums, valid)
             self.confusion.update(prediction, labels, check_ids=False)
@@ -563,11 +603,13 @@ class Session:
             meta = source['meta']
             details = dict(batch_size=size, valid_pixels=valid, status=skipped or 'updated', losses=losses,
                            lr=lr, next_lr=self.lr, scheduler_step=self.scheduler.last_epoch, seconds=elapsed)
-            if self.cfg.get('backbone') == DINO:
+            if self.cfg.get('backbone') == DINO or 'modules' in self.cfg:
                 details.update(self.baseline.cuda_memory(self.device))
+                if 'modules' in self.cfg:
+                    details['live_mib'] = self.torch.cuda.memory_allocated(self.device)/(1024**2)
             if self.cfg['mode'] == 'uda':
                 stats = self.batch_stats
-                details.update(self.trace, mix_attempt=mecm.summarize(stats) if stats else None)
+                details.update(self.trace, mix_attempt=mecm.summarize(stats, self.cfg['ablation']) if stats else None)
                 if skipped:
                     details.update(source_ids=meta['stem'])
             if skipped:
@@ -591,11 +633,11 @@ class Session:
                    max_iters=self.cfg['runner']['max_iters'], data_wait_s=getattr(self, 'data_wait_s', None),
                    **self.baseline.cuda_memory(self.device))
         if self.cfg['mode'] == 'uda':
-            stats = mecm.summarize(self.mix_window)
+            stats = mecm.summarize(self.mix_window, self.cfg['ablation'])
             self.event('mix_train', window=stats, target_batches=self.batch_window, loss_src=stats['loss_src'], loss_mix=stats['loss_mix'],
                        loss_mix_source=stats['loss_mix_source'], loss_mix_target=stats['loss_mix_target'],
                        loss_total=stats['loss_total'], seconds=self.seconds, **self.baseline.cuda_memory(self.device))
-            self.mix_window = mecm.empty_stats()
+            self.mix_window = mecm.empty_stats(self.cfg['ablation'])
             self.batch_window = []
         self.totals.sums.zero_()
         self.totals.valid_pixels = 0
@@ -671,6 +713,12 @@ class Session:
                             checkpoint_version=ck.VERSIONS['uda'],
                             positions=payload['stream']['positions'], stream_sha256=digest(payload['stream']['identity']))
             if self.audit:
+                if 'modules' in self.cfg:
+                    evidence.update(scheduler_state=payload['scheduler'], amp_state=payload['scaler'],
+                                    host_rng_sha256=digest([payload['rng']['python'], payload['rng']['numpy']]),
+                                    rng_sha256=self.baseline.state_digest({
+                                        'cpu': payload['rng']['torch'], 'cuda': payload['rng']['cuda'],
+                                        'loader': payload['rng']['loaders']['target_val']}))
                 moments = {f'{i}/{k}': v for i, state in payload['optimizer']['state'].items()
                            for k, v in state.items()}
                 evidence.update(optimizer_sha256=self.baseline.state_digest(moments),
@@ -687,6 +735,8 @@ def claim_work(cfg):
     if 'recipe_sha256' in cfg:
         from uda.protocol import check_output
         check_output(work)
+        if 'modules' in cfg:
+            require(not work.exists(), f'Variant directory already exists: {work}')
     work = work.resolve()
     if cfg['resume_from']:
         path = Path(cfg['resume_from']).absolute()
@@ -699,6 +749,9 @@ def claim_work(cfg):
 
 
 def run(task, cfg):
+    if 'modules' in cfg and cfg['run_purpose'] == 'smoke':
+        import os
+        os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     work = claim_work(cfg)
     state = dict(run_id=uuid4().hex, parent=None, resume_from=cfg['resume_from'], status='running',
                  mode=cfg['mode'], task_id=cfg['task_id'], experiment_id=cfg['experiment_id'],

@@ -50,6 +50,9 @@ def identities(cfg, stream, init_sha256, selection_identity):
                           source={k: cfg['source'][k] for k in ('domain', 'view')},
                           target=resume['stream']['target'], target_size=stream.target_size, recipe=cfg['uda'],
                           srcs_sha256=resume['stream']['srcs_sha256'], inference_role='student', classes=cfg['classes'])
+        if 'modules' in cfg:
+            adaptation.update(name=cfg['name'], experiment_id=cfg['experiment_id'],
+                              structure_source=cfg['structure_source'], variant_version=cfg['model']['variant_version'])
         resume.update(adaptation=adaptation, run_purpose=cfg['run_purpose'])
     return source, resume
 
@@ -167,12 +170,13 @@ def validate_header(payload, kind, mode='source_only'):
     if mode == 'uda':
         recipe = payload.get('adaptation_identity', {}).get('recipe')
         require(isinstance(recipe, dict), INCOMPATIBLE)
-        check_recipe(recipe, payload.get('source_identity', {}).get('data', {}).get('train_batch_size'))
+        variant = payload['adaptation_identity']['ablation']
+        check_recipe(recipe, payload.get('source_identity', {}).get('data', {}).get('train_batch_size'), variant)
         if kind == 'latest':
             require(payload.get('effective_config', {}).get('uda') == recipe
                     and payload.get('resume_identity', {}).get('adaptation') == payload['adaptation_identity']
-                    and payload.get('mix_totals', {}).keys() == mecm.empty_stats().keys()
-                    and payload.get('window', {}).get('mix', {}).keys() == mecm.empty_stats().keys(), INCOMPATIBLE)
+                    and payload.get('mix_totals', {}).keys() == mecm.empty_stats(variant).keys()
+                    and payload.get('window', {}).get('mix', {}).keys() == mecm.empty_stats(variant).keys(), INCOMPATIBLE)
     required = {'run_id', 'model_state_dict', 'source_identity', 'selection_identity', 'initialization', 'best'}
     if kind == 'latest':
         required.update(('best_sha256', 'resume_identity', 'effective_config', 'parent', 'progress', 'optimizer', 'scheduler',
@@ -200,7 +204,19 @@ def validate_header(payload, kind, mode='source_only'):
             'Invalid Target Val checkpoint identity')
     if mode == 'uda':
         a, src = payload['adaptation_identity'], payload['source_identity']
-        require(valid_digest(a.get('recipe_sha256')) and a['ablation'] == 'baseline'
+        if variant != 'baseline':
+            from uda.variants import identify as identify_variant
+            from uda.config import HIERA, load_config, plan
+            identify_variant(src['model'], src['protocol'], HIERA)
+            task = load_config('configs/sam2_unet/'+a['name']+'.py')
+            info = plan(task, 'uda', src['seed'], max_iters=src['runner']['max_iters'])
+            require(info.get('ablation') == variant and a['task_id'] == info['task_id']
+                    and all(a[k] == info[k] for k in ('name', 'experiment_id', 'structure_source'))
+                    and a['variant_version'] == src['model']['variant_version']
+                    and src['seed'] == src['model']['module_seed'], 'Wrong ablation checkpoint metadata')
+            require(payload['initialization']['path'] == model_config(HIERA)['pretrained_checkpoint']
+                    and valid_digest(payload['initialization']['sha256']), INCOMPATIBLE)
+        require(valid_digest(a.get('recipe_sha256')) and variant == src['model'].get('ablation', 'baseline')
                 and src['lr_scheduler'] == schedule_for(src['runner']['max_iters'], True)
                 and src['optimizer']['lr'] == .0006, INCOMPATIBLE)
         protocol = src['protocol']
@@ -319,8 +335,8 @@ def validate_latest(payload, cfg, identity, *, resume=True):
             and math.isfinite(window['seconds']) and window['seconds'] >= 0, 'Invalid unfinished logging window')
     if cfg['mode'] == 'uda':
         total, part = payload['mix_totals'], window['mix']
-        mecm.validate_stats(total, p['iter'])
-        mecm.validate_stats(part, pending)
+        mecm.validate_stats(total, p['iter'], cfg['ablation'])
+        mecm.validate_stats(part, pending, cfg['ablation'])
         mecm.check_observations(window['target_batches'], part)
         require(total['mix_tgt_pixels'] == p['mixed_target_pixels']
                 and (pending != p['iter'] or part == total)
