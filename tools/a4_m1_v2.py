@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
+import traceback
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -206,14 +207,36 @@ def train(report, decision, smoke, resume):
         write_json(report/('smoke.json' if smoke else 'formal.json'), details)
 
 
-def isolated(fn, *args):
+def _run_stage(fn, args, error_log):
+    try:
+        fn(*args)
+    except Exception:
+        # Keep the full chain, including the historical run path from replay().
+        details = traceback.format_exc()
+        try:
+            protocol.write_text(error_log, details)
+        except OSError:
+            print(details, file=sys.stderr, flush=True)
+            raise
+        raise SystemExit(1) from None
+
+
+def isolated(fn, report, *args):
     # The Linux coordinator never initializes CUDA. Preserve the runner's forked
     # DataLoader workers, including the smoke guard on target-train label paths.
     require('torch' not in sys.modules, 'CUDA stages must start in a clean process')
-    process = multiprocessing.get_context('fork').Process(target=fn, args=args)
+    error_log = report / f'{fn.__name__}_error.log'
+    process = multiprocessing.get_context('fork').Process(
+        target=_run_stage, args=(fn, (report, *args), error_log))
     process.start()
     process.join()
-    require(process.exitcode == 0, f'{fn.__name__} failed ({process.exitcode}), stopping A4 pipeline')
+    if process.exitcode != 0:
+        message = f'{fn.__name__} failed (exit {process.exitcode}), stopping A4 pipeline'
+        if error_log.is_file():
+            message += f'\n{error_log}\n{error_log.read_text(encoding="utf-8")}'
+        elif process.exitcode < 0:
+            message += f'\nChild terminated by signal {-process.exitcode}'
+        raise RuntimeError(message)
 
 
 def preflight(report, decision):

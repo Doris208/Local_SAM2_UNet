@@ -1,5 +1,5 @@
 """Read-only A4 Target Val replay, layer decision and matched log comparison."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import math
 from pathlib import Path
 
@@ -11,6 +11,8 @@ DIRECTION = 'potsdamRGB2vaihingenIRRG'
 BASE = 'configs/sam2_unet/' + DIRECTION + '_sam2_unet'
 CONFIG = BASE + '_M1.py'
 HISTORY = {'baseline': BASE+'.py', 'M1': CONFIG}
+BASELINE_ORIGINAL = Path(plan(load_config(HISTORY['baseline']), 'uda')['work_dir'])
+BASELINE_ARCHIVE = BASELINE_ORIGINAL.with_name(DIRECTION+'_sam2_unet_uda_baseline')
 BLOCKS = (2, 8, 44)
 LAYOUTS = (BLOCKS, (8, 44), (2, 44), (2, 8))
 CLASSES_A4 = CLASSES['isprs']
@@ -95,7 +97,39 @@ def zero_check(model, image, precision):
 
 
 def historical_run(config):
+    if config == HISTORY['baseline'] and not (BASELINE_ORIGINAL/'run_state.json').is_file():
+        return BASELINE_ARCHIVE
     return Path(plan(load_config(config), 'uda')['work_dir'])
+
+
+@contextmanager
+def history_location(work):
+    """Translate only the confirmed A4 baseline relocation for diagnostics.history."""
+    if work != BASELINE_ARCHIVE:
+        yield
+        return
+    original = run_io.configuration
+
+    def relocated(root, state, *names, **kwargs):
+        data = original(root, state, *names, **kwargs)
+        if root == work.resolve() and 'effective_config' in data:
+            cfg = data['effective_config']
+            require(cfg['task_id'] == 'A4' and cfg['name_dataset'] == DIRECTION
+                    and cfg['config'] == HISTORY['baseline'] and cfg['mode'] == 'uda'
+                    and cfg['ablation'] == 'baseline' and cfg['run_purpose'] == 'train'
+                    and cfg['work_dir'] in (BASELINE_ORIGINAL.as_posix(), BASELINE_ARCHIVE.as_posix()),
+                    f"{work}/config.json: unexpected A4 baseline origin {cfg['work_dir']}")
+            train_config.check_common(cfg)
+            # Only the runtime location changes. Keep the snapshot, identities,
+            # digest inputs and all on-disk artifacts intact.
+            data['effective_config'] = dict(cfg, work_dir=work.as_posix())
+        return data
+
+    try:
+        run_io.configuration = relocated
+        yield
+    finally:
+        run_io.configuration = original
 
 
 def evidence(config, work, expected):
@@ -115,7 +149,8 @@ def evidence(config, work, expected):
                 changed = [p for p in old.keys() | new.keys() if old.get(p) != new.get(p)]
                 raise ValueError(f'{work}/config.json: model identity differs, changed files {changed}')
             raise ValueError(f'{work}/config.json: {key} differs: {cfg[key]} vs {expected[key]}')
-    path, sha, best, _, _, chosen = evaluation.evidence(args, task, info)
+    with history_location(work):
+        path, sha, best, _, _, chosen = evaluation.evidence(args, task, info)
     require(best['run_purpose'] == expected['run_purpose'] and best['source_identity']['model'] == expected['model']
             and best['adaptation_identity']['recipe_sha256'] == expected['recipe_sha256']
             and best['initialization']['path'] == '/root/shared-nvme/weights/sam2_hiera_large.pt'
@@ -148,6 +183,7 @@ def replay_group(name, config, cached, selection):
     from utils.losses import DeepSupervisionCE
 
     work = historical_run(config)
+    print(f'A4 {name} history: {work}', flush=True)
     _, expected = train_config.resolve(train_config.parser().parse_args([config, '--mode', 'uda']))
     task, info, path, sha, best, chosen = evidence(config, work, expected)
     cfg = best['source_identity']
@@ -222,7 +258,8 @@ def replay(report, decision_path):
 
 
 def curve(work, selection_sha, recipe, best_sha):
-    rows, state, cfg, identity, _ = diagnostics.history(work)
+    with history_location(work):
+        rows, state, cfg, identity, _ = diagnostics.history(work)
     require(identity['selection_identity']['sha256'] == selection_sha and cfg['recipe_sha256'] == recipe
             and state['best_sha256'] == best_sha
             and state['status'] == 'completed' and cfg['run_purpose'] == 'train', f'{work}: mismatched logs')
