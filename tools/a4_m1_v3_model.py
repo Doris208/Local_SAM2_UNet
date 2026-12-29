@@ -129,6 +129,8 @@ class Stage(nn.Module):
         super().__init__()
         c, d = opts['channels'][index], opts['hidden_dim']
         eps, n = opts['layer_norm_eps'], opts['tokens'][index]
+        self.channels = c
+        self.paths = ('keep', 'detail', 'region') if n else ('keep', 'detail')
         self.kernel = opts['local_kernel']
         self.z = nn.Sequential(nn.LayerNorm(c, eps), nn.Linear(c, d))
         self.prior = nn.Sequential(nn.Linear(opts['prior_dim'], d), nn.GELU())
@@ -136,38 +138,56 @@ class Stage(nn.Module):
         self.value = nn.Linear(d, c, bias=False)
         if n:
             self.region = Region(c, d, n, eps)
-        self.gate = nn.Linear(2*d, opts['gate_paths'][index])
+        self.gate = nn.Linear(2*d, len(self.paths))
         nn.init.normal_(self.gate.weight, std=opts['gate_init_std'])
         nn.init.zeros_(self.gate.bias)
         self.limit = opts['alpha_max']
         init = opts['alpha_init'][index]
         self.a = nn.Parameter(torch.tensor(math.log(init/(self.limit-init)), dtype=torch.float32))
 
+    def remove_detail(self):
+        # Keep the freshly initialized V3 logits in Keep, Region order.
+        gate = nn.Linear(self.gate.in_features, 2)
+        with torch.no_grad():
+            gate.weight.copy_(self.gate.weight[[0, 2]])
+            gate.bias.copy_(self.gate.bias[[0, 2]])
+        self.gate = gate
+        self.paths = ('keep', 'region')
+        del self.detail, self.value, self.kernel
+
     def forward(self, x, prior, *, zero=False, monitor=None, probe=None):
         values, groups, active = prior
-        require(x.shape[:3] == values.shape[:3] and x.shape[-1] == self.value.out_features,
+        require(x.shape[:3] == values.shape[:3] and x.shape[-1] == self.channels,
                 'Hiera and structural grid differ')
         z = self.z(x)
         p = self.prior(values).masked_fill(~active, 0.)
-        mean = local_mean(z, groups, self.kernel)
-        detail = self.detail(torch.cat((p, z.float()-mean), -1))
-        local = self.value(detail)
+        local = None
+        if 'detail' in self.paths:
+            mean = local_mean(z, groups, self.kernel)
+            detail = self.detail(torch.cat((p, z.float()-mean), -1))
+            local = self.value(detail)
+            if probe is not None:
+                probe.update(mean=mean, detail=detail)
         zp = torch.cat((z, p), -1)
         gate = self.gate(zp).float().softmax(-1)
         alpha = self.limit*self.a.sigmoid()
-        update = gate[..., 1:2]*local
-        if hasattr(self, 'region'):
-            update = update + gate[..., 2:3]*self.region(zp, groups, probe)
+        if 'region' in self.paths:
+            index = self.paths.index('region')
+            regional = gate[..., index:index+1]*self.region(zp, groups, probe)
+            update = regional if local is None else gate[..., 1:2]*local + regional
+        else:
+            update = gate[..., 1:2]*local
         y = x if zero else torch.where(active, x + (alpha*update).to(x.dtype), x)
         if probe is not None:
-            probe.update(p=p, mean=mean, gate=gate, alpha=alpha, detail=detail, active=active)
+            probe.update(p=p, gate=gate, alpha=alpha, active=active)
         if monitor is not None:
             with torch.no_grad():
-                weights = (gate*active).sum((0, 1, 2))
+                weights = dict(zip(self.paths, (gate*active).sum((0, 1, 2)).unbind()))
+                absent = gate.new_zeros(())
                 monitor.append(torch.stack(((y.float()-x.float()).norm(dim=-1).sum(),
                                             (x.float().norm(dim=-1)*active[..., 0]).sum(),
-                                            weights[0], active.sum(), weights[1], gate.new_tensor(active.numel()),
-                                            weights[2] if len(weights) == 3 else gate.new_zeros(()),
+                                            weights['keep'], active.sum(), weights.get('detail', absent),
+                                            gate.new_tensor(active.numel()), weights.get('region', absent),
                                             alpha.detach())).detach())
         return y
 
@@ -195,7 +215,15 @@ def network_type():
                     'Expected Hiera Large and three V3 writebacks')
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(seed_for(spec['module_seed'], 0, 'M1'))
-                self.dynamic = nn.ModuleList(Stage(self.options['M1'], i) for i in range(3))
+                opts = self.options['M1']
+                # Finish all V3 draws before replacing gates so shared parameters match across versions.
+                self.dynamic = nn.ModuleList(Stage(opts, i) for i in range(3))
+                for i, stage in enumerate(self.dynamic):
+                    paths = tuple(opts['stage_paths'][i]) if 'stage_paths' in opts else stage.paths
+                    if paths == ('keep', 'region'):
+                        stage.remove_detail()
+                    require(stage.paths == paths and stage.gate.out_features == opts['gate_paths'][i],
+                            'Inconsistent M1 gate paths')
 
         def forward(self, x, *, valid=None, role='student', mix_source=None, feature_hook=None,
                     details=False, evidence=False, zero=False, monitor=False, probe=None):

@@ -13,11 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from uda import checkpoint as ck, config, evaluation, mecm, runner, train_config as tc, variants
 from uda.config import HIERA, require
-from utils.logging_utils import write_json
+from utils.logging_utils import module_lines, write_json
 
 DIRECTION = 'potsdamRGB2vaihingenIRRG'
 CONFIG = f'configs/sam2_unet/{DIRECTION}_sam2_unet_M1.py'
-TAG = r'A4_M1_v3_\d{8}_\d{6}_\d{6}'
 SPEC = dict(model_name='A4M1V3', variant_version='a4-m1-v3-stage-structure-v1',
             task_id='A4', direction=DIRECTION, mode='uda', ablation='M1', modules=dict(M1=True, M2=False),
             structure_source='input_directional_pyramid', injection='after_block_before_cache',
@@ -29,13 +28,13 @@ SPEC = dict(model_name='A4M1V3', variant_version='a4-m1-v3-stage-structure-v1',
                 stats_schema='a4_m1_v3_stage_v1')))
 
 
-def stage_summary(original, stats, variant='baseline'):
+def stage_summary(original, stats, variant='baseline', *, after_blocks=SPEC['after_blocks']):
     out = original(stats, variant)
     if variant != 'M1' or not stats['updates']:
         return out
     del out['transitions']
     out['v3_stages'] = []
-    for i, block in enumerate(SPEC['after_blocks']):
+    for i, block in enumerate(after_blocks):
         change, base, keep, active, detail, total, region, alpha = stats['transition_sums'][8*i:8*i+8]
         out['v3_stages'].append(dict(after_block=block, residual_ratio=change/base if base else None,
                                      keep_mean=keep/active if active else None,
@@ -75,10 +74,15 @@ def summarize_validation(commits):
 class V3Session(runner.Session):
     def event(self, event, **values):
         super().event(event, **values)
+        version = self.cfg['model'].get('display_version', 'V3')
         if event == 'mix_train':
-            self.logger.info('V3 Teacher stages %s', values['window']['v3_stages'])
+            self.logger.info(module_lines(f'M1 {version}', {'v3_stages': values['window']['v3_stages']}))
         elif event == 'completed' and self.validations:
             summary = summarize_validation(self.validations)
+            if version == 'V3.1':
+                summary['historical_reference_pct'].update(v3_best=64.7309, v3_last10=63.9282)
+                summary['best_delta_pp']['v3'] = summary['best_mIoU_pct'] - 64.7309
+                summary['last10_delta_pp']['v3'] = summary['last10_mean_mIoU_pct'] - 63.9282
             summary.update(work_dir=str(self.work), best_path=str(self.work/self.p['best']['path']))
             try:
                 write_json(self.work/'summary.json', summary)
@@ -87,15 +91,17 @@ class V3Session(runner.Session):
 
 
 @contextmanager
-def configured_v3(resume=None):
+def configured_v3(resume=None, *, spec=SPEC):
     """Bind the V3 model and ClassMix forward only for this A4 training call."""
     task = config.load_config(CONFIG)
     base = config.plan(task, 'uda')['work_dir']
-    work = base + datetime.now().strftime('_A4_M1_v3_%Y%m%d_%H%M%S_%f')
+    version = spec.get('display_version', 'V3')
+    prefix = base + '_A4_M1_' + version.lower().replace('.', '_') + '_'
+    work = prefix + datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     args = [CONFIG, '--mode', 'uda', '--backbone', HIERA, '--work-dir', work]
     if resume is not None:
-        require(re.fullmatch(re.escape(base)+'_'+TAG+r'/latest\.pth', resume),
-                'Expected an A4 V3 formal latest.pth')
+        require(re.fullmatch(re.escape(prefix)+r'\d{8}_\d{6}_\d{6}/latest\.pth', resume),
+                f'Expected an A4 {version} formal latest.pth')
         args += ['--resume-from', resume]
 
     plan, define, build = config.plan, variants.definition, variants.build_student
@@ -104,23 +110,23 @@ def configured_v3(resume=None):
     def task_plan(task, *args, **kwargs):
         info = plan(task, *args, **kwargs)
         if info['config'] == CONFIG:
-            info['structure_source'] = SPEC['structure_source']
+            info['structure_source'] = spec['structure_source']
         return info
 
     def definition(backbone, source, variant='baseline', seed=2026):
         model, weights = define(backbone, source, variant, seed)
         if (backbone, variant, source['domain'], source['view']) == (HIERA, 'M1', 'potsdam', 'rgb'):
-            model.update(deepcopy(SPEC))
+            model.update(deepcopy(spec))
         return model, weights
 
     def recipe(size, variant='baseline'):
         result = method(size, variant)
         if variant == 'M1':
-            result.update(variant_version=SPEC['variant_version'], options=deepcopy(SPEC['options']))
+            result.update(variant_version=spec['variant_version'], options=deepcopy(spec['options']))
         return result
 
     def student(model, source, num_classes, checkpoint_path=None):
-        if model['model_name'] != SPEC['model_name']:
+        if model['model_name'] != spec['model_name']:
             return build(model, source, num_classes, checkpoint_path)
         from tools.a4_m1_v3_model import network_type
         return network_type()(checkpoint_path, num_classes, model)
@@ -132,15 +138,16 @@ def configured_v3(resume=None):
     bindings = [(config, 'plan', task_plan), (tc, 'plan', task_plan), (evaluation, 'plan', task_plan),
                 (variants, 'definition', definition), (tc, 'definition', definition), (tc, 'uda_recipe', recipe),
                 (variants, 'build_student', student), (evaluation, 'build_student', student),
-                (mecm, 'mix_backward', mix), (mecm, 'summarize', partial(stage_summary, summarize)),
+                (mecm, 'mix_backward', mix),
+                (mecm, 'summarize', partial(stage_summary, summarize, after_blocks=spec['after_blocks'])),
                 (runner, 'Session', V3Session)]
     saved = [(module, key, getattr(module, key)) for module, key, _ in bindings]
     try:
         for module, key, value in bindings:
             setattr(module, key, value)
         task, cfg = tc.resolve(tc.parser().parse_args(args))
-        require(cfg['task_id'] == 'A4' and cfg['name_dataset'] == DIRECTION and cfg['modules'] == SPEC['modules']
-                and cfg['model']['model_name'] == 'A4M1V3' and not cfg['target_test_enabled'],
+        require(cfg['task_id'] == 'A4' and cfg['name_dataset'] == DIRECTION and cfg['modules'] == spec['modules']
+                and cfg['model']['model_name'] == spec['model_name'] and not cfg['target_test_enabled'],
                 'Expected A4 Potsdam RGB to Vaihingen IRRG with M1 only')
         yield task, cfg
     finally:
@@ -152,13 +159,15 @@ def configured_v3(resume=None):
             data.plan = plan
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def main(spec=SPEC):
+    version = spec.get('display_version', 'V3')
+    cli = argparse.ArgumentParser(description=f'Train one A4 Hiera Large UDA student with M1 {version}.',
+                                  allow_abbrev=False)
     cli.add_argument('action', choices=['run'])
-    cli.add_argument('--resume-from', help='Explicit A4 V3 formal latest.pth')
+    cli.add_argument('--resume-from', help=f'Explicit A4 {version} formal latest.pth')
     args = cli.parse_args()
-    with configured_v3(args.resume_from) as (task, cfg):
-        print('A4 M1 V3', cfg['name_dataset'], cfg['work_dir'], flush=True)
+    with configured_v3(args.resume_from, spec=spec) as (task, cfg):
+        print(f'A4 M1 {version}', cfg['name_dataset'], cfg['work_dir'], flush=True)
         runner.run(task, cfg)
 
 
