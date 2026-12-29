@@ -9,6 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from utils.logging_utils import format_log_value
 from uda import checkpoint as ck, diagnostics, run_io
 from uda.config import CLASSES, FORMAL_ITERS, list_configs, require
 from uda.protocol import LOCK_VERSION, digest, metrics, read
@@ -18,6 +19,11 @@ from uda.train_config import UDA_VERSION, parser, resolve
 
 POINTS = (500, 1500, 2000, 2500, 3000, 5000, 10000, 15000)
 MID = tuple(range(3000, 5001, 500))
+
+
+def matches_pct(value, text):
+    # Older compact exports used two decimals.
+    return text in (run_io.pct(value), f'{100*value:.2f}')
 
 
 def csv_rows(root):
@@ -78,7 +84,7 @@ def archived(path, *, current_log=False):
                 check_rates(row, expected)
         vals = run_io.committed_vals(rows, mode='uda')
         require(len(vals) == len(history) and all(v['iter'] == int(r['iter'])
-                and f"{100*v[ck.METRIC]:.2f}" == r['mIoU_pct'] for v, r in zip(vals, history)),
+                and matches_pct(v[ck.METRIC], r['mIoU_pct']) for v, r in zip(vals, history)),
                 'Transferred CSV differs from committed events')
         return summarize(rows, vals, task, seed, start['max_iters'], start['uda_version'])
     if start['uda_version'] == 'uda-classmix-weighted-v1':
@@ -97,7 +103,7 @@ def archived(path, *, current_log=False):
                     and row['teacher_updates'] == row['mix_updates'] == k, 'Invalid historical commit')
             vals.append(v)
     require(len(vals) == len(history) and all(v['iter'] == int(r['iter'])
-            and f"{100*v[ck.METRIC]:.2f}" == r['mIoU_pct'] for v, r in zip(vals, history)),
+            and matches_pct(v[ck.METRIC], r['mIoU_pct']) for v, r in zip(vals, history)),
             'CSV differs from historical validation commits')
     return summarize(rows, vals, task, seed, start['max_iters'], start['uda_version'])
 
@@ -124,13 +130,13 @@ def source_csv(root, cfg, state):
         k = int(r['iter'])
         score = float(r['mIoU_pct'])/100
         if k == best['iter']:
-            require(f"{100*best['score']:.2f}" == r['mIoU_pct'], 'SO score differs')
+            require(matches_pct(best['score'], r['mIoU_pct']), 'SO score differs')
             score = best['score']
         tree = r.get('IoU_tree_pct')
         points[k] = (score, float(tree)/100 if tree else None)
     require([int(r['iter']) for r in rows] == list(range(500, cfg['runner']['max_iters']+1, 500)),
             'Incomplete SO validation curve')
-    print('SO 缺原始事件，最佳 mIoU 取自 run_state，其他曲线仅有 CSV 两位小数。')
+    print('SO 缺原始事件，最佳 mIoU 取自 run_state，其他曲线使用 CSV 显示精度。')
     return dict(points=points, best=best['iter'], owner=state['run_id'], version='source_only/CSV',
                 schedule=cfg['lr_scheduler'],
                 direction=cfg['name_dataset'], seed=cfg['seed'], budget=cfg['runner']['max_iters'],
@@ -209,14 +215,14 @@ def show(run):
     print('selection={selection}  tiles={tiles}  valid={pixels}  GT support={support}'.format(**run))
     print(f"best@{run['best']}  last@{max(run['points'])}  mIoU / Tree IoU (%)")
     for label, pair in scores(run).items():
-        print(f'{label:>8}', ' / '.join('N/A' if v is None else f'{100*v:.2f}' for v in pair))
+        print(f'{label:>8}', ' / '.join('N/A' if v is None else run_io.pct(v) for v in pair))
     windows = run['windows']
     if not windows:
         return
     def share(lo, hi):
         part = [w for k, w in windows.items() if lo < k <= hi]
         total = math.fsum(w['total_sum'] for w in part)
-        return f"{100*math.fsum(w['target_loss_sum'] for w in part)/total:.6f}%" if total else 'N/A'
+        return run_io.pct(math.fsum(w['target_loss_sum'] for w in part)/total)+'%' if total else 'N/A'
     print('目标 CE 占总损失比例（同期 / 累计），不能代表梯度占比或伪标签准确率')
     last = max(run['points'])
     for k in sorted({last, *POINTS}):
@@ -268,7 +274,7 @@ def main():
         prior = scores(old)
         for key, pair in scores(new).items():
             if key in prior and (key not in ('best', 'last5') or max(new['points']) == max(old['points'])):
-                print(key, ' / '.join('N/A' if None in (x, y) else f'{100*(x-y):+.4f}' for x, y in zip(pair, prior[key])))
+                print(key, ' / '.join('N/A' if None in (x, y) else format_log_value(100*(x-y), signed=True) for x, y in zip(pair, prior[key])))
     matched = False
     for root in args.source_dir:
         try:

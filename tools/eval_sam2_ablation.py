@@ -1,7 +1,6 @@
 """Run selected Target Val students directly. Pass --manifest for the optional locked protocol."""
 import argparse
 from datetime import datetime
-import json
 from pathlib import Path
 import re
 import sys
@@ -12,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from uda import ablation_protocol as protocol, evaluation, reports, variants
 from uda.config import COMPARISON_TASKS, EXPERIMENTS, HIERA, VARIANTS, list_variants, plan, require
 from uda.protocol import child, fresh_dir, key, read, safe_output, table
-from uda.run_io import SCORES, UDA_VERSION, score_line
-from utils.logging_utils import claim_output_dirs, run_logger, timestamp, write_json
+from uda.run_io import SCORES, UDA_VERSION, pct, score_line
+from utils.logging_utils import claim_output_dirs, log_event, run_logger, write_json
 
 
 DEFAULT_ROOT = protocol.ROOT / 'target_test_15k_seed_2026'
@@ -129,9 +128,7 @@ def evaluate_one(manifest, lock, name, task, info, run, path):
         (output/'configs').mkdir()
         with run_logger(output/'logs/test.log') as logger, (output/'logs/events.jsonl').open('x', encoding='utf-8') as log:
             def event(kind, **values):
-                log.write(json.dumps(dict(timestamp=timestamp(), event=kind, task=name, **values),
-                                     allow_nan=False)+'\n')
-                log.flush()
+                log_event(log, kind, name, **values)
                 if kind == 'tile':
                     state['tiles'] += 1
                     state['patches'] += values['patches']
@@ -234,7 +231,7 @@ def main(argv=None):
             scores = result['metrics']
             logger.info('%s %s', name, score_line(scores))
             logger.info('%s IoU %s', name, '  '.join(
-                f"{c} {v['iou']:.2%}" if v['iou'] is not None else f'{c} N/A'
+                f"{c} {pct(v['iou'])}%" if v['iou'] is not None else f'{c} N/A'
                 for c, v in zip(info['classes'], scores['per_class'])))
             summarize(out, results)
     print(f'Target Test {len(results)}/{len(jobs)}. Summary: {out}')

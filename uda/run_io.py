@@ -8,7 +8,7 @@ from uda import checkpoint as ck, mecm
 from uda.config import SELECTION, require
 from uda.train_config import UDA_VERSION, INCOMPATIBLE
 from uda.protocol import SCORES, SOURCE_FIELDS, metrics, read
-from utils.logging_utils import atomic_file, format_log_value
+from utils.logging_utils import atomic_file, csv_row, format_log_value, remember_validation
 
 
 GROUP_SCORES = ('Goji_IoU', 'Veg_mIoU', 'NonVeg_mIoU')
@@ -104,8 +104,8 @@ def committed_vals(rows, *, mode=None, legacy=False):
     return [saved[i] for i in sorted(saved)]
 
 
-def pct(x, digits=8):
-    return '' if x is None else f'{100*x:.{digits}f}'
+def pct(x):
+    return '' if x is None else format_log_value(100.0*x)
 
 
 def class_rows(m, cfg):
@@ -127,14 +127,14 @@ def compact_row(event, cfg):
     m, best = event['metrics'], event['best']
     if cfg['selection'] == SELECTION:
         require(event['event'] == 'target_val', 'Expected Target Val history')
-        row = dict(iter=event['iter'], mIoU_pct=pct(m['mIoU'], 2), best_mIoU_pct=pct(best['score'], 2),
+        row = dict(iter=event['iter'], mIoU_pct=pct(m['mIoU']), best_mIoU_pct=pct(best['score']),
                    best_iter=best['iter'], is_best=int(event['improved']))
-        row.update({f'IoU_{name}_pct': pct(r['iou'], 2) for name, r in class_rows(m, cfg)})
-        row.update({k+'_pct': pct(m[k], 2) for k in SCORES[1:]})
+        row.update({f'IoU_{name}_pct': pct(r['iou']) for name, r in class_rows(m, cfg)})
+        row.update({k+'_pct': pct(m[k]) for k in SCORES[1:]})
         row.update(eval_split=event['eval_split'], domain=event['domain'], view=event['view'], mode=cfg['mode'],
                    direction=cfg['name_dataset'], seed=cfg['seed'], run_id=event['run_id'], tiles=event['val_tiles'],
                    patches=event['val_samples'], valid_pixels=m['valid_pixels'])
-        row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
+        row.update({k+'_pct': pct(v) for k, v in grouped_scores(m, cfg).items()})
         if 'experiment_id' in cfg:
             row.update(experiment_id=cfg['experiment_id'], max_iters=cfg['runner']['max_iters'])
         if cfg['mode'] == 'uda':
@@ -142,10 +142,10 @@ def compact_row(event, cfg):
         return row
     # Historical source-only selection logs retain their original projection.
     row = dict(iter=event['iter'])
-    row.update({k+'_pct': pct(m[k], 2) for k in SCORES})
-    row.update({f'IoU_{name}_pct': pct(r['iou'], 2) for name, r in class_rows(m, cfg)})
-    row.update({k+'_pct': pct(v, 2) for k, v in grouped_scores(m, cfg).items()})
-    row.update(is_best=int(event['improved']), best_iter=best['iter'], best_mIoU_pct=pct(best['score'], 2))
+    row.update({k+'_pct': pct(m[k]) for k in SCORES})
+    row.update({f'IoU_{name}_pct': pct(r['iou']) for name, r in class_rows(m, cfg)})
+    row.update({k+'_pct': pct(v) for k, v in grouped_scores(m, cfg).items()})
+    row.update(is_best=int(event['improved']), best_iter=best['iter'], best_mIoU_pct=pct(best['score']))
     return row
 
 
@@ -181,7 +181,7 @@ def validation_block(event, cfg):
     m, best = event['metrics'], event['best']
 
     def display(value):
-        return pct(value, 2) or 'N/A'
+        return pct(value) or 'N/A'
 
     target = cfg['selection'] == SELECTION
     spec = cfg['target' if target else 'source']
@@ -200,9 +200,9 @@ def validation_block(event, cfg):
     grouped = grouped_scores(m, cfg)
     if grouped:
         lines.append('  '.join(f'{k} {display(v)}' for k, v in grouped.items()))
-    details = [('val_patch_loss', 'Val patch loss {:.4f}'), ('val_tiles', '{} tiles'),
-               ('val_samples', '{} patches'), ('val_time_s', '{:.2f} s')]
-    info = [fmt.format(event[k]) for k, fmt in details if event.get(k) is not None]
+    details = [('val_patch_loss', 'Val patch loss {}'), ('val_tiles', '{} tiles'),
+               ('val_samples', '{} patches'), ('val_time_s', '{} s')]
+    info = [fmt.format(format_log_value(event[k], k)) for k, fmt in details if event.get(k) is not None]
     if info:
         lines.append('  |  '.join(info))
     status = 'New best' if event['improved'] else 'Best retained'
@@ -245,19 +245,21 @@ def val_row(event, cfg):
 def write_history(path, records, cfg, *, compact=False):
     if not records:
         return
+    last = records[-1]
+    remember_validation(pct(last['metrics']['mIoU']), pct(last['best']['score']))
     project = compact_row if compact else val_row
     rows = [project(r, cfg) for r in records]
     with atomic_file(path, 'w') as stream:
         stream.write('\ufeff')
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator='\n')
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(csv_row(row) for row in rows)
 
 
 def window_line(source, target=None):
     n, step, limit = source['window_updates'], source['iter'], source['max_iters']
     seconds = source.get('seconds')
-    speed = f'{seconds/n:.3f}s' if seconds else 'N/A'
+    speed = format_log_value(seconds/n)+'s' if seconds else 'N/A'
     eta = str(timedelta(seconds=round(seconds*(limit-step)/n))) if seconds else 'N/A'
     mem = source.get('peak_allocated_mib')
     memory = f'{mem:.0f}MiB' if mem is not None else 'N/A'
@@ -265,15 +267,19 @@ def window_line(source, target=None):
     if target is None:
         return line+'  loss '+format_log_value(source.get('mean_step_source'))
     require(n == target['updates'], 'Source and Mix windows differ')
-    return (line + f"  loss {target['loss_total']:.4f}  loss_src {target['loss_src']:.4f}"
-            f"  loss_mix {target['loss_mix']:.4f}  q_mean {target['q_mean']:.5g}"
-            f"  batch_q_mean {target['batch_q_mean']:.5g}  positive_target_updates {target['positive_target_updates']}/{n}"
-            f"  effective_target_fraction {target['effective_target_fraction']:.5g}"
-            f"  target_batch {target['target_batch_mean']:.3g}  BN_batch {target['teacher_batch_mean']:.3g}"
-            f"  valid {target['target_valid_fraction']:.4f}  confidence {target['confidence_mean']:.4f}"
-            f"  loss_mix_source {target['loss_mix_source']:.5g}"
-            f"  loss_mix_target {target['loss_mix_target']:.5g}  teacher_decay {source['teacher_decay']:.7g}")
+
+    def field(name, key):
+        return f'  {name} ' + format_log_value(target[key], key)
+
+    return (line + field('loss', 'loss_total') + field('loss_src', 'loss_src') + field('loss_mix', 'loss_mix')
+            + field('q_mean', 'q_mean') + field('batch_q_mean', 'batch_q_mean')
+            + f"  positive_target_updates {target['positive_target_updates']}/{n}"
+            + field('effective_target_fraction', 'effective_target_fraction')
+            + field('target_batch', 'target_batch_mean') + field('BN_batch', 'teacher_batch_mean')
+            + field('valid', 'target_valid_fraction') + field('confidence', 'confidence_mean')
+            + field('loss_mix_source', 'loss_mix_source') + field('loss_mix_target', 'loss_mix_target')
+            + '  teacher_decay ' + format_log_value(source['teacher_decay']))
 
 
 def score_line(m):
-    return '  '.join(k+' '+(pct(m[k], 2)+'%' if m[k] is not None else 'N/A') for k in SCORES)
+    return '  '.join(k+' '+(pct(m[k])+'%' if m[k] is not None else 'N/A') for k in SCORES)

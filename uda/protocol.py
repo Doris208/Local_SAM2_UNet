@@ -12,7 +12,7 @@ from uda.config import (BACKBONES, COMPARISON_TASKS, DINO, DINO_NAME, EXPERIMENT
                         PROJECT, MODES, SELECTION, budget_tag, check_run_path, list_configs, plan, require)
 from uda.models import DINO_FILES, definition
 from uda.train_config import UDA_VERSION, INCOMPATIBLE, check_common, check_recipe
-from utils.logging_utils import atomic_file
+from utils.logging_utils import atomic_file, csv_row
 from utils.metrics import MulticlassConfusion
 
 
@@ -59,8 +59,7 @@ def table(path, rows, fields=None):
         writer = csv.DictWriter(stream, fieldnames=fields, lineterminator='\n')
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: json.dumps(v, ensure_ascii=False, allow_nan=False) if isinstance(v, (dict, list))
-                             else v for k, v in row.items()})
+            writer.writerow(csv_row(row))
 
 
 def check_output(path):

@@ -1,7 +1,6 @@
 """Independent Target Test for the six DINOv2 UDA / warm Source Only pairs."""
 import argparse
 from datetime import datetime
-import json
 from pathlib import Path
 import re
 import sys
@@ -12,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from uda import checkpoint as ck, evaluation, models, reports, run_io
 from uda.config import COMPARISON_TASKS, DINO, MODES, list_configs, plan, require
 from uda.protocol import SCORES, batch_dir, child, fresh_dir, key, read, table
-from utils.logging_utils import claim_output_dirs, run_logger, timestamp, write_json
+from utils.logging_utils import claim_output_dirs, log_event, run_logger, write_json
 
 
 ROOT = batch_dir('comparison', [2026], DINO)
@@ -93,9 +92,7 @@ def evaluate(name, task, info, path, dest):
     try:
         with run_logger(dest/'logs/test.log') as logger, (dest/'logs/events.jsonl').open('x', encoding='utf-8') as log:
             def event(kind, **values):
-                log.write(json.dumps(dict(timestamp=timestamp(), event=kind, task=name, **values),
-                                     allow_nan=False)+'\n')
-                log.flush()
+                log_event(log, kind, name, **values)
                 if kind == 'tile':
                     state['tiles'] += 1
                     state['patches'] += values['patches']

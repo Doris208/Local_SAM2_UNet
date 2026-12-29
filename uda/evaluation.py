@@ -12,7 +12,7 @@ from uda.variants import build_student, identify
 from uda.protocol import (results_root, batch_dir, best_path, check_best, child, digest, key, load_lock, metrics, read,
                           result_dir, safe_output)
 from uda.train_config import UDA_VERSION, INCOMPATIBLE, _MethodOption, _path
-from utils.logging_utils import claim_output_dirs, environment_info, run_logger, timestamp, write_json
+from utils.logging_utils import claim_output_dirs, environment_info, log_event, run_logger, write_json
 
 
 def parser():
@@ -449,9 +449,7 @@ def run(args, *, restart=False):
     try:
         with run_logger(output/'logs/test.log') as logger, (output/'logs/events.jsonl').open('x', encoding='utf-8') as log:
             def event(kind, **values):
-                line = json.dumps(dict(timestamp=timestamp(), event=kind, task=name, **values), allow_nan=False)
-                log.write(line+'\n')
-                log.flush()
+                log_event(log, kind, name, **values)
                 if kind == 'start':
                     logger.info('%s  %s  %s', name, args.split, path)
                 elif kind == 'completed':

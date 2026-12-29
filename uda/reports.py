@@ -9,7 +9,7 @@ from uda.comparison import SPECTRAL
 from uda.config import CLASSES, HIERA, MODES, load_config, plan, require
 from uda.evaluation import verify_result
 from uda.protocol import (SCORES, check_matrix, child, fresh_dir, key, load_lock, mean, read, result_dir, table, write_text)
-from utils.logging_utils import atomic_file, timestamp, write_json
+from utils.logging_utils import atomic_file, format_log_value, timestamp, write_json
 
 
 def figure(width=10, height=6):
@@ -243,20 +243,20 @@ def group_summary(out, group, overall, gains, spectra, status):
     lines = [f'# {group} 基线结果（{status}）', '', 'Target Val 只用于选学生。最佳步和 Val mIoU 后的列均为独立 Target Test 全图指标。比率用百分数，缺失用 —。',
              '', '|方向|种子|方法|最佳步|Val mIoU|Test 图幅数|'+'|'.join(fields)+'|', '|---|'+'---:|'*(5+len(fields))]
     for r in base:
-        numbers = ['—' if r[k] is None else f"{100*r[k]:.2f}" for k in fields]
-        lines.append(f"|{r['task']}|{r['seed']}|{r['mode']}|{r['best_iter']}|{100*r['target_val_best_mIoU']:.2f}|{r['tiles']}|"+'|'.join(numbers)+'|')
+        numbers = ['—' if r[k] is None else format_log_value(100*r[k]) for k in fields]
+        lines.append(f"|{r['task']}|{r['seed']}|{r['mode']}|{r['best_iter']}|{format_log_value(100*r['target_val_best_mIoU'])}|{r['tiles']}|"+'|'.join(numbers)+'|')
     for mode, values in macro.items():
-        numbers = ['—' if values[k] is None else f'{100*values[k]:.2f}' for k in fields]
+        numbers = ['—' if values[k] is None else format_log_value(100*values[k]) for k in fields]
         lines.append(f'|方向宏均值|—|{mode}|—|—|—|'+'|'.join(numbers)+'|')
     lines.extend(['', '## 同种子配对增益', '', '|方向|种子|ΔmIoU（百分点）|ΔmF1|ΔOA|判定|', '|---|---:|---:|---:|---:|---|'])
     for r in pairs:
         label = {'negative': '负迁移', 'positive': '提升', 'tie': '持平'}[r['transfer']]
-        lines.append(f"|{r['task']}|{r['seed']}|{r['mIoU_pp']:.2f}|{r['mF1_pp']:.2f}|{r['OA_pp']:.2f}|{label}|")
+        lines.append(f"|{r['task']}|{r['seed']}|{format_log_value(r['mIoU_pp'])}|{format_log_value(r['mF1_pp'])}|{format_log_value(r['OA_pp'])}|{label}|")
     lines.extend(['', '## 逐方向跨种子统计', '', '|方向|n|平均 ΔmIoU（百分点）|样本标准差|', '|---|---:|---:|---:|'])
     for task, values in changes.items():
         v = values['mIoU_pp']
-        sd = '—' if v['sample_std'] is None else f"{v['sample_std']:.2f}"
-        lines.append(f"|{task}|{v['n']}|{v['mean']:.2f}|{sd}|")
+        sd = '—' if v['sample_std'] is None else format_log_value(v['sample_std'])
+        lines.append(f"|{task}|{v['n']}|{format_log_value(v['mean'])}|{sd}|")
     write_text(out/(group+'.md'), '\n'.join(lines)+'\n')
     return dict(pairs=len(pairs), per_task=by_task, paired_changes=changes, spectral=spectral,
                 direction_macro=macro, macro_gain_pp=macro_gain,
@@ -300,11 +300,11 @@ def summarize(root, lock, *, freeze=False, disclosed=False):
              f"缺项 {missing}。光谱证据不足（not_verified）{unverified}。", '']
     for g, data in summaries.items():
         value = data['macro_gain_pp'].get('mIoU_pp')
-        gain = '—' if value is None else f'{value:.3f}'
+        gain = '—' if value is None else format_log_value(value)
         notes.append(f"- [{g}]({g}.md) 有 {data['pairs']} 对，已配对方向宏平均 ΔmIoU 为 {gain} 个百分点。负迁移 {data['negative']}。")
         if data['paired_changes']:
             values = [data['macro_gain_pp'][c+'_IoU_pp'] for c in CLASSES[g]]
-            changes = [c+' '+('—' if v is None else f'{v:+.3f}') for c, v in zip(CLASSES[g], values)]
+            changes = [c+' '+('—' if v is None else format_log_value(v, signed=True)) for c, v in zip(CLASSES[g], values)]
             notes.append('  逐类方向宏平均 ΔIoU（百分点）为 '+'，'.join(changes)+'。')
     notes.extend(['', f'NGMSeg 实际目标场景按域去重为 {scenes}。同场景的切片和不同种子不能作为独立地理样本。',
                   '目标 Val 标签参与选权。只比较完整训练策略，不能将差值归因于单个组件。类别与光谱差值详见 CSV。',

@@ -1,8 +1,11 @@
 import json
 import logging
+import math
 import platform
+import re
 import subprocess
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -44,16 +47,158 @@ def run_logger(path):
     handlers = (console_handler, file_handler)
     for handler in handlers:
         logger.addHandler(handler)
+    token = _validation.set(None)
+    logger.addFilter(_format_record)
     try:
         yield logger
+        # Only this run's training stream is authoritative for resume/selection.
+        if re.fullmatch(r'\d{8}_\d{6}\.log', path.name):
+            try:
+                _publish_metrics(path)
+            except (OSError, ValueError) as exc:
+                logger.warning('Could not export readable metrics JSONL: %s', exc)
     finally:
+        logger.removeFilter(_format_record)
+        _validation.reset(token)
         for handler in handlers:
             logger.removeHandler(handler)
             handler.close()
 
 
-def format_log_value(value):
-    return 'N/A' if value is None else f'{value:.4f}'
+def format_log_value(value, key='', *, signed=False):
+    """Format display values only. Never feed the result back to the trainer."""
+    if value is None:
+        return 'N/A'
+    if isinstance(value, float):
+        key = str(key).lower()
+        lr = key in ('lr', 'learning_rate', 'eta_min') or key.endswith(('_lr', '_learning_rate'))
+        style = 'e' if lr or 0 < abs(value) < 1e-4 else 'f'
+        return format(value, ('+' if signed else '') + '.4' + style)
+    if isinstance(value, dict):
+        return '{' + ', '.join(f'{k!r}: {format_log_value(v, k)}' for k, v in value.items()) + '}'
+    if isinstance(value, (list, tuple)):
+        body = ', '.join(format_log_value(v, key) for v in value)
+        if isinstance(value, tuple):
+            return '(' + body + (',' if len(value) == 1 else '') + ')'
+        return '[' + body + ']'
+    return str(value)
+
+
+def metric_json(value, key='', *, indent=None, level=0):
+    """Keep metric tokens numeric, including scientific notation for LR and tiny values."""
+    if isinstance(value, float) and math.isfinite(value):
+        return format_log_value(value, key)
+    if not isinstance(value, (list, tuple, dict)) or not value:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+    def encode(item, name):
+        return metric_json(item, name, indent=indent, level=level+1)
+
+    if isinstance(value, dict):
+        left, right = '{', '}'
+        parts = (json.dumps(str(k), ensure_ascii=False) + ': ' + encode(v, k) for k, v in value.items())
+    else:
+        left, right = '[', ']'
+        parts = (encode(v, key) for v in value)
+    if indent is None:
+        return left + ', '.join(parts) + right
+    end = '\n' + ' '*(level*indent)
+    start = end + ' '*indent
+    return left + start + (',' + start).join(parts) + end + right
+
+
+def csv_row(row):
+    def cell(key, value):
+        if isinstance(value, (dict, list, tuple)):
+            return metric_json(value, key)
+        return format_log_value(value, key) if isinstance(value, float) else value
+    return {k: cell(k, v) for k, v in row.items()}
+
+
+def log_event(stream, kind, task, **values):
+    record = dict(timestamp=timestamp(), event=kind, task=task, **values)
+    stream.write(metric_json(record) + '\n')
+    stream.flush()
+
+
+def _publish_metrics(path):
+    # Export one event at a time. Never reopen a historical run for writing.
+    source = path.with_suffix('.log.json')
+    if not source.is_file():
+        return
+    with source.open(encoding='utf-8') as events, path.with_suffix('.metrics.jsonl').open('x', encoding='utf-8') as out:
+        for line in events:
+            out.write(metric_json(json.loads(line)) + '\n')
+
+
+def module_lines(name, stats):
+    def fields(row):
+        return '  '.join(f'{k} {format_log_value(v, k)}' for k, v in row.items()
+                         if k not in ('block', 'after_block'))
+
+    lines, scalars = [], {}
+    for key, items in stats.items():
+        if isinstance(items, (list, tuple)) and items and all(isinstance(r, dict) for r in items):
+            for i, row in enumerate(items):
+                block = row.get('block', row.get('after_block'))
+                # Original Hiera M1 emits three ordered transition slots without block IDs.
+                if block is None and key == 'transitions' and len(items) == 3:
+                    block = (2, 8, 44)[i]
+                label = f'Block {block}' if block is not None else f'{key} {i+1}'
+                lines.append(f'{name} | {label:<8} | {fields(row)}')
+        else:
+            scalars[key] = items
+    if scalars:
+        lines.append(f'{name} | {fields(scalars)}')
+    return '\n'.join(lines)
+
+
+# The shared runner embeds two-digit percentages in its final strings. Retain
+# the displayed validation pair locally so neither training nor its identity changes.
+_validation = ContextVar('validation_display', default=None)
+
+
+def remember_validation(last, best):
+    _validation.set((last, best))
+
+
+def _format_record(record):
+    msg, args = record.msg, record.args
+    if isinstance(msg, (dict, list, tuple)) and not args:
+        record.msg = format_log_value(msg)
+    if not args or not isinstance(msg, str):
+        return True
+    if isinstance(args, dict):
+        if msg.endswith('%s'):
+            record.args = (format_log_value(args),)
+        return True
+    if msg == '%s %s' and len(args) == 2 and isinstance(args[1], dict):
+        record.msg, record.args = module_lines(args[0], args[1]), ()
+        return bool(record.msg)
+    if msg == 'V3 Teacher stages %s':
+        record.msg, record.args = module_lines('M1 V3', {'v3_stages': args[0]}), ()
+        return True
+    if _validation.get() and 'last Target Val mIoU' in msg and len(args) == 4:
+        last, best = _validation.get()
+        args = (*args[:2], last + '%' + args[2].partition('%')[2],
+                re.sub(r'(best Target Val mIoU )[^%]+%', lambda m: m[1]+best+'%', args[3], count=1))
+    # Change numeric specifiers before interpolation, never rewrite rendered paths.
+    record.args = args
+    if any(isinstance(v, (float, dict, tuple, list)) for v in args):
+        specs = list(re.finditer(r'(?<!%)%[-+0 ]*\d*(?:\.\d+)?[sfegdi]', msg))
+        if len(specs) == len(args):
+            parts, values, pos = [], [], 0
+            for match, value in zip(specs, args):
+                prefix = msg[pos:match.start()]
+                spec = match.group()
+                if isinstance(value, (float, dict, tuple, list)):
+                    key = 'lr' if prefix.rstrip(' =:').endswith(('lr', 'learning_rate')) else ''
+                    spec, value = '%s', format_log_value(value, key)
+                parts.extend((prefix, spec))
+                values.append(value)
+                pos = match.end()
+            record.msg, record.args = ''.join(parts) + msg[pos:], tuple(values)
+    return True
 
 
 @contextmanager
@@ -71,8 +216,12 @@ def atomic_file(path, mode):
 
 
 def write_json(path, data):
+    # Training state, configuration, locks and verified metrics are exact records.
     with atomic_file(path, 'w') as stream:
-        json.dump(data, stream, indent=2, ensure_ascii=False, allow_nan=False)
+        if Path(path).name in ('summary.json', 'diagnostics.json'):
+            stream.write(metric_json(data, indent=2))
+        else:
+            json.dump(data, stream, indent=2, ensure_ascii=False, allow_nan=False)
         stream.write('\n')
 
 

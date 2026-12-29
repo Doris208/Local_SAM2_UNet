@@ -13,7 +13,7 @@ from uda.config import FORMAL_ITERS, load_config, require
 from uda.reliability import cells, reliability
 from uda.structure import OFFSETS, finite, neighbor, raw_affinity
 from uda.variants import build_student, options
-from utils.logging_utils import write_json
+from utils.logging_utils import format_log_value, write_json
 from utils.metrics import MulticlassConfusion
 
 
@@ -205,4 +205,4 @@ def analyze(job, proxy):
     out.mkdir(parents=True, exist_ok=False)
     pr.table(out/'coverage.csv', records)
     write_json(out/'summary.json', result)
-    print(out, records[1], result)
+    print(out, format_log_value(records[1]), format_log_value(result))

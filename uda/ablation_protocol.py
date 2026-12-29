@@ -6,7 +6,7 @@ from uda import baselines, checkpoint as ck, diagnostics, evaluation, protocol a
 from uda.config import (COMPARISON_TASKS, EXPERIMENTS, FORMAL_ITERS, PROJECT, VARIANTS,
                         check_run_path, list_configs, list_variants, load_config, plan, require)
 from uda.variants import FILES, SETTINGS, VERSION
-from utils.logging_utils import timestamp, write_json
+from utils.logging_utils import format_log_value, timestamp, write_json
 
 ROOT = Path(EXPERIMENTS)/'results'/'sam2_ablation'
 GROUPS = ('baseline', *VARIANTS)
@@ -140,7 +140,7 @@ def report(rows, split):
         values = {f'joint_minus_{k}_pp': joint-v if joint is not None and v is not None else None
                   for k, v in items.items() if k != 'M1_M2'}
         matrix.append(dict(task=tid, **items, **values))
-        print(matrix[-1])
+        print(format_log_value(matrix[-1]))
     pr.table(out/'comparison.csv', matrix)
     print(out)
     return out
