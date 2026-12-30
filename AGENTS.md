@@ -40,10 +40,10 @@
 - 正式代码与实验配置采用远端 Linux 路径，本地数据处理通过 CLI 或配置覆盖使用 Windows 路径。未经用户授权，禁止登录远端、启动 GPU 实例或提交训练任务。
 - 优先复用已有代码、数据和实验产物。依据真实运行证据报告验收结论，说明本地已完成的检查及远端待验证事项。
 
-## A4 Baseline + M1 V3
+## A4 Baseline + M1 V2
 
-- 本轮仅运行 Potsdam RGB → Vaihingen IRRG。使用 `python -u -B tools/a4_m1_v3.py run` 从原始 `sam2_hiera_large.pt` 初始化 SAM2-Hiera Large，直接开始 15000 个成功更新。seed 2026，BF16，Source 4 + Target 4，学习率 6e-4，预热 1500 步，每 500 步按 Student Target Val 全局 mIoU 验证并保存，严格提升选最佳。保留原 EMA、BN、ClassMix、损失与选权协议，M2 关闭。
-- 保留原图多尺度方向结构先验、局部细节、动态区域 Token、门控残差、Block 1/7/43 后写回和 ClassMix 来源隔离。保留 config.json、训练日志、val_history.csv、latest.pth、best_mIoU_iter_*.pth 和必要汇总。无需旧实验或测试目录。
+- 本轮仅运行 Potsdam RGB → Vaihingen IRRG。使用 `python -u -B tools/a4_m1_v2.py run` 从原始 `sam2_hiera_large.pt` 初始化 SAM2-Hiera Large，直接开始 15000 个成功更新。seed 2026，BF16，Source 4 + Target 4，学习率 6e-4，预热 1500 步，每 500 步按 Student Target Val 全局 mIoU 验证并保存，严格提升选最佳。保留原 EMA、BN、ClassMix、损失与选权协议，M2 关闭。
+- 在零基物理 Block 2、8、44 的 Adapter 瓶颈中写回原始 M1 结构残差，参考尺度依次为 1、2、4，均不额外缩放。保留多尺度独立差异、八邻域亲和性、通道门控和 ClassMix 来源隔离。保留 config.json、训练日志、val_history.csv、latest.pth、best_mIoU_iter_*.pth 和必要汇总。无需旧实验或测试目录。
 
 ## 统一日志精度
 

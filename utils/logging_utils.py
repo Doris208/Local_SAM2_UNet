@@ -175,9 +175,6 @@ def _format_record(record):
     if msg == '%s %s' and len(args) == 2 and isinstance(args[1], dict):
         record.msg, record.args = module_lines(args[0], args[1]), ()
         return bool(record.msg)
-    if msg == 'V3 Teacher stages %s':
-        record.msg, record.args = module_lines('M1 V3', {'v3_stages': args[0]}), ()
-        return True
     if _validation.get() and 'last Target Val mIoU' in msg and len(args) == 4:
         last, best = _validation.get()
         args = (*args[:2], last + '%' + args[2].partition('%')[2],
